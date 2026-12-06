@@ -2,7 +2,6 @@ import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import type {
   HomeBanner,
-  LibraryBook,
   Notice,
   SchoolSettings,
   StudentPublicProfile,
@@ -45,11 +44,6 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
   duplicateScanWindowSec: 120,
   cloudinaryCloudName: '',
   cloudinaryUploadPreset: '',
-  classTeacherSignatureUrl: '',
-  headTeacherSignatureUrl: '',
-  examControllerNameBn: '',
-  examControllerNameEn: '',
-  examControllerSignatureUrl: '',
   whatsappEnabled: true,
 };
 
@@ -217,57 +211,6 @@ export const DEFAULT_DEMO_STUDENTS_PUBLIC: StudentPublicProfile[] = [
     bioBn: 'বিদ্যালয় ক্রীড়া দল অধিনায়ক',
     bioEn: 'School Athletics Team Captain',
     status: 'Active',
-  },
-];
-
-export const DEFAULT_DEMO_LIBRARY_BOOKS: LibraryBook[] = [
-  {
-    id: 'demo_book_1',
-    bookCode: 'LIB-101',
-    titleBn: 'মাধ্যমিক পদার্থবিজ্ঞান ও বিজ্ঞান চিন্তা',
-    titleEn: 'Secondary Physics & Scientific Inquiry',
-    authorBn: 'ড. মুহম্মদ জাফর ইকবাল',
-    authorEn: 'Dr. Muhammed Zafar Iqbal',
-    category: 'Science_Reference',
-    classLevel: 'Class 9-10',
-    shelfLocation: 'Rack A-2',
-    totalCopies: 18,
-    availableCopies: 14,
-    descriptionBn: 'নবম ও দশম শ্রেণির শিক্ষার্থীদের জন্য হাতে-কলমে পদার্থবিজ্ঞান ও পরীক্ষা-নিরীক্ষা নির্দেশিকা।',
-    descriptionEn: 'Practical physics concepts and laboratory experiments guide for Grade 9 & 10 students.',
-    available: true,
-  },
-  {
-    id: 'demo_book_2',
-    bookCode: 'LIB-102',
-    titleBn: 'বাংলা সাহিত্য ও ব্যাকরণ কোষ',
-    titleEn: 'Bangla Literature & Grammar Compendium',
-    authorBn: 'অধ্যাপক হুমায়ুন আজাদ',
-    authorEn: 'Prof. Humayun Azad',
-    category: 'Literature',
-    classLevel: 'Class 6-10',
-    shelfLocation: 'Rack B-1',
-    totalCopies: 24,
-    availableCopies: 20,
-    descriptionBn: 'বাংলা ভাষা, কবিতা, প্রবন্ধ ও শুদ্ধ বানানের প্রামাণ্য সংকলন।',
-    descriptionEn: 'Reference collection of classic Bangla literature, essays, and grammar.',
-    available: true,
-  },
-  {
-    id: 'demo_book_3',
-    bookCode: 'LIB-103',
-    titleBn: 'উচ্চতর গণিত সমাধান ও অনুশীলন',
-    titleEn: 'Higher Mathematics Problem Solving',
-    authorBn: 'মোঃ তানভীর আহমেদ',
-    authorEn: 'Md. Tanvir Ahmed',
-    category: 'Textbooks',
-    classLevel: 'Class 9-10',
-    shelfLocation: 'Rack C-3',
-    totalCopies: 15,
-    availableCopies: 11,
-    descriptionBn: 'বীজগণিত, জ্যামিতি ও ত্রিকোণমিতির সৃজনশীল প্রশ্ন ও অলিম্পিয়াড অনুশীলনী।',
-    descriptionEn: 'Algebra, geometry, and trigonometry problem sets for board exams and olympiads.',
-    available: true,
   },
 ];
 
@@ -507,29 +450,6 @@ export async function seedSampleSchoolData(actorUid: string): Promise<void> {
       recordedBy: actorUid,
       createdAt: now,
     });
-
-    // 8. Sample Library Books (3)
-    for (const book of DEFAULT_DEMO_LIBRARY_BOOKS) {
-      batch.set(doc(db, 'library_books', book.id), {
-        bookCode: book.bookCode,
-        titleBn: book.titleBn,
-        titleEn: book.titleEn,
-        authorBn: book.authorBn,
-        authorEn: book.authorEn,
-        category: book.category,
-        classLevel: book.classLevel || '',
-        shelfLocation: book.shelfLocation || '',
-        totalCopies: book.totalCopies,
-        availableCopies: book.availableCopies,
-        coverUrl: book.coverUrl || '',
-        descriptionBn: book.descriptionBn || '',
-        descriptionEn: book.descriptionEn || '',
-        available: book.available,
-        createdBy: actorUid,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
 
     await batch.commit();
   } catch (err) {

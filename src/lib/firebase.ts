@@ -2,7 +2,6 @@ import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import defaultFirebaseConfig from '../../firebase-applet-config.json';
-import { readJsonResponse } from './apiClient';
 
 export interface FirebaseRuntimeConfig {
   projectId: string;
@@ -17,20 +16,6 @@ export interface FirebaseRuntimeConfig {
 
 export let activeFirebaseConfig: FirebaseRuntimeConfig = defaultFirebaseConfig;
 export let isCustomFirebaseConfig = false;
-
-const CUSTOM_FIREBASE_STORAGE_KEY = 'provati_custom_firebase_config';
-
-export function saveStaticFirebaseConfig(cfg: FirebaseRuntimeConfig | null): void {
-  try {
-    if (!cfg) {
-      window.localStorage.removeItem(CUSTOM_FIREBASE_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(CUSTOM_FIREBASE_STORAGE_KEY, JSON.stringify(cfg));
-    }
-  } catch {
-    // ignore storage restrictions
-  }
-}
 
 let app: FirebaseApp;
 export let db: Firestore;
@@ -56,32 +41,18 @@ export async function initFirebaseRuntime(): Promise<void> {
     const resp = await fetch('/api/firebase-config', { signal: controller.signal });
     window.clearTimeout(timer);
     if (resp.ok) {
-      const data = await readJsonResponse<{
+      const data = (await resp.json()) as {
         config?: FirebaseRuntimeConfig;
         isCustom?: boolean;
-      }>(resp);
-      if (data?.config?.apiKey && data?.config?.projectId && data?.config?.appId) {
+      };
+      if (data.config?.apiKey && data.config?.projectId && data.config?.appId) {
         initWithConfig(data.config, Boolean(data.isCustom));
         void testConnection();
         return;
       }
     }
   } catch {
-    // Offline or static-only hosting: fall back below
-  }
-
-  try {
-    const saved = window.localStorage.getItem(CUSTOM_FIREBASE_STORAGE_KEY);
-    if (saved) {
-      const parsed = JSON.parse(saved) as FirebaseRuntimeConfig;
-      if (parsed?.apiKey && parsed?.projectId && parsed?.appId) {
-        initWithConfig(parsed, true);
-        void testConnection();
-        return;
-      }
-    }
-  } catch {
-    // ignore invalid localStorage entry
+    // Offline or timeout: fall back cleanly to bundled config
   }
 
   initWithConfig(defaultFirebaseConfig, false);

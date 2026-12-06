@@ -8,7 +8,6 @@ export const translations: Record<Language, Record<string, string>> = {
     home: 'হোম',
     notices: 'নোটিশ বোর্ড',
     directory: 'ডিরেক্টরি',
-    library: 'আমাদের লাইব্রেরী',
     about: 'স্কুল পরিচিতি',
     signInGoogle: 'গুগল দিয়ে সাইন ইন',
     signOut: 'সাইন আউট',
@@ -75,6 +74,8 @@ export const translations: Record<Language, Record<string, string>> = {
     credentialLogin: 'আইডি ও পাসওয়ার্ড লগইন',
     teacherQrCard: 'শিক্ষক / কর্মী QR আইডি কার্ড',
     messages: 'বার্তা ও মেসেজিং',
+    library: 'আমাদের লাইব্রেরী',
+    addBook: 'নতুন বই যুক্ত করুন',
   },
   en: {
     schoolNameDefault: 'Provati Bidyapith High School',
@@ -83,7 +84,6 @@ export const translations: Record<Language, Record<string, string>> = {
     home: 'Home',
     notices: 'Notices',
     directory: 'Directory',
-    library: 'Our Library',
     about: 'About',
     signInGoogle: 'Sign in with Google',
     signOut: 'Sign Out',
@@ -150,6 +150,8 @@ export const translations: Record<Language, Record<string, string>> = {
     credentialLogin: 'ID & Password Login',
     teacherQrCard: 'Teacher / Staff QR ID Card',
     messages: 'Messages',
+    library: 'School Library',
+    addBook: 'Add Book',
   },
 };
 

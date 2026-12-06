@@ -8,14 +8,12 @@ import {
   Plus,
   QrCode,
   ShieldAlert,
-  Search,
-  Usb,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import { getApiAvailable } from '../../lib/apiClient';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
-import { normalizePhoneForStorage, toWhatsAppDigits } from '../../lib/phoneUtils';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
@@ -43,20 +41,57 @@ interface QrScannerViewProps {
   onPendingChanged: () => void;
 }
 
-function playTone(type: 'success' | 'error') {
+type SoundPreset = 'chime' | 'bell' | 'melody' | 'click' | 'mute';
+
+function playTone(type: 'success' | 'error', preset: SoundPreset = 'chime', volumePercent = 80) {
+  if (preset === 'mute' || volumePercent <= 0) return;
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type === 'success' ? 'sine' : 'sawtooth';
-    osc.frequency.setValueAtTime(type === 'success' ? 880 : 240, ctx.currentTime);
-    gain.gain.setValueAtTime(0.12, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.25);
+    const vol = Math.min(1, Math.max(0.01, volumePercent / 100)) * 0.35;
+
+    const scheduleNote = (
+      freq: number,
+      startOffset: number,
+      duration: number,
+      wave: OscillatorType = 'sine',
+      peak = vol
+    ) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = wave;
+      osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime + startOffset);
+      gain.gain.linearRampToValueAtTime(peak, ctx.currentTime + startOffset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + startOffset);
+      osc.stop(ctx.currentTime + startOffset + duration + 0.02);
+    };
+
+    if (type === 'error') {
+      scheduleNote(260, 0, 0.14, 'sawtooth', vol * 0.7);
+      scheduleNote(190, 0.14, 0.2, 'sawtooth', vol * 0.7);
+      return;
+    }
+
+    if (preset === 'bell') {
+      scheduleNote(659.25, 0, 0.45, 'triangle', vol);
+      scheduleNote(1318.5, 0, 0.35, 'sine', vol * 0.45);
+    } else if (preset === 'melody') {
+      scheduleNote(523.25, 0, 0.12, 'sine', vol);
+      scheduleNote(659.25, 0.1, 0.12, 'sine', vol);
+      scheduleNote(783.99, 0.2, 0.22, 'sine', vol);
+    } else if (preset === 'click') {
+      scheduleNote(1400, 0, 0.08, 'square', vol * 0.55);
+    } else {
+      // 'chime'
+      scheduleNote(880, 0, 0.14, 'sine', vol);
+      scheduleNote(1174.66, 0.11, 0.24, 'sine', vol);
+    }
   } catch {
     // ignore audio block
   }
@@ -95,97 +130,26 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   const [newDeviceName, setNewDeviceName] = useState('');
   const [newDeviceLocation, setNewDeviceLocation] = useState('');
-  const [videoInputs, setVideoInputs] = useState<MediaDeviceInfo[]>([]);
-  const [selectedCameraId, setSelectedCameraId] = useState('');
-  const [detectedHardware, setDetectedHardware] = useState<
-    { id: string; label: string; kind: 'camera' | 'serial' | 'hid' }[]
-  >([]);
-  const [discoveringHardware, setDiscoveringHardware] = useState(false);
-  const [discoveryNotice, setDiscoveryNotice] = useState<string | null>(null);
-
-  const activeDevice = scanners.find((s) => s.id === selectedDeviceId);
-
-  const scanHardwareDevices = async (promptSerial = false) => {
-    setDiscoveringHardware(true);
-    setDiscoveryNotice(null);
-    const found: { id: string; label: string; kind: 'camera' | 'serial' | 'hid' }[] = [];
-
-    try {
-      if (navigator.mediaDevices?.enumerateDevices) {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const cams = devices.filter((d) => d.kind === 'videoinput');
-        setVideoInputs(cams);
-        cams.forEach((c, idx) => {
-          found.push({
-            id: c.deviceId || `cam_${idx}`,
-            label: c.label || `Camera #${idx + 1}`,
-            kind: 'camera',
-          });
-        });
-      }
-
-      const navAny = navigator as unknown as {
-        serial?: {
-          getPorts: () => Promise<{ getInfo?: () => { usbVendorId?: number; usbProductId?: number } }[]>;
-          requestPort: () => Promise<{ getInfo?: () => { usbVendorId?: number; usbProductId?: number } }>;
-        };
-        hid?: {
-          getDevices: () => Promise<{ vendorId: number; productId: number; productName?: string }[]>;
-        };
-      };
-
-      if (navAny.serial) {
-        if (promptSerial) {
-          try {
-            await navAny.serial.requestPort();
-          } catch {
-            // user cancelled picker
-          }
-        }
-        const ports = await navAny.serial.getPorts();
-        ports.forEach((p, idx) => {
-          const info = p.getInfo?.() || {};
-          found.push({
-            id: `serial_${info.usbVendorId || idx}_${info.usbProductId || idx}`,
-            label: info.usbVendorId
-              ? `USB Serial Scanner (VID:${info.usbVendorId} PID:${info.usbProductId})`
-              : `USB Serial Port #${idx + 1}`,
-            kind: 'serial',
-          });
-        });
-      }
-
-      if (navAny.hid) {
-        const hidDevices = await navAny.hid.getDevices();
-        hidDevices.forEach((h, idx) => {
-          found.push({
-            id: `hid_${h.vendorId}_${h.productId}_${idx}`,
-            label: h.productName || `USB HID Scanner (${h.vendorId}:${h.productId})`,
-            kind: 'hid',
-          });
-        });
-      }
-
-      setDetectedHardware(found);
-      if (found.length === 0) {
-        setDiscoveryNotice(
-          lang === 'bn'
-            ? 'কোনো বাহ্যিক ক্যামেরা/USB স্ক্যানার পাওয়া যায়নি। USB কীবোর্ড-ওয়েজ (Keyboard Wedge) স্ক্যানার প্লাগ করে নিচের QR বক্সে কার্সার রেখে সরাসরি স্ক্যান করতে পারেন।'
-            : 'No authorized camera or USB serial device detected yet. Plug in a USB Keyboard-Wedge scanner and focus the QR input below to scan immediately.'
-        );
-      }
-    } catch {
-      setDiscoveryNotice(
-        lang === 'bn' ? 'ডিভাইস অনুসন্ধান সম্পন্ন হয়নি।' : 'Device discovery did not complete.'
-      );
-    } finally {
-      setDiscoveringHardware(false);
-    }
-  };
+  const [soundPreset, setSoundPreset] = useState<SoundPreset>(() => {
+    const saved = localStorage.getItem('provati_scanner_sound');
+    return saved === 'bell' || saved === 'melody' || saved === 'click' || saved === 'mute'
+      ? saved
+      : 'chime';
+  });
+  const [soundVolume, setSoundVolume] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('provati_scanner_volume'));
+    return Number.isFinite(saved) && saved >= 0 && saved <= 100 ? saved : 80;
+  });
 
   useEffect(() => {
-    void scanHardwareDevices(false);
-  }, []);
+    localStorage.setItem('provati_scanner_sound', soundPreset);
+  }, [soundPreset]);
+
+  useEffect(() => {
+    localStorage.setItem('provati_scanner_volume', String(soundVolume));
+  }, [soundVolume]);
+
+  const activeDevice = scanners.find((s) => s.id === selectedDeviceId);
 
   const processQrToken = async (rawToken: string) => {
     const cleanToken = rawToken.trim();
@@ -200,7 +164,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
     const tokenRecord = qrTokens.find((q) => q.token === cleanToken);
     if (!tokenRecord || !tokenRecord.active) {
-      playTone('error');
+      playTone('error', soundPreset, soundVolume);
       setLastResult({
         ok: false,
         title: lang === 'bn' ? 'অবৈধ বা বাতিলকৃত QR কার্ড' : 'Invalid or Revoked QR Token',
@@ -223,7 +187,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     );
 
     if (recentDup) {
-      playTone('error');
+      playTone('error', soundPreset, soundVolume);
       setLastResult({
         ok: false,
         title: lang === 'bn' ? 'ডুপ্লিকেট স্ক্যান বাতিল হয়েছে' : 'Duplicate Scan Blocked',
@@ -308,7 +272,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         },
       });
       onPendingChanged();
-      playTone('success');
+      playTone('success', soundPreset, soundVolume);
       setLastResult({
         ok: true,
         title: `${tokenRecord.nameBn} — ${scanMode} (Offline Queued)`,
@@ -346,16 +310,12 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         createdAt: now,
       });
 
-      const normalizedGuardianPhone = student
-        ? normalizePhoneForStorage(student.guardianWhatsapp, student.guardianPhone)
-        : '';
-
       if (holderType === 'student' && settings.whatsappEnabled && student?.guardianOptIn) {
         const notifId = `notif_${operationId}`;
         batch.set(doc(db, 'notification_queue', notifId), {
           eventId: operationId,
           recipientName: student.guardianName,
-          recipientPhone: normalizedGuardianPhone,
+          recipientPhone: student.guardianWhatsapp || student.guardianPhone,
           studentId: student.id,
           channel: 'WhatsApp',
           templateType:
@@ -373,11 +333,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
       await batch.commit();
 
-      const waDigits = student
-        ? toWhatsAppDigits(student.guardianWhatsapp, student.guardianPhone)
-        : '';
-
-      if (getApiAvailable() && holderType === 'student' && settings.whatsappEnabled && student?.guardianOptIn && waDigits) {
+      if (holderType === 'student' && settings.whatsappEnabled && student?.guardianOptIn) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
           void fetch('/api/whatsapp/dispatch', {
@@ -387,14 +343,14 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               Authorization: `Bearer ${idToken}`,
             },
             body: JSON.stringify({
-              to: waDigits,
+              to: student.guardianWhatsapp || student.guardianPhone,
               message: msgBn,
             }),
           });
         }
       }
 
-      playTone('success');
+      playTone('success', soundPreset, soundVolume);
       setLastResult({
         ok: true,
         title: `${lang === 'bn' ? tokenRecord.nameBn : tokenRecord.nameEn} — ${scanMode}`,
@@ -418,14 +374,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       try {
         setCameraError(null);
         stream = await navigator.mediaDevices.getUserMedia({
-          video: selectedCameraId
-            ? { deviceId: { exact: selectedCameraId } }
-            : { facingMode: 'environment' },
+          video: { facingMode: 'environment' },
         });
         if (cancelled || !videoRef.current) return;
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
-        void scanHardwareDevices(false);
 
         const tick = () => {
           if (cancelled || !videoRef.current || !canvasRef.current) return;
@@ -466,7 +419,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         stream.getTracks().forEach((tr) => tr.stop());
       }
     };
-  }, [cameraActive, scanMode, selectedDeviceId, selectedCameraId]);
+  }, [cameraActive, scanMode, selectedDeviceId]);
 
   const handleRegisterDevice = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -538,36 +491,19 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Live Camera Kiosk */}
         <div className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={selectedDeviceId}
-                onChange={(e) => setSelectedDeviceId(e.target.value)}
-                className="px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                {scanners.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name} ({d.location})
-                  </option>
-                ))}
-                {scanners.length === 0 && <option value="gate_entry_01">Web Kiosk Scanner</option>}
-              </select>
-
-              {videoInputs.length > 0 && (
-                <select
-                  value={selectedCameraId}
-                  onChange={(e) => setSelectedCameraId(e.target.value)}
-                  className="px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 max-w-[200px]"
-                >
-                  <option value="">{lang === 'bn' ? 'ডিফল্ট ক্যামেরা' : 'Default Camera'}</option>
-                  {videoInputs.map((cam, idx) => (
-                    <option key={cam.deviceId || idx} value={cam.deviceId}>
-                      {cam.label || `Camera #${idx + 1}`}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <select
+              value={selectedDeviceId}
+              onChange={(e) => setSelectedDeviceId(e.target.value)}
+              className="px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+            >
+              {scanners.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name} ({d.location})
+                </option>
+              ))}
+              {scanners.length === 0 && <option value="gate_entry_01">Web Kiosk Scanner</option>}
+            </select>
 
             <button
               type="button"
@@ -581,6 +517,57 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             </button>
           </div>
 
+          {/* Scanner Sound & Volume Controls */}
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2">
+              {soundPreset === 'mute' || soundVolume === 0 ? (
+                <VolumeX className="w-4 h-4 text-slate-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+              )}
+              <label className="font-medium text-slate-700 dark:text-slate-300">
+                {lang === 'bn' ? 'স্ক্যান শব্দ:' : 'Sound:'}
+              </label>
+              <select
+                value={soundPreset}
+                onChange={(e) => {
+                  const next = e.target.value as SoundPreset;
+                  setSoundPreset(next);
+                  playTone('success', next, soundVolume);
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="chime">{lang === 'bn' ? 'চাইম (Chime)' : 'Chime'}</option>
+                <option value="bell">{lang === 'bn' ? 'স্কুল ঘণ্টা (Bell)' : 'School Bell'}</option>
+                <option value="melody">{lang === 'bn' ? 'মেলোডি (Melody)' : 'Melody'}</option>
+                <option value="click">{lang === 'bn' ? 'ডিজিটাল বিপ (Beep)' : 'Digital Beep'}</option>
+                <option value="mute">{lang === 'bn' ? 'নিঃশব্দ (Mute)' : 'Mute'}</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2.5 flex-1 min-w-[180px] max-w-xs">
+              <span className="text-slate-500 whitespace-nowrap">
+                {lang === 'bn' ? 'ভলিউম:' : 'Vol:'}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={soundVolume}
+                onChange={(e) => setSoundVolume(Number(e.target.value))}
+                className="w-full accent-emerald-800"
+              />
+              <span className="font-mono w-9 text-right">{soundVolume}%</span>
+              <button
+                type="button"
+                onClick={() => playTone('success', soundPreset, soundVolume)}
+                className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                {lang === 'bn' ? 'শুনুন' : 'Test'}
+              </button>
+            </div>
+          </div>
+
           <div className="relative rounded-xl overflow-hidden bg-slate-950 aspect-video flex items-center justify-center border border-slate-800">
             <video ref={videoRef} playsInline muted className={`w-full h-full object-cover ${cameraActive ? 'block' : 'hidden'}`} />
             <canvas ref={canvasRef} className="hidden" />
@@ -589,8 +576,8 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                 <QrCode className="w-10 h-10 mx-auto text-slate-500" />
                 <p className="text-xs">
                   {lang === 'bn'
-                    ? 'স্বয়ংক্রিয় স্ক্যানিং শুরু করতে ক্যামেরা চালু করুন অথবা নিচে USB স্ক্যানার / QR টোকেন ব্যবহার করুন।'
-                    : 'Start camera for continuous QR detection, or focus the input below for a USB barcode/QR gun.'}
+                    ? 'স্বয়ংক্রিয় স্ক্যানিং শুরু করতে ক্যামেরা চালু করুন অথবা নিচে QR টোকেন যাচাই করুন।'
+                    : 'Start camera for continuous automatic QR detection, or verify a token below.'}
                 </p>
               </div>
             )}
@@ -603,25 +590,15 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             </div>
           )}
 
-          {/* Manual / USB Keyboard-Wedge QR Scanner Input */}
+          {/* Manual / Desktop QR Token Verification */}
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              {t('testScan')} ({lang === 'bn' ? 'USB স্ক্যানার ও ম্যানুয়াল ইনপুট' : 'USB Scanner & Manual'})
+              {t('testScan')}
             </label>
             <div className="flex gap-2">
               <input
                 value={manualToken}
                 onChange={(e) => setManualToken(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    const tok = manualToken.trim();
-                    if (tok) {
-                      void processQrToken(tok);
-                      setManualToken('');
-                    }
-                  }
-                }}
                 placeholder="QR_STD_2026_001"
                 className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
               />
@@ -722,69 +699,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               onSubmit={handleRegisterDevice}
               className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-slate-950 dark:text-white">
-                  {lang === 'bn' ? 'নতুন QR স্ক্যানার নিবন্ধন' : 'Register New Scanner Device'}
-                </h3>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={discoveringHardware}
-                    onClick={() => void scanHardwareDevices(false)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
-                  >
-                    <Search className="w-3.5 h-3.5 text-emerald-800 dark:text-emerald-400" />
-                    {lang === 'bn' ? 'স্ক্যানার খুঁজুন' : 'Search Scanners'}
-                  </button>
-                  {typeof navigator !== 'undefined' && 'serial' in navigator && (
-                    <button
-                      type="button"
-                      onClick={() => void scanHardwareDevices(true)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
-                    >
-                      <Usb className="w-3.5 h-3.5 text-emerald-800 dark:text-emerald-400" />
-                      {lang === 'bn' ? 'USB যুক্ত করুন' : 'Pair USB'}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {detectedHardware.length > 0 && (
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2">
-                  <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                    {lang === 'bn'
-                      ? `শনাক্তকৃত ডিভাইস (${detectedHardware.length})`
-                      : `Detected Hardware (${detectedHardware.length})`}
-                  </p>
-                  <div className="space-y-1.5">
-                    {detectedHardware.map((dev) => (
-                      <div
-                        key={dev.id}
-                        className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-800"
-                      >
-                        <span className="truncate font-mono text-[11px]">
-                          [{dev.kind.toUpperCase()}] {dev.label}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setNewDeviceName(dev.label.slice(0, 120));
-                            if (dev.kind === 'camera') setSelectedCameraId(dev.id);
-                          }}
-                          className="px-2 py-1 rounded bg-emerald-900 text-white text-[10px] font-medium shrink-0"
-                        >
-                          {lang === 'bn' ? 'ব্যবহার করুন' : 'Select'}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {discoveryNotice && (
-                <p className="text-[11px] text-slate-500 leading-relaxed">{discoveryNotice}</p>
-              )}
-
+              <h3 className="text-sm font-semibold text-slate-950 dark:text-white">
+                {lang === 'bn' ? 'নতুন QR স্ক্যানার নিবন্ধন' : 'Register New Scanner Device'}
+              </h3>
               <input
                 required
                 value={newDeviceName}

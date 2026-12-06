@@ -11,9 +11,8 @@ import {
   RotateCcw,
   Trash2,
   Link2,
-  Image as ImageIcon,
 } from 'lucide-react';
-import { deleteDoc, doc, getDoc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
   activeFirebaseConfig,
   auth,
@@ -21,21 +20,15 @@ import {
   handleFirestoreError,
   isCustomFirebaseConfig,
   OperationType,
-  saveStaticFirebaseConfig,
   testFirebaseConfigConnection,
   type FirebaseRuntimeConfig,
 } from '../../lib/firebase';
-import { readJsonResponse } from '../../lib/apiClient';
-import { toWhatsAppDigits } from '../../lib/phoneUtils';
 import { useT } from '../../i18n/translations';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
   type AuditLog,
-  type HomeBanner,
   type Language,
-  type LibraryBook,
-  type Notice,
   type NotificationQueueItem,
   type QrToken,
   type SchoolSettings,
@@ -53,13 +46,8 @@ interface SettingsAndLogsViewProps {
   students: StudentPrivateRecord[];
   teachers: TeacherPrivateRecord[];
   qrTokens?: QrToken[];
-  banners?: HomeBanner[];
-  notices?: Notice[];
-  libraryBooks?: LibraryBook[];
   notifications: NotificationQueueItem[];
   auditLogs: AuditLog[];
-  apiAvailable?: boolean;
-  kvAvailable?: boolean;
   serverCapabilities: { cloudinarySignedReady: boolean; whatsappReady: boolean };
   onCapabilitiesChange?: (caps: {
     cloudinarySignedReady: boolean;
@@ -75,13 +63,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   students,
   teachers,
   qrTokens = [],
-  banners = [],
-  notices = [],
-  libraryBooks = [],
   notifications,
   auditLogs,
-  apiAvailable = false,
-  kvAvailable = false,
   serverCapabilities,
   onCapabilitiesChange,
 }) => {
@@ -92,7 +75,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   const [confirmClearAudit, setConfirmClearAudit] = useState(false);
 
   const [subTab, setSubTab] = useState<
-    'general' | 'integrations' | 'firebase' | 'media' | 'whatsapp' | 'roles' | 'audit'
+    'general' | 'integrations' | 'firebase' | 'whatsapp' | 'roles' | 'audit'
   >('general');
   const [form, setForm] = useState<SchoolSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
@@ -100,11 +83,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     ok: boolean;
     text: string;
   } | null>(null);
-  const [cloudAssets, setCloudAssets] = useState<
-    { publicId: string; url: string; format?: string; bytes?: number; createdAt?: string }[]
-  >([]);
-  const [loadingCloudAssets, setLoadingCloudAssets] = useState(false);
-  const [cloudAssetsAvailable, setCloudAssetsAvailable] = useState(true);
 
   // Super Admin Server Integrations State
   const [integrationsLoading, setIntegrationsLoading] = useState(false);
@@ -140,7 +118,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   }, [settings]);
 
   useEffect(() => {
-    if (!apiAvailable || !isSuperAdmin || subTab !== 'integrations') return;
+    if (!isSuperAdmin || subTab !== 'integrations') return;
     let cancelled = false;
 
     const loadIntegrations = async () => {
@@ -152,7 +130,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           headers: { Authorization: `Bearer ${idToken}` },
         });
         if (!resp.ok || cancelled) return;
-        const data = await readJsonResponse<{
+        const data = (await resp.json()) as {
           cloudinaryCloudName: string;
           cloudinaryApiKey: string;
           hasCloudinaryApiSecret: boolean;
@@ -162,8 +140,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           hasWhatsappCloudToken: boolean;
           whatsappCloudTokenMasked: string;
           whatsappPhoneNumberId: string;
-        }>(resp);
-        if (cancelled || !data) return;
+        };
+        if (cancelled) return;
         setIntegForm((prev) => ({
           ...prev,
           cloudinaryCloudName: data.cloudinaryCloudName || '',
@@ -189,38 +167,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [apiAvailable, isSuperAdmin, subTab]);
-
-  const loadCloudinaryAssets = async () => {
-    if (!apiAvailable || !isAdmin) return;
-    setLoadingCloudAssets(true);
-    try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-      if (!idToken) return;
-      const resp = await fetch('/api/cloudinary/assets', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      if (!resp.ok) return;
-      const data = await readJsonResponse<{
-        available?: boolean;
-        assets?: { publicId: string; url: string; format?: string; bytes?: number; createdAt?: string }[];
-      }>(resp);
-      if (data) {
-        setCloudAssetsAvailable(data.available !== false);
-        setCloudAssets(Array.isArray(data.assets) ? data.assets : []);
-      }
-    } catch {
-      // ignore
-    } finally {
-      setLoadingCloudAssets(false);
-    }
-  };
-
-  useEffect(() => {
-    if (subTab === 'media' && isAdmin && apiAvailable) {
-      void loadCloudinaryAssets();
-    }
-  }, [subTab, isAdmin, apiAvailable]);
+  }, [isSuperAdmin, subTab]);
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -253,11 +200,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         duplicateScanWindowSec: Number(form.duplicateScanWindowSec) || 120,
         cloudinaryCloudName: (form.cloudinaryCloudName || '').trim(),
         cloudinaryUploadPreset: (form.cloudinaryUploadPreset || '').trim(),
-        classTeacherSignatureUrl: (form.classTeacherSignatureUrl || '').trim(),
-        headTeacherSignatureUrl: (form.headTeacherSignatureUrl || '').trim(),
-        examControllerNameBn: (form.examControllerNameBn || '').trim(),
-        examControllerNameEn: (form.examControllerNameEn || '').trim(),
-        examControllerSignatureUrl: (form.examControllerSignatureUrl || '').trim(),
         whatsappEnabled: Boolean(form.whatsappEnabled),
         updatedBy: user.uid,
         updatedAt: now,
@@ -266,7 +208,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         action: 'UPDATE_SCHOOL_SETTINGS',
         module: 'school_settings',
         targetId: 'main',
-        summary: 'Updated school profile, signatures, and academic settings',
+        summary: 'Updated school profile and academic settings',
         actorUid: user.uid,
         actorEmail: user.email,
         actorRole: user.role,
@@ -290,71 +232,46 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      const publicCloudName =
-        integForm.viteCloudinaryCloudName.trim() || integForm.cloudinaryCloudName.trim();
-      const publicPreset = integForm.cloudinaryUploadPreset.trim();
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Authentication token unavailable.');
 
-      let signedSaved = false;
-      let latestCaps = { ...serverCapabilities };
+      const resp = await fetch('/api/admin/integrations', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          cloudinaryCloudName: integForm.cloudinaryCloudName,
+          cloudinaryApiKey: integForm.cloudinaryApiKey,
+          cloudinaryApiSecret: integForm.cloudinaryApiSecret,
+          viteCloudinaryCloudName: integForm.viteCloudinaryCloudName,
+          cloudinaryUploadPreset: integForm.cloudinaryUploadPreset,
+          whatsappCloudToken: integForm.whatsappCloudToken,
+          whatsappPhoneNumberId: integForm.whatsappPhoneNumberId,
+        }),
+      });
 
-      if (apiAvailable && kvAvailable) {
-        const idToken = await auth.currentUser?.getIdToken();
-        if (!idToken) throw new Error('Authentication token unavailable.');
+      const result = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        cloudinarySignedReady?: boolean;
+        whatsappReady?: boolean;
+        hasCloudinaryApiSecret?: boolean;
+        cloudinaryApiSecretMasked?: string;
+        hasWhatsappCloudToken?: boolean;
+        whatsappCloudTokenMasked?: string;
+      };
 
-        const resp = await fetch('/api/admin/integrations', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            cloudinaryCloudName: integForm.cloudinaryCloudName,
-            cloudinaryApiKey: integForm.cloudinaryApiKey,
-            cloudinaryApiSecret: integForm.cloudinaryApiSecret,
-            viteCloudinaryCloudName: integForm.viteCloudinaryCloudName,
-            cloudinaryUploadPreset: integForm.cloudinaryUploadPreset,
-            whatsappCloudToken: integForm.whatsappCloudToken,
-            whatsappPhoneNumberId: integForm.whatsappPhoneNumberId,
-          }),
-        });
-
-        const result = await readJsonResponse<{
-          ok?: boolean;
-          error?: string;
-          cloudinarySignedReady?: boolean;
-          whatsappReady?: boolean;
-          hasCloudinaryApiSecret?: boolean;
-          cloudinaryApiSecretMasked?: string;
-          hasWhatsappCloudToken?: boolean;
-          whatsappCloudTokenMasked?: string;
-        }>(resp);
-
-        if (!resp.ok || !result?.ok) {
-          throw new Error(
-            result?.error ||
-              'Server API or Cloudflare SCHOOL_KV binding is not configured yet.'
-          );
-        }
-
-        signedSaved = true;
-        latestCaps = {
-          cloudinarySignedReady: Boolean(result.cloudinarySignedReady),
-          whatsappReady: Boolean(result.whatsappReady),
-        };
-        setIntegForm((prev) => ({
-          ...prev,
-          cloudinaryApiSecret: '',
-          whatsappCloudToken: '',
-          hasCloudinaryApiSecret: Boolean(result.hasCloudinaryApiSecret),
-          cloudinaryApiSecretMasked: result.cloudinaryApiSecretMasked || '',
-          hasWhatsappCloudToken: Boolean(result.hasWhatsappCloudToken),
-          whatsappCloudTokenMasked: result.whatsappCloudTokenMasked || '',
-        }));
+      if (!resp.ok || !result.ok) {
+        throw new Error(result.error || 'Failed to save integration credentials.');
       }
 
       // Sync non-secret public Cloudinary settings & immutable audit log to Firestore
       const batch = writeBatch(db);
       const now = serverTimestamp();
+      const publicCloudName =
+        integForm.viteCloudinaryCloudName.trim() || integForm.cloudinaryCloudName.trim();
       batch.set(doc(db, 'school_settings', 'main'), {
         nameBn: form.nameBn.trim(),
         nameEn: form.nameEn.trim(),
@@ -378,21 +295,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         earlyExitTime: form.earlyExitTime || '13:30',
         duplicateScanWindowSec: Number(form.duplicateScanWindowSec) || 120,
         cloudinaryCloudName: publicCloudName,
-        cloudinaryUploadPreset: publicPreset,
-        classTeacherSignatureUrl: (form.classTeacherSignatureUrl || '').trim(),
-        headTeacherSignatureUrl: (form.headTeacherSignatureUrl || '').trim(),
-        examControllerNameBn: (form.examControllerNameBn || '').trim(),
-        examControllerNameEn: (form.examControllerNameEn || '').trim(),
-        examControllerSignatureUrl: (form.examControllerSignatureUrl || '').trim(),
+        cloudinaryUploadPreset: integForm.cloudinaryUploadPreset.trim(),
         whatsappEnabled: Boolean(form.whatsappEnabled),
         updatedBy: user.uid,
         updatedAt: now,
       });
       batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: signedSaved ? 'UPDATE_INTEGRATION_SECRETS' : 'UPDATE_CLOUDINARY_PUBLIC',
+        action: 'UPDATE_INTEGRATION_SECRETS',
         module: 'integrations',
         targetId: 'cloudinary_whatsapp',
-        summary: `Updated Cloudinary (${publicCloudName || 'unset'}) integration settings`,
+        summary: `Updated Cloudinary (${publicCloudName || 'unset'}) and WhatsApp Cloud configuration`,
         actorUid: user.uid,
         actorEmail: user.email,
         actorRole: user.role,
@@ -400,19 +312,27 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       });
       await batch.commit();
 
-      if (signedSaved) {
-        onCapabilitiesChange?.(latestCaps);
-      }
+      setIntegForm((prev) => ({
+        ...prev,
+        cloudinaryApiSecret: '',
+        whatsappCloudToken: '',
+        hasCloudinaryApiSecret: Boolean(result.hasCloudinaryApiSecret),
+        cloudinaryApiSecretMasked: result.cloudinaryApiSecretMasked || '',
+        hasWhatsappCloudToken: Boolean(result.hasWhatsappCloudToken),
+        whatsappCloudTokenMasked: result.whatsappCloudTokenMasked || '',
+      }));
+
+      onCapabilitiesChange?.({
+        cloudinarySignedReady: Boolean(result.cloudinarySignedReady),
+        whatsappReady: Boolean(result.whatsappReady),
+      });
 
       setStatusMessage({
         ok: true,
-        text: signedSaved
-          ? lang === 'bn'
+        text:
+          lang === 'bn'
             ? 'Cloudinary ও WhatsApp কনফিগারেশন নিরাপদভাবে সার্ভারে সংরক্ষিত হয়েছে।'
-            : 'Cloudinary & WhatsApp configuration securely saved on server.'
-          : lang === 'bn'
-            ? 'Cloudinary Public Cloud Name ও Unsigned Preset Firestore-এ সংরক্ষিত হয়েছে (গোপন Token/Secret সংরক্ষণের জন্য Cloudflare SCHOOL_KV প্রয়োজন)।'
-            : 'Saved public Cloudinary Cloud Name & Unsigned Preset to Firestore (server secrets require SCHOOL_KV).',
+            : 'Cloudinary & WhatsApp configuration securely saved on server.',
       });
     } catch (err) {
       setStatusMessage({
@@ -482,23 +402,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      if (!apiAvailable || !kvAvailable) {
-        if (
-          !fbForm.projectId.trim() ||
-          !fbForm.appId.trim() ||
-          !fbForm.apiKey.trim() ||
-          !fbForm.authDomain.trim()
-        ) {
-          throw new Error('projectId, appId, apiKey, and authDomain are required.');
-        }
-        saveStaticFirebaseConfig({
-          ...fbForm,
-          firestoreDatabaseId: fbForm.firestoreDatabaseId.trim() || '(default)',
-        });
-        window.location.reload();
-        return;
-      }
-
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication token unavailable.');
 
@@ -524,12 +427,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         },
         body: JSON.stringify(fbForm),
       });
-      const result = await readJsonResponse<{ ok?: boolean; error?: string }>(resp);
-      if (!resp.ok || !result?.ok) {
-        throw new Error(
-          result?.error ||
-            'Firebase config API or Cloudflare SCHOOL_KV binding is not configured.'
-        );
+      const result = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || !result.ok) {
+        throw new Error(result.error || 'Failed to save Firebase configuration.');
       }
 
       window.location.reload();
@@ -546,11 +446,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     if (!isSuperAdmin) return;
     setSaving(true);
     try {
-      if (!apiAvailable || !kvAvailable) {
-        saveStaticFirebaseConfig(null);
-        window.location.reload();
-        return;
-      }
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication token unavailable.');
       const resp = await fetch('/api/admin/firebase-config', {
@@ -820,11 +715,10 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           message: lang === 'bn' ? item.messageBn : item.messageEn,
         }),
       });
-      const result = await readJsonResponse<{
+      const result = (await resp.json()) as {
         status: NotificationQueueItem['status'];
         errorReason?: string;
-      }>(resp);
-      if (!result) return;
+      };
       const batch = writeBatch(db);
       batch.update(doc(db, 'notification_queue', item.id), {
         status: result.status || 'Pending',
@@ -837,248 +731,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
   };
 
-  interface MediaItem {
-    key: string;
-    label: string;
-    sourceLabel: string;
-    url: string;
-    publicId?: string;
-    collection?: 'home_banners' | 'notices' | 'students' | 'teachers' | 'library_books' | 'school_settings';
-    docId?: string;
-    field?: string;
-  }
-
-  const mediaItems: MediaItem[] = [];
-  if (settings.logoUrl) {
-    mediaItems.push({
-      key: 'settings_logo',
-      label: lang === 'bn' ? 'স্কুলের লোগো' : 'School Crest',
-      sourceLabel: 'Settings',
-      url: settings.logoUrl,
-      collection: 'school_settings',
-      docId: 'main',
-      field: 'logoUrl',
-    });
-  }
-  if (settings.headTeacherPhotoUrl) {
-    mediaItems.push({
-      key: 'settings_head',
-      label: lang === 'bn' ? 'প্রধান শিক্ষকের ছবি' : 'Head Teacher Photo',
-      sourceLabel: 'Settings',
-      url: settings.headTeacherPhotoUrl,
-      collection: 'school_settings',
-      docId: 'main',
-      field: 'headTeacherPhotoUrl',
-    });
-  }
-  if (settings.classTeacherSignatureUrl) {
-    mediaItems.push({
-      key: 'settings_ct_sig',
-      label: lang === 'bn' ? 'শ্রেণি শিক্ষকের স্বাক্ষর' : 'Class Teacher Signature',
-      sourceLabel: 'Marksheet',
-      url: settings.classTeacherSignatureUrl,
-      collection: 'school_settings',
-      docId: 'main',
-      field: 'classTeacherSignatureUrl',
-    });
-  }
-  if (settings.examControllerSignatureUrl) {
-    mediaItems.push({
-      key: 'settings_ec_sig',
-      label: lang === 'bn' ? 'পরীক্ষা নিয়ন্ত্রকের স্বাক্ষর' : 'Exam Controller Signature',
-      sourceLabel: 'Marksheet',
-      url: settings.examControllerSignatureUrl,
-      collection: 'school_settings',
-      docId: 'main',
-      field: 'examControllerSignatureUrl',
-    });
-  }
-  if (settings.headTeacherSignatureUrl) {
-    mediaItems.push({
-      key: 'settings_ht_sig',
-      label: lang === 'bn' ? 'প্রধান শিক্ষকের স্বাক্ষর' : 'Head Teacher Signature',
-      sourceLabel: 'Marksheet',
-      url: settings.headTeacherSignatureUrl,
-      collection: 'school_settings',
-      docId: 'main',
-      field: 'headTeacherSignatureUrl',
-    });
-  }
-  banners.forEach((b) => {
-    if (b.imageUrl) {
-      mediaItems.push({
-        key: `banner_${b.id}`,
-        label: lang === 'bn' ? b.titleBn : b.titleEn,
-        sourceLabel: 'Banner',
-        url: b.imageUrl,
-        publicId: b.cloudinaryPublicId,
-        collection: 'home_banners',
-        docId: b.id,
-        field: 'imageUrl',
-      });
-    }
-  });
-  notices.forEach((n) => {
-    if (n.imageUrl) {
-      mediaItems.push({
-        key: `notice_${n.id}`,
-        label: lang === 'bn' ? n.titleBn : n.titleEn,
-        sourceLabel: 'Notice',
-        url: n.imageUrl,
-        publicId: n.cloudinaryPublicId,
-        collection: 'notices',
-        docId: n.id,
-        field: 'imageUrl',
-      });
-    }
-  });
-  students.forEach((s) => {
-    if (s.photoUrl) {
-      mediaItems.push({
-        key: `stu_${s.id}`,
-        label: `${lang === 'bn' ? s.nameBn : s.nameEn} (${s.studentCode})`,
-        sourceLabel: 'Student',
-        url: s.photoUrl,
-        publicId: s.cloudinaryPublicId,
-        collection: 'students',
-        docId: s.id,
-        field: 'photoUrl',
-      });
-    }
-  });
-  teachers.forEach((tch) => {
-    if (tch.photoUrl) {
-      mediaItems.push({
-        key: `tch_${tch.id}`,
-        label: `${lang === 'bn' ? tch.nameBn : tch.nameEn} (${tch.teacherCode})`,
-        sourceLabel: tch.roleType === 'staff' ? 'Staff' : 'Teacher',
-        url: tch.photoUrl,
-        publicId: tch.cloudinaryPublicId,
-        collection: 'teachers',
-        docId: tch.id,
-        field: 'photoUrl',
-      });
-    }
-  });
-  libraryBooks.forEach((bk) => {
-    if (bk.coverUrl) {
-      mediaItems.push({
-        key: `book_${bk.id}`,
-        label: `${lang === 'bn' ? bk.titleBn : bk.titleEn} (${bk.bookCode})`,
-        sourceLabel: 'Library',
-        url: bk.coverUrl,
-        publicId: bk.cloudinaryPublicId,
-        collection: 'library_books',
-        docId: bk.id,
-        field: 'coverUrl',
-      });
-    }
-  });
-  cloudAssets.forEach((asset) => {
-    if (!mediaItems.some((m) => m.publicId === asset.publicId || m.url === asset.url)) {
-      mediaItems.push({
-        key: `cloud_${asset.publicId}`,
-        label: asset.publicId,
-        sourceLabel: 'Cloudinary',
-        url: asset.url,
-        publicId: asset.publicId,
-      });
-    }
-  });
-
-  const handleDeleteMediaItem = async (item: MediaItem) => {
-    if (!isAdmin) return;
-    setSaving(true);
-    setStatusMessage(null);
-    try {
-      if (item.publicId && apiAvailable && serverCapabilities.cloudinarySignedReady) {
-        const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-        if (idToken) {
-          await fetch('/api/cloudinary/delete', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({ publicId: item.publicId }),
-          }).catch(() => {});
-        }
-      }
-
-      const now = serverTimestamp();
-      if (item.collection === 'home_banners' && item.docId) {
-        await updateDoc(doc(db, 'home_banners', item.docId), {
-          imageUrl: '',
-          cloudinaryPublicId: '',
-          active: false,
-          updatedAt: now,
-        });
-      } else if (item.collection === 'notices' && item.docId) {
-        await updateDoc(doc(db, 'notices', item.docId), {
-          imageUrl: '',
-          cloudinaryPublicId: '',
-          updatedAt: now,
-        });
-      } else if (item.collection === 'students' && item.docId) {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'students', item.docId), {
-          photoUrl: '',
-          cloudinaryPublicId: '',
-          updatedAt: now,
-        });
-        batch.update(doc(db, 'student_public_profiles', item.docId), {
-          photoUrl: '',
-          cloudinaryPublicId: '',
-          updatedBy: user.uid,
-          updatedAt: now,
-        });
-        await batch.commit();
-      } else if (item.collection === 'teachers' && item.docId) {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'teachers', item.docId), {
-          photoUrl: '',
-          cloudinaryPublicId: '',
-          updatedAt: now,
-        });
-        batch.update(doc(db, 'teacher_public_profiles', item.docId), {
-          photoUrl: '',
-          cloudinaryPublicId: '',
-          updatedBy: user.uid,
-          updatedAt: now,
-        });
-        await batch.commit();
-      } else if (item.collection === 'library_books' && item.docId) {
-        await updateDoc(doc(db, 'library_books', item.docId), {
-          coverUrl: '',
-          cloudinaryPublicId: '',
-          updatedAt: now,
-        });
-      } else if (item.collection === 'school_settings' && item.field) {
-        await updateDoc(doc(db, 'school_settings', 'main'), {
-          [item.field]: '',
-          updatedBy: user.uid,
-          updatedAt: now,
-        });
-      }
-
-      if (item.publicId) {
-        setCloudAssets((prev) => prev.filter((a) => a.publicId !== item.publicId));
-      }
-
-      setStatusMessage({
-        ok: true,
-        text: lang === 'bn' ? 'ছবিটি সফলভাবে মুছে ফেলা হয়েছে।' : 'Image removed successfully.',
-      });
-    } catch (err) {
-      setStatusMessage({
-        ok: false,
-        text: err instanceof Error ? err.message : 'Failed to delete media asset.',
-      });
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div>
@@ -1087,8 +739,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
           {lang === 'bn'
-            ? 'স্কুল প্রোফাইল, স্বাক্ষর, Cloudinary ও WhatsApp কী (Super Admin), Firebase ব্যবস্থা, মিডিয়া, রোল ও অডিট লগ'
-            : 'School profile, marksheet signatures, Super Admin keys, Firebase setup, media gallery, RBAC roles, and audit logs.'}
+            ? 'স্কুল প্রোফাইল, Cloudinary ও WhatsApp কী (Super Admin), Firebase ব্যবস্থা, রোল ও অডিট লগ'
+            : 'School profile, Super Admin Cloudinary & WhatsApp keys, Firebase system setup, RBAC roles, and audit logs.'}
         </p>
       </div>
 
@@ -1105,11 +757,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               'firebase',
               lang === 'bn' ? 'Firebase ব্যবস্থা' : 'Firebase Config',
               isSuperAdmin,
-            ],
-            [
-              'media',
-              lang === 'bn' ? 'আপলোডকৃত ছবি' : 'Media',
-              isAdmin,
             ],
             ['whatsapp', 'WhatsApp Queue', true],
             ['roles', lang === 'bn' ? 'ব্যবহারকারী ও অনুমতি' : 'User Roles', true],
@@ -1368,31 +1015,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <div>
-              <label className="block mb-1 font-medium font-mono">
-                Cloudinary Cloud Name ({lang === 'bn' ? 'স্ট্যাটিক আপলোড' : 'Browser Upload'})
-              </label>
-              <input
-                value={form.cloudinaryCloudName || ''}
-                onChange={(e) => setForm({ ...form, cloudinaryCloudName: e.target.value })}
-                placeholder="e.g. dxyz123abc"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 font-medium font-mono">
-                Cloudinary Unsigned Upload Preset
-              </label>
-              <input
-                value={form.cloudinaryUploadPreset || ''}
-                onChange={(e) => setForm({ ...form, cloudinaryUploadPreset: e.target.value })}
-                placeholder="e.g. school_portal_unsigned"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-              />
-            </div>
-          </div>
-
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
             <CloudinaryImageUpload
               lang={lang}
@@ -1418,75 +1040,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 setForm((prev) => ({ ...prev, headTeacherPhotoUrl: res.secureUrl }))
               }
             />
-          </div>
-
-          <div className="space-y-4 pt-4 border-t border-slate-100 dark:border-slate-800">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-              {lang === 'bn'
-                ? 'মার্কশিট ও অফিসিয়াল স্বাক্ষর (Marksheet Signatures)'
-                : 'Marksheet & Official Signatures'}
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block mb-1 font-medium">
-                  {lang === 'bn' ? 'পরীক্ষা নিয়ন্ত্রকের নাম (বাংলা)' : 'Exam Controller Name (BN)'}
-                </label>
-                <input
-                  value={form.examControllerNameBn || ''}
-                  onChange={(e) =>
-                    setForm({ ...form, examControllerNameBn: e.target.value })
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">
-                  {lang === 'bn' ? 'পরীক্ষা নিয়ন্ত্রকের নাম (ইংরেজি)' : 'Exam Controller Name (EN)'}
-                </label>
-                <input
-                  value={form.examControllerNameEn || ''}
-                  onChange={(e) =>
-                    setForm({ ...form, examControllerNameEn: e.target.value })
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <CloudinaryImageUpload
-                lang={lang}
-                folder="school/marksheet"
-                currentUrl={form.classTeacherSignatureUrl}
-                cloudName={form.cloudinaryCloudName}
-                uploadPreset={form.cloudinaryUploadPreset}
-                label={lang === 'bn' ? 'শ্রেণি শিক্ষকের স্বাক্ষর' : 'Class Teacher Signature'}
-                onUploaded={(res) =>
-                  setForm((prev) => ({ ...prev, classTeacherSignatureUrl: res.secureUrl }))
-                }
-              />
-              <CloudinaryImageUpload
-                lang={lang}
-                folder="school/marksheet"
-                currentUrl={form.examControllerSignatureUrl}
-                cloudName={form.cloudinaryCloudName}
-                uploadPreset={form.cloudinaryUploadPreset}
-                label={lang === 'bn' ? 'পরীক্ষা নিয়ন্ত্রকের স্বাক্ষর' : 'Exam Controller Signature'}
-                onUploaded={(res) =>
-                  setForm((prev) => ({ ...prev, examControllerSignatureUrl: res.secureUrl }))
-                }
-              />
-              <CloudinaryImageUpload
-                lang={lang}
-                folder="school/marksheet"
-                currentUrl={form.headTeacherSignatureUrl}
-                cloudName={form.cloudinaryCloudName}
-                uploadPreset={form.cloudinaryUploadPreset}
-                label={lang === 'bn' ? 'প্রধান শিক্ষকের স্বাক্ষর' : 'Head Teacher Signature'}
-                onUploaded={(res) =>
-                  setForm((prev) => ({ ...prev, headTeacherSignatureUrl: res.secureUrl }))
-                }
-              />
-            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
@@ -1538,24 +1091,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
             {integrationsLoading && <span className="text-slate-500">Loading...</span>}
           </div>
-
-          {(!apiAvailable || !kvAvailable) && (
-            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <p className="font-semibold">
-                  {lang === 'bn'
-                    ? 'Static হোস্টিং মোড সক্রিয় (SCHOOL_KV সার্ভার যুক্ত নয়)'
-                    : 'Static Hosting Mode Active (Server SCHOOL_KV Not Bound)'}
-                </p>
-                <p className="opacity-90 leading-relaxed">
-                  {lang === 'bn'
-                    ? 'আপনি এখান থেকে Cloudinary Public Cloud Name ও Unsigned Preset সরাসরি সংরক্ষণ করতে পারবেন। তবে CLOUDINARY_API_SECRET ও WHATSAPP_CLOUD_TOKEN নিরাপদে সংরক্ষণের জন্য Cloudflare Pages Functions + SCHOOL_KV প্রয়োজন।'
-                    : 'You can save your Cloudinary Public Cloud Name & Unsigned Upload Preset directly here. Server secrets (CLOUDINARY_API_SECRET, WHATSAPP_CLOUD_TOKEN) require Cloudflare Pages Functions + SCHOOL_KV.'}
-                </p>
-              </div>
-            </div>
-          )}
 
           {/* Cloudinary Fields */}
           <div className="space-y-4">
@@ -1914,95 +1449,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </form>
       )}
 
-      {subTab === 'media' && isAdmin && (
-        <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
-            <div>
-              <h2 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                <ImageIcon className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
-                <span>
-                  {lang === 'bn'
-                    ? `আপলোডকৃত ছবি ও মিডিয়া গ্যালারি (${mediaItems.length})`
-                    : `Uploaded Media & Image Manager (${mediaItems.length})`}
-                </span>
-              </h2>
-              <p className="text-slate-500 dark:text-slate-400 mt-0.5">
-                {lang === 'bn'
-                  ? 'ব্যানার, নোটিশ, শিক্ষার্থী, শিক্ষক, লাইব্রেরী ও স্বাক্ষরের ছবি পরিচালনা ও মুছুন।'
-                  : 'Inspect and remove uploaded images across banners, notices, students, teachers, library, and marksheet signatures.'}
-              </p>
-            </div>
-            {apiAvailable && (
-              <button
-                type="button"
-                disabled={loadingCloudAssets}
-                onClick={() => void loadCloudinaryAssets()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingCloudAssets ? 'animate-spin' : ''}`} />
-                {lang === 'bn' ? 'Cloudinary সিঙ্ক' : 'Sync Cloudinary'}
-              </button>
-            )}
-          </div>
-
-          {!cloudAssetsAvailable && apiAvailable && (
-            <p className="text-[11px] text-amber-700 dark:text-amber-400">
-              {lang === 'bn'
-                ? 'নোট: সম্পূর্ণ Cloudinary ফোল্ডার তালিকা ও রিমোট ডিলিটের জন্য Super Admin Integrations-এ CLOUDINARY_API_KEY ও CLOUDINARY_API_SECRET যুক্ত করুন।'
-                : 'Note: Add CLOUDINARY_API_KEY & CLOUDINARY_API_SECRET in Integrations to list and delete remote Cloudinary assets directly.'}
-            </p>
-          )}
-
-          {mediaItems.length === 0 ? (
-            <div className="py-12 text-center text-slate-500">
-              {lang === 'bn' ? 'কোনো আপলোডকৃত ছবি পাওয়া যায়নি।' : 'No uploaded images found yet.'}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-              {mediaItems.map((item) => (
-                <div
-                  key={item.key}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-slate-950/60 flex flex-col justify-between"
-                >
-                  <div className="aspect-[16/10] bg-slate-100 dark:bg-slate-900 overflow-hidden">
-                    <img
-                      src={item.url}
-                      alt={item.label}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="p-3 space-y-2">
-                    <div>
-                      <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-900/10 text-emerald-900 dark:text-emerald-300 text-[10px] font-semibold">
-                        {item.sourceLabel}
-                      </span>
-                      <p className="font-semibold text-slate-900 dark:text-white truncate mt-1">
-                        {item.label}
-                      </p>
-                      {item.publicId && (
-                        <p className="font-mono text-[10px] text-slate-500 truncate">
-                          {item.publicId}
-                        </p>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void handleDeleteMediaItem(item)}
-                      className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-medium"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      {t('delete')}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
       {subTab === 'whatsapp' && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
           <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
@@ -2059,15 +1505,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {notifications.map((n) => {
-                const waDigits = toWhatsAppDigits(n.recipientPhone);
-                return (
+              {notifications.map((n) => (
                 <tr key={n.id}>
                   <td className="py-3 px-4">
                     <p className="font-semibold">{n.recipientName}</p>
-                    <p className="font-mono text-slate-500">
-                      {waDigits ? `+${waDigits}` : n.recipientPhone || '-'}
-                    </p>
+                    <p className="font-mono text-slate-500">{n.recipientPhone || '-'}</p>
                   </td>
                   <td className="py-3 px-4 font-mono">{n.templateType}</td>
                   <td className="py-3 px-4 max-w-md">
@@ -2076,21 +1518,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   <td className="py-3 px-4 font-semibold">{n.status}</td>
                   <td className="py-3 px-4 text-right">
                     <div className="inline-flex items-center gap-1.5">
-                      {waDigits ? (
-                        <a
-                          href={`https://wa.me/${waDigits}?text=${encodeURIComponent(lang === 'bn' ? n.messageBn : n.messageEn)}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
-                        >
-                          WhatsApp
-                        </a>
-                      ) : (
-                        <span className="text-[10px] text-amber-600 dark:text-amber-400">
-                          {lang === 'bn' ? 'অসম্পূর্ণ নম্বর' : 'Invalid Phone'}
-                        </span>
-                      )}
-                      {apiAvailable && waDigits && n.status !== 'Delivered' && (
+                      {n.recipientPhone && n.status !== 'Delivered' && (
                         <button
                           type="button"
                           onClick={() => handleRetryNotification(n)}
@@ -2112,8 +1540,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     </div>
                   </td>
                 </tr>
-                );
-              })}
+              ))}
               {notifications.length === 0 && (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-slate-500">

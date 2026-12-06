@@ -1,5 +1,4 @@
 import { auth } from './firebase';
-import { getApiAvailable, readJsonResponse } from './apiClient';
 
 export type CloudinaryFolder =
   | 'school/banners'
@@ -7,8 +6,7 @@ export type CloudinaryFolder =
   | 'school/teachers'
   | 'school/notices'
   | 'school/branding'
-  | 'school/library'
-  | 'school/marksheet';
+  | 'school/library';
 
 export interface CloudinaryUploadResult {
   secureUrl: string;
@@ -98,43 +96,39 @@ export async function uploadToCloudinary(options: {
     signature?: string;
   } = { signed: false };
 
-  let serverPublicCloudName = '';
-  let serverPublicUploadPreset = '';
-
-  if (getApiAvailable()) {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-    if (idToken) {
-      try {
-        const signResp = await fetch('/api/cloudinary/sign', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({ folder: options.folder }),
-        });
-        if (signResp.ok) {
-          const parsedSign = await readJsonResponse<typeof signedPayload>(signResp);
-          if (parsedSign) signedPayload = parsedSign;
-        }
-      } catch {
-        // Fallback to unsigned preset below
-      }
-    }
-
+  const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+  if (idToken) {
     try {
-      const healthResp = await fetch('/api/health');
-      if (healthResp.ok) {
-        const healthData = await readJsonResponse<{
-          publicCloudName?: string;
-          publicUploadPreset?: string;
-        }>(healthResp);
-        serverPublicCloudName = healthData?.publicCloudName || '';
-        serverPublicUploadPreset = healthData?.publicUploadPreset || '';
+      const signResp = await fetch('/api/cloudinary/sign', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ folder: options.folder }),
+      });
+      if (signResp.ok) {
+        signedPayload = await signResp.json();
       }
     } catch {
-      // ignore
+      // Fallback to unsigned preset below
     }
+  }
+
+  let serverPublicCloudName = '';
+  let serverPublicUploadPreset = '';
+  try {
+    const healthResp = await fetch('/api/health');
+    if (healthResp.ok) {
+      const healthData = (await healthResp.json()) as {
+        publicCloudName?: string;
+        publicUploadPreset?: string;
+      };
+      serverPublicCloudName = healthData.publicCloudName || '';
+      serverPublicUploadPreset = healthData.publicUploadPreset || '';
+    }
+  } catch {
+    // ignore
   }
 
   const effectiveCloudName =

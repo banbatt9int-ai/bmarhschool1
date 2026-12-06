@@ -16,17 +16,12 @@ import {
   ShieldCheck,
   KeyRound,
   GraduationCap,
-  Library,
-  PhoneCall,
-  MessageCircle,
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
-import { DEFAULT_DEMO_LIBRARY_BOOKS, SCHOOL_IMAGES } from '../lib/defaultSchoolData';
-import { toTelHref, toWhatsAppDigits } from '../lib/phoneUtils';
+import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
 import type {
   HomeBanner,
   Language,
-  LibraryBook,
   Notice,
   SchoolSettings,
   StudentPublicProfile,
@@ -42,12 +37,10 @@ interface PublicPortalProps {
   settings: SchoolSettings;
   banners: HomeBanner[];
   notices: Notice[];
-  libraryBooks?: LibraryBook[];
   studentsPublic: StudentPublicProfile[];
   teachersPublic: TeacherPublicProfile[];
   user: UserAccount | null;
   isOffline: boolean;
-  apiAvailable?: boolean;
   onSignInClick: () => void;
   onCredentialLogin: (userId: string, password: string) => Promise<string | null>;
   onOpenPortal: () => void;
@@ -61,12 +54,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   settings,
   banners,
   notices,
-  libraryBooks = DEFAULT_DEMO_LIBRARY_BOOKS,
   studentsPublic,
   teachersPublic,
   user,
   isOffline,
-  apiAvailable = false,
   onSignInClick,
   onCredentialLogin,
   onOpenPortal,
@@ -79,11 +70,6 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   const [selectedNotice, setSelectedNotice] = useState<Notice | null>(null);
   const [directoryRoleFilter, setDirectoryRoleFilter] = useState<'all' | 'teacher' | 'staff'>('all');
   const [directorySearch, setDirectorySearch] = useState('');
-  const [libraryCategory, setLibraryCategory] = useState<
-    'All' | 'Textbooks' | 'Science_Reference' | 'Literature' | 'General'
-  >('All');
-  const [librarySearch, setLibrarySearch] = useState('');
-  const [phoneActionsOpen, setPhoneActionsOpen] = useState(false);
 
   // Portal Login Modal state
   const [loginModalOpen, setLoginModalOpen] = useState(false);
@@ -136,24 +122,6 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
       );
     });
 
-  const filteredLibraryBooks = (libraryBooks.length > 0 ? libraryBooks : DEFAULT_DEMO_LIBRARY_BOOKS)
-    .filter((book) => (libraryCategory === 'All' ? true : book.category === libraryCategory))
-    .filter((book) => {
-      const q = librarySearch.trim().toLowerCase();
-      if (!q) return true;
-      return (
-        book.titleBn.toLowerCase().includes(q) ||
-        book.titleEn.toLowerCase().includes(q) ||
-        book.authorBn.toLowerCase().includes(q) ||
-        book.authorEn.toLowerCase().includes(q) ||
-        book.bookCode.toLowerCase().includes(q) ||
-        (book.classLevel || '').toLowerCase().includes(q)
-      );
-    });
-
-  const phoneTelHref = toTelHref(settings.phone);
-  const phoneWaDigits = toWhatsAppDigits(settings.phone);
-
   const handleCredSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setCredError(null);
@@ -184,20 +152,12 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100">
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-40 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
+        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
           <a
             href="#top"
-            className="flex items-center gap-2.5 min-w-0 max-w-[220px] sm:max-w-xs md:max-w-sm"
+            className="text-base sm:text-lg font-bold tracking-tight text-emerald-950 dark:text-white whitespace-nowrap shrink-0 truncate max-w-[240px] sm:max-w-none"
           >
-            <img
-              src={settings.logoUrl || SCHOOL_IMAGES.crestEmblem}
-              alt={schoolName}
-              referrerPolicy="no-referrer"
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover shrink-0 border border-slate-200 dark:border-slate-700 bg-white"
-            />
-            <span className="text-sm sm:text-lg font-bold tracking-tight text-emerald-950 dark:text-white truncate">
-              {schoolName}
-            </span>
+            {schoolName}
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
@@ -220,12 +180,6 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               {t('directory')}
             </a>
             <a
-              href="#library"
-              className="hover:text-emerald-900 dark:hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
-            >
-              {t('library')}
-            </a>
-            <a
               href="#about"
               className="hover:text-emerald-900 dark:hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
             >
@@ -238,7 +192,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               <button
                 type="button"
                 onClick={onOpenPortal}
-                className="px-3.5 sm:px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs sm:text-sm font-medium hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
+                className="px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs sm:text-sm font-medium hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
               >
                 {t('openDashboard')}
               </button>
@@ -249,20 +203,12 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   setCredError(null);
                   setLoginModalOpen(true);
                 }}
-                className="px-3.5 sm:px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs sm:text-sm font-medium hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
+                className="px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs sm:text-sm font-medium hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
               >
                 {t('portalLogin')}
               </button>
             )}
           </div>
-        </div>
-        {/* Mobile Quick Anchor Strip */}
-        <div className="md:hidden border-t border-slate-100 dark:border-slate-900 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium text-slate-600 dark:text-slate-300">
-          <a href="#top" className="whitespace-nowrap shrink-0 hover:text-emerald-800">{t('home')}</a>
-          <a href="#notices" className="whitespace-nowrap shrink-0 hover:text-emerald-800">{t('notices')}</a>
-          <a href="#directory" className="whitespace-nowrap shrink-0 hover:text-emerald-800">{t('directory')}</a>
-          <a href="#library" className="whitespace-nowrap shrink-0 hover:text-emerald-800">{t('library')}</a>
-          <a href="#about" className="whitespace-nowrap shrink-0 hover:text-emerald-800">{t('about')}</a>
         </div>
       </header>
 
@@ -319,84 +265,70 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
           </div>
         </div>
 
-        {/* Main Hero Carousel Frame (Mobile stacked + Desktop overlay, zero Login button clutter) */}
-        <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900 w-full">
+        {/* Main Hero Carousel Frame */}
+        <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900 aspect-[16/9] max-h-[540px] w-full">
           {currentBanner ? (
-            <div className="md:relative md:aspect-[16/9] md:max-h-[540px] w-full">
-              <div className="relative aspect-[16/9] md:aspect-auto md:h-full w-full overflow-hidden">
-                <img
-                  src={currentBanner.imageUrl || SCHOOL_IMAGES.campusHero}
-                  alt={lang === 'bn' ? currentBanner.titleBn : currentBanner.titleEn}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-                <div className="hidden md:block absolute inset-0 bg-gradient-to-t from-slate-950/95 via-slate-950/45 to-slate-950/15" />
+            <>
+              <img
+                src={currentBanner.imageUrl || SCHOOL_IMAGES.campusHero}
+                alt={lang === 'bn' ? currentBanner.titleBn : currentBanner.titleEn}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-slate-950/15" />
 
-                {activeBanners.length > 1 && (
-                  <div className="md:hidden absolute bottom-3 right-3 flex items-center gap-1.5 bg-slate-950/75 backdrop-blur-xs rounded-lg px-2 py-1">
-                    <button
-                      type="button"
-                      aria-label="Previous banner"
-                      onClick={() =>
-                        setSlideIdx((prev) => (prev - 1 + activeBanners.length) % activeBanners.length)
-                      }
-                      className="p-1 text-white"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <span className="text-[11px] font-mono text-white tabular-nums">
-                      {(slideIdx % activeBanners.length) + 1}/{activeBanners.length}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Next banner"
-                      onClick={() => setSlideIdx((prev) => (prev + 1) % activeBanners.length)}
-                      className="p-1 text-white"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="p-5 sm:p-6 md:p-10 md:absolute md:inset-x-0 md:bottom-0 bg-slate-900 md:bg-transparent flex flex-col md:flex-row md:items-end justify-between gap-4 sm:gap-6">
-                <div className="max-w-2xl space-y-2.5 sm:space-y-3">
-                  <div className="flex items-center gap-2.5">
+              <div className="absolute inset-x-0 bottom-0 p-6 sm:p-10 flex flex-col md:flex-row md:items-end justify-between gap-6">
+                <div className="max-w-2xl space-y-3">
+                  <div className="flex items-center gap-3">
                     <img
                       src={settings.logoUrl || SCHOOL_IMAGES.crestEmblem}
                       alt={schoolName}
                       referrerPolicy="no-referrer"
-                      className="w-9 h-9 sm:w-11 sm:h-11 rounded-lg object-cover bg-white p-0.5 shrink-0"
+                      className="w-11 h-11 rounded-lg object-cover bg-white p-0.5"
                     />
                     <span className="text-xs font-medium text-amber-300 tracking-wide">
                       {lang === 'bn' ? settings.nameBn : settings.nameEn}
                     </span>
                   </div>
-                  <h1 className="text-xl sm:text-3xl md:text-4xl font-bold text-white leading-snug tracking-tight">
+                  <h1 className="text-2xl sm:text-4xl font-bold text-white leading-tight tracking-tight">
                     {lang === 'bn' ? currentBanner.titleBn : currentBanner.titleEn}
                   </h1>
                   {(currentBanner.descriptionBn || currentBanner.descriptionEn) && (
-                    <p className="text-xs sm:text-sm md:text-base text-slate-200 leading-relaxed max-w-xl">
+                    <p className="text-sm sm:text-base text-slate-200 leading-relaxed max-w-xl">
                       {lang === 'bn' ? currentBanner.descriptionBn : currentBanner.descriptionEn}
                     </p>
                   )}
-                  {currentBanner.linkUrl && (
-                    <div className="pt-1">
+                  <div className="pt-2 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={
+                        user
+                          ? onOpenPortal
+                          : () => {
+                              setCredError(null);
+                              setLoginModalOpen(true);
+                            }
+                      }
+                      className="px-5 py-2.5 rounded-lg bg-amber-500 text-slate-950 text-sm font-semibold hover:bg-amber-400 transition-colors whitespace-nowrap"
+                    >
+                      {user ? t('openDashboard') : t('portalLogin')}
+                    </button>
+                    {currentBanner.linkUrl && (
                       <a
                         href={currentBanner.linkUrl}
                         target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/15 text-white text-xs sm:text-sm font-medium hover:bg-white/25 transition-colors whitespace-nowrap"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-white/15 text-white text-sm font-medium hover:bg-white/25 transition-colors whitespace-nowrap"
                       >
                         {lang === 'bn' ? 'বিস্তারিত দেখুন' : 'Learn More'}
                         <ExternalLink className="w-4 h-4" />
                       </a>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
 
                 {activeBanners.length > 1 && (
-                  <div className="hidden md:flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
                       aria-label="Previous banner"
@@ -421,9 +353,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   </div>
                 )}
               </div>
-            </div>
+            </>
           ) : (
-            <div className="w-full h-56 flex items-center justify-center text-slate-400">
+            <div className="w-full h-full flex items-center justify-center text-slate-400">
               {schoolName}
             </div>
           )}
@@ -619,45 +551,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               </div>
               <div className="flex items-start gap-3">
                 <Phone className="w-4 h-4 text-emerald-800 dark:text-emerald-400 mt-1 shrink-0" />
-                <div className="space-y-1.5">
+                <div>
                   <p className="text-xs text-slate-500">{lang === 'bn' ? 'ফোন' : 'Phone'}</p>
-                  {settings.phone ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setPhoneActionsOpen((prev) => !prev)}
-                        className="font-medium font-mono text-emerald-900 dark:text-emerald-400 hover:underline text-left"
-                      >
-                        {settings.phone}
-                      </button>
-                      {phoneActionsOpen && (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          {phoneTelHref && (
-                            <a
-                              href={phoneTelHref}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-900 text-white text-[11px] font-medium hover:bg-emerald-800"
-                            >
-                              <PhoneCall className="w-3 h-3" />
-                              {lang === 'bn' ? 'সরাসরি কল' : 'Direct Call'}
-                            </a>
-                          )}
-                          {phoneWaDigits && (
-                            <a
-                              href={`https://wa.me/${phoneWaDigits}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700"
-                            >
-                              <MessageCircle className="w-3 h-3" />
-                              WhatsApp
-                            </a>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <p className="font-medium text-slate-400">—</p>
-                  )}
+                  <p className="font-medium font-mono text-slate-900 dark:text-slate-200">{settings.phone}</p>
                 </div>
               </div>
               <div className="flex items-start gap-3">
@@ -785,12 +681,6 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                     <span>{teacher.experience}</span>
                   </p>
                 )}
-                {teacher.joiningDate && (
-                  <p>
-                    <span className="text-slate-400">{lang === 'bn' ? 'যোগদানের তারিখ: ' : 'Joined: '}</span>
-                    <span className="font-mono">{teacher.joiningDate}</span>
-                  </p>
-                )}
                 {(teacher.bioBn || teacher.bioEn) && (
                   <p className="text-slate-500 dark:text-slate-400 pt-1 leading-relaxed">
                     {lang === 'bn' ? teacher.bioBn || teacher.bioEn : teacher.bioEn || teacher.bioBn}
@@ -800,129 +690,6 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             </div>
           ))}
         </div>
-      </section>
-
-      {/* Public Library Section ("আমাদের লাইব্রেরী") */}
-      <section id="library" className="max-w-7xl w-full mx-auto px-6 py-10 space-y-6">
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-slate-950 dark:text-white flex items-center gap-2.5">
-              <Library className="w-6 h-6 text-emerald-800 dark:text-emerald-400" />
-              <span>{t('library')}</span>
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {lang === 'bn'
-                ? 'বিদ্যালয় গ্রন্থাগারে সংরক্ষিত পাঠ্যবই, বিজ্ঞান ও সাহিত্য বিষয়ক বইয়ের তালিকা ও প্রাপ্যতা'
-                : 'Browse school library textbooks, science references, and literature availability.'}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="inline-flex flex-wrap items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800">
-              {(
-                [
-                  ['All', lang === 'bn' ? 'সকল বই' : 'All'],
-                  ['Textbooks', lang === 'bn' ? 'পাঠ্যবই' : 'Textbooks'],
-                  ['Science_Reference', lang === 'bn' ? 'বিজ্ঞান ও রেফারেন্স' : 'Science'],
-                  ['Literature', lang === 'bn' ? 'সাহিত্য' : 'Literature'],
-                  ['General', lang === 'bn' ? 'সাধারণ' : 'General'],
-                ] as const
-              ).map(([cat, label]) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setLibraryCategory(cat)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                    libraryCategory === cat
-                      ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={librarySearch}
-                onChange={(e) => setLibrarySearch(e.target.value)}
-                placeholder={lang === 'bn' ? 'বই বা লেখক খুঁজুন...' : 'Search book or author...'}
-                className="pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-700 w-52"
-              />
-            </div>
-          </div>
-        </div>
-
-        {filteredLibraryBooks.length === 0 ? (
-          <div className="p-8 text-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm text-slate-500">
-            {lang === 'bn' ? 'কোনো বই পাওয়া যায়নি।' : 'No matching library books found.'}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {filteredLibraryBooks.map((book) => (
-              <div
-                key={book.id}
-                className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4"
-              >
-                <div className="flex items-start gap-4">
-                  <div className="w-16 h-20 rounded-lg overflow-hidden bg-emerald-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0 flex items-center justify-center">
-                    {book.coverUrl ? (
-                      <img
-                        src={book.coverUrl}
-                        alt={lang === 'bn' ? book.titleBn : book.titleEn}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <BookOpen className="w-6 h-6 text-emerald-800 dark:text-emerald-400" />
-                    )}
-                  </div>
-                  <div className="min-w-0 space-y-1">
-                    <p className="text-[11px] font-mono text-slate-500">
-                      {book.bookCode} {book.classLevel ? `· ${book.classLevel}` : ''}
-                    </p>
-                    <h3 className="text-sm font-bold text-slate-950 dark:text-white leading-snug">
-                      {lang === 'bn' ? book.titleBn : book.titleEn}
-                    </h3>
-                    <p className="text-xs text-slate-600 dark:text-slate-400">
-                      {lang === 'bn' ? book.authorBn : book.authorEn}
-                    </p>
-                  </div>
-                </div>
-
-                {(book.descriptionBn || book.descriptionEn) && (
-                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-2">
-                    {lang === 'bn' ? book.descriptionBn || book.descriptionEn : book.descriptionEn || book.descriptionBn}
-                  </p>
-                )}
-
-                <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-                  <span className="text-slate-500">
-                    {book.shelfLocation || (lang === 'bn' ? 'প্রধান লাইব্রেরী' : 'Main Library')}
-                  </span>
-                  <span
-                    className={`font-semibold font-mono tabular-nums ${
-                      book.available && book.availableCopies > 0
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-rose-600 dark:text-rose-400'
-                    }`}
-                  >
-                    {book.available && book.availableCopies > 0
-                      ? lang === 'bn'
-                        ? `উপলব্ধ (${book.availableCopies}/${book.totalCopies})`
-                        : `Available (${book.availableCopies}/${book.totalCopies})`
-                      : lang === 'bn'
-                        ? 'ইস্যুকৃত (০)'
-                        : 'Checked Out (0)'}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </section>
 
       {/* Notice Detail Modal */}
@@ -983,85 +750,63 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               </button>
             </div>
 
-            {apiAvailable ? (
-              <>
-                <form onSubmit={handleCredSubmit} className="space-y-3 text-xs">
-                  <p className="text-slate-500 dark:text-slate-400">
-                    {lang === 'bn'
-                      ? 'শিক্ষার্থী, শিক্ষক ও কর্মচারীরা User ID এবং পাসওয়ার্ড দিয়ে ব্যক্তিগত পোর্টালে প্রবেশ করুন।'
-                      : 'Students, teachers, and staff may sign in with their assigned User ID and Password.'}
-                  </p>
-                  <div>
-                    <label className="block mb-1 font-medium">User ID</label>
-                    <input
-                      required
-                      value={credUserId}
-                      onChange={(e) => setCredUserId(e.target.value)}
-                      placeholder="STD-2026-001 / TCH-101"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-medium">Password</label>
-                    <input
-                      type="password"
-                      required
-                      value={credPassword}
-                      onChange={(e) => setCredPassword(e.target.value)}
-                      placeholder="••••••"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                    />
-                  </div>
-                  {credError && (
-                    <p className="text-rose-600 dark:text-rose-400 font-medium">{credError}</p>
-                  )}
-                  <button
-                    type="submit"
-                    disabled={credLoading}
-                    className="w-full py-2.5 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-                  >
-                    {credLoading ? '...' : t('credentialLogin')}
-                  </button>
-                </form>
-
-                <div className="relative flex py-1 items-center">
-                  <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                  <span className="shrink mx-3 text-[11px] text-slate-400 uppercase">
-                    {lang === 'bn' ? 'অথবা' : 'OR'}
-                  </span>
-                  <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginModalOpen(false);
-                    onSignInClick();
-                  }}
-                  className="w-full py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-                >
-                  {t('signInGoogle')}
-                </button>
-              </>
-            ) : (
-              <div className="space-y-4 text-xs">
-                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {lang === 'bn'
-                    ? 'অ্যাডমিন, শিক্ষক, কর্মচারী, শিক্ষার্থী ও অভিভাবকরা আপনার Google অ্যাকাউন্ট দিয়ে নিরাপদভাবে পোর্টালে প্রবেশ করুন।'
-                    : 'Admins, teachers, staff, students, and guardians can sign in securely using Google Sign-In.'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginModalOpen(false);
-                    onSignInClick();
-                  }}
-                  className="w-full py-2.5 rounded-lg bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 transition-colors"
-                >
-                  {t('signInGoogle')}
-                </button>
+            <form onSubmit={handleCredSubmit} className="space-y-3 text-xs">
+              <p className="text-slate-500 dark:text-slate-400">
+                {lang === 'bn'
+                  ? 'শিক্ষার্থী, শিক্ষক ও কর্মচারীরা User ID এবং পাসওয়ার্ড দিয়ে ব্যক্তিগত পোর্টালে প্রবেশ করুন।'
+                  : 'Students, teachers, and staff may sign in with their assigned User ID and Password.'}
+              </p>
+              <div>
+                <label className="block mb-1 font-medium">User ID</label>
+                <input
+                  required
+                  value={credUserId}
+                  onChange={(e) => setCredUserId(e.target.value)}
+                  placeholder="STD-2026-001 / TCH-101"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
               </div>
-            )}
+              <div>
+                <label className="block mb-1 font-medium">Password</label>
+                <input
+                  type="password"
+                  required
+                  value={credPassword}
+                  onChange={(e) => setCredPassword(e.target.value)}
+                  placeholder="••••••"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              {credError && (
+                <p className="text-rose-600 dark:text-rose-400 font-medium">{credError}</p>
+              )}
+              <button
+                type="submit"
+                disabled={credLoading}
+                className="w-full py-2.5 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+              >
+                {credLoading ? '...' : t('credentialLogin')}
+              </button>
+            </form>
+
+            <div className="relative flex py-1 items-center">
+              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+              <span className="shrink mx-3 text-[11px] text-slate-400 uppercase">
+                {lang === 'bn' ? 'অথবা' : 'OR'}
+              </span>
+              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLoginModalOpen(false);
+                onSignInClick();
+              }}
+              className="w-full py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {t('signInGoogle')}
+            </button>
           </div>
         </div>
       )}
@@ -1069,32 +814,17 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
       {/* Quiet Institutional Footer */}
       <footer className="mt-auto border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
         <div className="max-w-7xl mx-auto px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
+          <div className="flex items-center gap-3">
             <span className="font-semibold text-slate-900 dark:text-white">{schoolName}</span>
             <span aria-hidden="true">·</span>
             <span>EIIN {settings.eiin}</span>
-            <span aria-hidden="true">·</span>
-            <span>
-              Developed by{' '}
-              <a
-                href="https://www.facebook.com/sajiba.molla.115143"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-semibold text-emerald-900 dark:text-emerald-400 hover:underline"
-              >
-                Sajib Mulla
-              </a>
-            </span>
           </div>
-          <div className="flex flex-wrap items-center gap-6">
+          <div className="flex items-center gap-6">
             <a href="#notices" className="hover:text-slate-900 dark:hover:text-white">
               {t('notices')}
             </a>
             <a href="#directory" className="hover:text-slate-900 dark:hover:text-white">
               {t('directory')}
-            </a>
-            <a href="#library" className="hover:text-slate-900 dark:hover:text-white">
-              {t('library')}
             </a>
             <button
               type="button"

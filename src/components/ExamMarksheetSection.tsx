@@ -338,57 +338,14 @@ export const ExamMarksheetSection: React.FC<ExamMarksheetSectionProps> = ({
               </div>
 
               {/* Signatures Strip */}
-              <div className="pt-6 grid grid-cols-1 sm:grid-cols-3 gap-8 text-[11px] text-slate-600 dark:text-slate-400">
-                <div className="flex flex-col items-center justify-end">
-                  <div className="h-12 flex items-end justify-center mb-1.5">
-                    {settings.classTeacherSignatureUrl && (
-                      <img
-                        src={settings.classTeacherSignatureUrl}
-                        alt="Class Teacher Signature"
-                        referrerPolicy="no-referrer"
-                        className="max-h-12 max-w-[140px] object-contain"
-                      />
-                    )}
-                  </div>
-                  <div className="w-full pt-2 border-t border-dashed border-slate-300 dark:border-slate-700 text-center font-medium">
-                    {lang === 'bn' ? 'শ্রেণি শিক্ষকের স্বাক্ষর' : 'Class Teacher Signature'}
-                  </div>
+              <div className="pt-4 grid grid-cols-2 gap-8 text-[11px] text-slate-500">
+                <div className="pt-4 border-t border-dashed border-slate-300 dark:border-slate-700 text-center">
+                  {lang === 'bn' ? 'শ্রেণি শিক্ষকের স্বাক্ষর' : 'Class Teacher Signature'}
                 </div>
-
-                <div className="flex flex-col items-center justify-end">
-                  <div className="h-12 flex items-end justify-center mb-1.5">
-                    {settings.examControllerSignatureUrl && (
-                      <img
-                        src={settings.examControllerSignatureUrl}
-                        alt="Exam Controller Signature"
-                        referrerPolicy="no-referrer"
-                        className="max-h-12 max-w-[140px] object-contain"
-                      />
-                    )}
-                  </div>
-                  <div className="w-full pt-2 border-t border-dashed border-slate-300 dark:border-slate-700 text-center font-medium">
-                    {lang === 'bn'
-                      ? `পরীক্ষা নিয়ন্ত্রক${settings.examControllerNameBn ? ` (${settings.examControllerNameBn})` : ''}`
-                      : `Exam Controller${settings.examControllerNameEn ? ` (${settings.examControllerNameEn})` : ''}`}
-                  </div>
-                </div>
-
-                <div className="flex flex-col items-center justify-end">
-                  <div className="h-12 flex items-end justify-center mb-1.5">
-                    {settings.headTeacherSignatureUrl && (
-                      <img
-                        src={settings.headTeacherSignatureUrl}
-                        alt="Head Teacher Signature"
-                        referrerPolicy="no-referrer"
-                        className="max-h-12 max-w-[140px] object-contain"
-                      />
-                    )}
-                  </div>
-                  <div className="w-full pt-2 border-t border-dashed border-slate-300 dark:border-slate-700 text-center font-medium">
-                    {lang === 'bn'
-                      ? `প্রধান শিক্ষক${settings.headTeacherNameBn ? ` (${settings.headTeacherNameBn})` : ''}`
-                      : `Head Teacher${settings.headTeacherNameEn ? ` (${settings.headTeacherNameEn})` : ''}`}
-                  </div>
+                <div className="pt-4 border-t border-dashed border-slate-300 dark:border-slate-700 text-center">
+                  {lang === 'bn'
+                    ? `প্রধান শিক্ষক (${settings.headTeacherNameBn || ''})`
+                    : `Head Teacher (${settings.headTeacherNameEn || ''})`}
                 </div>
               </div>
             </div>

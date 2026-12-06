@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, Trash2, Pin, BookOpen } from 'lucide-react';
+import { Plus, Trash2, Pin } from 'lucide-react';
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
@@ -7,7 +7,6 @@ import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
   HomeBanner,
   Language,
-  LibraryBook,
   Notice,
   SchoolSettings,
   UserAccount,
@@ -19,7 +18,6 @@ interface NoticesBannersViewProps {
   settings: SchoolSettings;
   banners: HomeBanner[];
   notices: Notice[];
-  libraryBooks: LibraryBook[];
   onOpenSettings: () => void;
 }
 
@@ -29,11 +27,10 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
   settings,
   banners,
   notices,
-  libraryBooks,
   onOpenSettings,
 }) => {
   const t = useT(lang);
-  const [subTab, setSubTab] = useState<'banners' | 'notices' | 'library'>('banners');
+  const [subTab, setSubTab] = useState<'banners' | 'notices'>('banners');
   const [saving, setSaving] = useState(false);
 
   const [bannerForm, setBannerForm] = useState({
@@ -58,23 +55,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
     pinned: false,
     imageUrl: '',
     cloudinaryPublicId: '',
-  });
-
-  const [bookForm, setBookForm] = useState({
-    bookCode: `LIB-${101 + libraryBooks.length}`,
-    titleBn: '',
-    titleEn: '',
-    authorBn: '',
-    authorEn: '',
-    category: 'Textbooks' as LibraryBook['category'],
-    classLevel: '',
-    shelfLocation: '',
-    totalCopies: 10,
-    availableCopies: 10,
-    coverUrl: '',
-    cloudinaryPublicId: '',
-    descriptionBn: '',
-    descriptionEn: '',
   });
 
   const handleSaveBanner = async (e: React.FormEvent) => {
@@ -233,95 +213,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
     }
   };
 
-  const handleSaveBook = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    try {
-      const id = `book_${Date.now()}`;
-      const now = serverTimestamp();
-      const total = Math.max(1, Number(bookForm.totalCopies) || 1);
-      const avail = Math.min(total, Math.max(0, Number(bookForm.availableCopies) || 0));
-      const batch = writeBatch(db);
-
-      batch.set(doc(db, 'library_books', id), {
-        bookCode: bookForm.bookCode.trim(),
-        titleBn: bookForm.titleBn.trim(),
-        titleEn: bookForm.titleEn.trim(),
-        authorBn: bookForm.authorBn.trim(),
-        authorEn: bookForm.authorEn.trim(),
-        category: bookForm.category,
-        classLevel: bookForm.classLevel.trim(),
-        shelfLocation: bookForm.shelfLocation.trim(),
-        totalCopies: total,
-        availableCopies: avail,
-        coverUrl: bookForm.coverUrl.trim(),
-        cloudinaryPublicId: bookForm.cloudinaryPublicId.trim(),
-        descriptionBn: bookForm.descriptionBn.trim(),
-        descriptionEn: bookForm.descriptionEn.trim(),
-        available: avail > 0,
-        createdBy: user.uid,
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: 'ADD_LIBRARY_BOOK',
-        module: 'library_books',
-        targetId: id,
-        summary: `Added library book ${bookForm.bookCode}: ${bookForm.titleEn}`,
-        actorUid: user.uid,
-        actorEmail: user.email,
-        actorRole: user.role,
-        createdAt: now,
-      });
-
-      await batch.commit();
-      setBookForm({
-        bookCode: `LIB-${102 + libraryBooks.length}`,
-        titleBn: '',
-        titleEn: '',
-        authorBn: '',
-        authorEn: '',
-        category: 'Textbooks',
-        classLevel: '',
-        shelfLocation: '',
-        totalCopies: 10,
-        availableCopies: 10,
-        coverUrl: '',
-        cloudinaryPublicId: '',
-        descriptionBn: '',
-        descriptionEn: '',
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'library_books');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleAdjustBookCopies = async (book: LibraryBook, delta: number) => {
-    const nextAvail = Math.min(book.totalCopies, Math.max(0, book.availableCopies + delta));
-    try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'library_books', book.id), {
-        availableCopies: nextAvail,
-        available: nextAvail > 0,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `library_books/${book.id}`);
-    }
-  };
-
-  const handleDeleteBook = async (id: string) => {
-    try {
-      await deleteDoc(doc(db, 'library_books', id));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `library_books/${id}`);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -331,12 +222,12 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {lang === 'bn'
-              ? 'হোম পেজের ব্যানার স্লাইডার, কেন্দ্রীয় নোটিশ বোর্ড ও আমাদের লাইব্রেরী পরিচালনা'
-              : 'Manage home page banner carousel, central notices, and Our Library catalog.'}
+              ? 'হোম পেজের Cloudinary ব্যানার স্লাইডার ও কেন্দ্রীয় নোটিশ বোর্ড পরিচালনা'
+              : 'Manage home page Cloudinary banner carousel and central notice announcements.'}
           </p>
         </div>
 
-        <div className="inline-flex flex-wrap items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800">
+        <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800">
           <button
             type="button"
             onClick={() => setSubTab('banners')}
@@ -344,7 +235,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
               subTab === 'banners' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            {lang === 'bn' ? 'হোম ব্যানার' : 'Home Banners'}
+            {lang === 'bn' ? 'হোম ব্যানার (Cloudinary)' : 'Home Banners (Cloudinary)'}
           </button>
           <button
             type="button"
@@ -354,15 +245,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
             }`}
           >
             {t('notices')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('library')}
-            className={`px-3.5 py-1.5 rounded-md text-xs font-medium ${
-              subTab === 'library' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {t('library')}
           </button>
         </div>
       </div>
@@ -498,7 +380,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
             ))}
           </div>
         </div>
-      ) : subTab === 'notices' ? (
+      ) : (
         <div className="space-y-6">
           <form
             onSubmit={handleSaveNotice}
@@ -640,225 +522,6 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div className="space-y-6">
-          <form
-            onSubmit={handleSaveBook}
-            className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-xs"
-          >
-            <h2 className="text-sm font-semibold text-slate-950 dark:text-white flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
-              <span>{lang === 'bn' ? 'লাইব্রেরীতে নতুন বই যোগ করুন' : 'Add Book to Library Catalog'}</span>
-            </h2>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block mb-1 font-medium">বই কোড (Book Code)</label>
-                <input
-                  required
-                  value={bookForm.bookCode}
-                  onChange={(e) => setBookForm({ ...bookForm, bookCode: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">বইয়ের নাম (বাংলা)</label>
-                <input
-                  required
-                  value={bookForm.titleBn}
-                  onChange={(e) => setBookForm({ ...bookForm, titleBn: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">Book Title (English)</label>
-                <input
-                  required
-                  value={bookForm.titleEn}
-                  onChange={(e) => setBookForm({ ...bookForm, titleEn: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">লেখক (বাংলা)</label>
-                <input
-                  required
-                  value={bookForm.authorBn}
-                  onChange={(e) => setBookForm({ ...bookForm, authorBn: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">Author (English)</label>
-                <input
-                  required
-                  value={bookForm.authorEn}
-                  onChange={(e) => setBookForm({ ...bookForm, authorEn: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">Category</label>
-                <select
-                  value={bookForm.category}
-                  onChange={(e) =>
-                    setBookForm({ ...bookForm, category: e.target.value as LibraryBook['category'] })
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                >
-                  <option value="Textbooks">Textbooks (পাঠ্যবই)</option>
-                  <option value="Science_Reference">Science & Reference (বিজ্ঞান)</option>
-                  <option value="Literature">Literature (সাহিত্য)</option>
-                  <option value="General">General (সাধারণ)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">শ্রেণি (Optional Class Level)</label>
-                <input
-                  value={bookForm.classLevel}
-                  onChange={(e) => setBookForm({ ...bookForm, classLevel: e.target.value })}
-                  placeholder="Class 9-10"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-              <div>
-                <label className="block mb-1 font-medium">শেল্ফ / র‍্যাক (Shelf)</label>
-                <input
-                  value={bookForm.shelfLocation}
-                  onChange={(e) => setBookForm({ ...bookForm, shelfLocation: e.target.value })}
-                  placeholder="Rack A-1"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block mb-1 font-medium">Total Copies</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={bookForm.totalCopies}
-                    onChange={(e) => setBookForm({ ...bookForm, totalCopies: Number(e.target.value) })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-medium">Available</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={bookForm.availableCopies}
-                    onChange={(e) => setBookForm({ ...bookForm, availableCopies: Number(e.target.value) })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-              </div>
-              <div className="sm:col-span-3 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block mb-1 font-medium">সংক্ষিপ্ত বিবরণ (বাংলা)</label>
-                  <input
-                    value={bookForm.descriptionBn}
-                    onChange={(e) => setBookForm({ ...bookForm, descriptionBn: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-medium">Description (English)</label>
-                  <input
-                    value={bookForm.descriptionEn}
-                    onChange={(e) => setBookForm({ ...bookForm, descriptionEn: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <CloudinaryImageUpload
-              lang={lang}
-              folder="school/library"
-              currentUrl={bookForm.coverUrl}
-              cloudName={settings.cloudinaryCloudName}
-              uploadPreset={settings.cloudinaryUploadPreset}
-              label={lang === 'bn' ? 'বইয়ের প্রচ্ছদ ছবি (ঐচ্ছিক)' : 'Book Cover Image (Optional)'}
-              onUploaded={(res) =>
-                setBookForm((prev) => ({
-                  ...prev,
-                  coverUrl: res.secureUrl,
-                  cloudinaryPublicId: res.publicId,
-                }))
-              }
-              onOpenSettings={onOpenSettings}
-            />
-
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-            >
-              <Plus className="w-4 h-4" />
-              {t('save')}
-            </button>
-          </form>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {libraryBooks.map((book) => (
-              <div
-                key={book.id}
-                className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 text-xs"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-12 h-14 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 shrink-0 flex items-center justify-center">
-                    {book.coverUrl ? (
-                      <img
-                        src={book.coverUrl}
-                        alt={book.titleEn}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <BookOpen className="w-5 h-5 text-emerald-700" />
-                    )}
-                  </div>
-                  <div className="min-w-0 space-y-0.5">
-                    <p className="font-mono text-[11px] text-slate-500">
-                      {book.bookCode} · {book.category}
-                    </p>
-                    <p className="font-semibold text-sm text-slate-950 dark:text-white truncate">
-                      {lang === 'bn' ? book.titleBn : book.titleEn}
-                    </p>
-                    <p className="text-slate-500 truncate">
-                      {lang === 'bn' ? book.authorBn : book.authorEn} · {book.availableCopies}/{book.totalCopies}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void handleAdjustBookCopies(book, -1)}
-                    className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 font-mono"
-                    title="Issue 1 copy"
-                  >
-                    -1
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleAdjustBookCopies(book, 1)}
-                    className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 font-mono"
-                    title="Return 1 copy"
-                  >
-                    +1
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteBook(book.id)}
-                    className="p-1.5 rounded text-rose-600 hover:bg-rose-50"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
               </div>
             ))}
           </div>

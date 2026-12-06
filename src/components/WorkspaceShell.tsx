@@ -16,6 +16,7 @@ import {
   X,
   Moon,
   Sun,
+  Library,
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
@@ -31,6 +32,7 @@ export type WorkspaceTab =
   | 'finance'
   | 'bannersNotices'
   | 'settings'
+  | 'library'
   | 'myPortal';
 
 interface WorkspaceShellProps {
@@ -86,6 +88,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
     { id: 'finance', label: t('finance'), icon: <Wallet className="w-4 h-4" />, visible: isAccountant },
     { id: 'bannersNotices', label: t('bannersNotices'), icon: <Megaphone className="w-4 h-4" />, visible: isHead },
     { id: 'settings', label: t('settings'), icon: <Settings className="w-4 h-4" />, visible: isAdmin },
+    { id: 'library', label: t('library'), icon: <Library className="w-4 h-4" />, visible: true },
     { id: 'myPortal', label: t('myPortal'), icon: <UserCheck className="w-4 h-4" />, visible: true },
   ];
 
