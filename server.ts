@@ -2,16 +2,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
 
 dotenv.config();
 
+const scryptAsync = promisify(crypto.scrypt);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const RUNTIME_DIR = path.resolve(__dirname, '.runtime-data');
+const LIBRARY_PDF_DIR = path.join(RUNTIME_DIR, 'library-pdfs');
 const INTEGRATIONS_FILE = path.join(RUNTIME_DIR, 'integrations.enc');
 const PORTAL_CREDS_FILE = path.join(RUNTIME_DIR, 'portal-credentials.enc');
 const PORTAL_SNAPSHOT_FILE = path.join(RUNTIME_DIR, 'portal-snapshot.json');
@@ -36,7 +39,6 @@ const ALLOWED_CLOUDINARY_FOLDERS = new Set([
   'school/notices',
   'school/branding',
   'school/library',
-  'school/marksheet',
 ]);
 
 export interface IntegrationSecrets {
@@ -268,17 +270,6 @@ async function verifyStaffOrAdmin(req: Request): Promise<{
   }
 }
 
-async function verifyAdminOrSuper(req: Request): Promise<{
-  uid: string;
-  email: string;
-  role: string;
-} | null> {
-  const staff = await verifyStaffOrAdmin(req);
-  if (!staff) return null;
-  if (staff.role === 'super_admin' || staff.role === 'school_admin') return staff;
-  return null;
-}
-
 interface PortalCredentialRecord {
   userId: string;
   role: 'student' | 'teacher' | 'staff';
@@ -316,7 +307,7 @@ interface PortalSnapshot {
   examMarks?: Record<string, unknown>[];
   fees?: Record<string, unknown>[];
   messages?: Record<string, unknown>[];
-  notifications?: Record<string, unknown>[];
+  libraryBooks?: Record<string, unknown>[];
   syncedAt?: string;
 }
 
@@ -328,51 +319,83 @@ interface PendingPortalWrite {
   createdAt: string;
 }
 
+let cachedEncryptionKey: Buffer | null = null;
+function getCachedEncryptionKey(): Buffer {
+  if (!cachedEncryptionKey) {
+    cachedEncryptionKey = getEncryptionKey();
+  }
+  return cachedEncryptionKey;
+}
+
+function atomicWriteFileSync(targetPath: string, data: string | Buffer, mode = 0o600): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  fs.writeFileSync(tmpPath, data, { mode });
+  fs.renameSync(tmpPath, targetPath);
+}
+
+let cachedPortalCredentials: Record<string, PortalCredentialRecord> | null = null;
+let cachedPortalSnapshot: PortalSnapshot | null = null;
+let cachedPortalPending: PendingPortalWrite[] | null = null;
+
 function readPortalCredentials(): Record<string, PortalCredentialRecord> {
+  if (cachedPortalCredentials) return cachedPortalCredentials;
   try {
-    if (!fs.existsSync(PORTAL_CREDS_FILE)) return {};
+    if (!fs.existsSync(PORTAL_CREDS_FILE)) {
+      cachedPortalCredentials = {};
+      return cachedPortalCredentials;
+    }
     const raw = fs.readFileSync(PORTAL_CREDS_FILE, 'utf8');
     const parsed = JSON.parse(raw) as { iv: string; tag: string; data: string };
-    const key = getEncryptionKey();
+    const key = getCachedEncryptionKey();
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'hex'));
     decipher.setAuthTag(Buffer.from(parsed.tag, 'hex'));
     const decrypted = Buffer.concat([
       decipher.update(Buffer.from(parsed.data, 'hex')),
       decipher.final(),
     ]).toString('utf8');
-    return JSON.parse(decrypted) as Record<string, PortalCredentialRecord>;
+    cachedPortalCredentials = JSON.parse(decrypted) as Record<string, PortalCredentialRecord>;
+    return cachedPortalCredentials;
   } catch {
-    return {};
+    cachedPortalCredentials = {};
+    return cachedPortalCredentials;
   }
 }
 
 function writePortalCredentials(creds: Record<string, PortalCredentialRecord>): void {
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-  const key = getEncryptionKey();
+  cachedPortalCredentials = creds;
+  const key = getCachedEncryptionKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update(JSON.stringify(creds), 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  fs.writeFileSync(
+  atomicWriteFileSync(
     PORTAL_CREDS_FILE,
     JSON.stringify({
       iv: iv.toString('hex'),
       tag: tag.toString('hex'),
       data: encrypted.toString('hex'),
     }),
-    { mode: 0o600 }
+    0o600
   );
 }
 
-function hashPortalPassword(password: string, salt?: string): { salt: string; hash: string } {
+async function hashPortalPassword(
+  password: string,
+  salt?: string
+): Promise<{ salt: string; hash: string }> {
   const actualSalt = salt || crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, actualSalt, 64).toString('hex');
-  return { salt: actualSalt, hash };
+  const derived = (await scryptAsync(password, actualSalt, 64)) as Buffer;
+  return { salt: actualSalt, hash: derived.toString('hex') };
 }
 
-function verifyPortalPassword(password: string, salt: string, storedHash: string): boolean {
+async function verifyPortalPassword(
+  password: string,
+  salt: string,
+  storedHash: string
+): Promise<boolean> {
   try {
-    const computed = crypto.scryptSync(password, salt, 64);
+    const computed = (await scryptAsync(password, salt, 64)) as Buffer;
     const storedBuf = Buffer.from(storedHash, 'hex');
     if (computed.length !== storedBuf.length) return false;
     return crypto.timingSafeEqual(computed, storedBuf);
@@ -388,7 +411,7 @@ function signPortalSession(payload: Omit<PortalSessionPayload, 'exp'>): string {
   };
   const body = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', getEncryptionKey())
+    .createHmac('sha256', getCachedEncryptionKey())
     .update(body)
     .digest('base64url');
   return `ps1.${body}.${sig}`;
@@ -403,7 +426,7 @@ function verifyPortalToken(req: Request): PortalSessionPayload | null {
   const [, body, sig] = parts;
   if (!body || !sig) return null;
   const expectedSig = crypto
-    .createHmac('sha256', getEncryptionKey())
+    .createHmac('sha256', getCachedEncryptionKey())
     .update(body)
     .digest('base64url');
   const sigBuf = Buffer.from(sig, 'utf8');
@@ -421,52 +444,85 @@ function verifyPortalToken(req: Request): PortalSessionPayload | null {
 }
 
 function readPortalSnapshot(): PortalSnapshot {
+  if (cachedPortalSnapshot) return cachedPortalSnapshot;
   try {
-    if (!fs.existsSync(PORTAL_SNAPSHOT_FILE)) return {};
-    return JSON.parse(fs.readFileSync(PORTAL_SNAPSHOT_FILE, 'utf8')) as PortalSnapshot;
+    if (!fs.existsSync(PORTAL_SNAPSHOT_FILE)) {
+      cachedPortalSnapshot = {};
+      return cachedPortalSnapshot;
+    }
+    cachedPortalSnapshot = JSON.parse(fs.readFileSync(PORTAL_SNAPSHOT_FILE, 'utf8')) as PortalSnapshot;
+    return cachedPortalSnapshot;
   } catch {
-    return {};
+    cachedPortalSnapshot = {};
+    return cachedPortalSnapshot;
   }
 }
 
 function writePortalSnapshot(snapshot: PortalSnapshot): void {
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-  fs.writeFileSync(PORTAL_SNAPSHOT_FILE, JSON.stringify(snapshot), { mode: 0o600 });
+  cachedPortalSnapshot = snapshot;
+  atomicWriteFileSync(PORTAL_SNAPSHOT_FILE, JSON.stringify(snapshot), 0o600);
 }
 
 function readPortalPending(): PendingPortalWrite[] {
+  if (cachedPortalPending) return cachedPortalPending;
   try {
-    if (!fs.existsSync(PORTAL_PENDING_FILE)) return [];
-    return JSON.parse(fs.readFileSync(PORTAL_PENDING_FILE, 'utf8')) as PendingPortalWrite[];
+    if (!fs.existsSync(PORTAL_PENDING_FILE)) {
+      cachedPortalPending = [];
+      return cachedPortalPending;
+    }
+    cachedPortalPending = JSON.parse(
+      fs.readFileSync(PORTAL_PENDING_FILE, 'utf8')
+    ) as PendingPortalWrite[];
+    return cachedPortalPending;
   } catch {
-    return [];
+    cachedPortalPending = [];
+    return cachedPortalPending;
   }
 }
 
 function writePortalPending(items: PendingPortalWrite[]): void {
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-  fs.writeFileSync(PORTAL_PENDING_FILE, JSON.stringify(items), { mode: 0o600 });
+  cachedPortalPending = items;
+  atomicWriteFileSync(PORTAL_PENDING_FILE, JSON.stringify(items), 0o600);
 }
 
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
-function checkLoginRateLimit(key: string): boolean {
+function isLoginRateLimited(key: string): boolean {
   const now = Date.now();
+  const rec = loginAttempts.get(key);
+  if (!rec) return false;
+  if (rec.resetAt < now) {
+    loginAttempts.delete(key);
+    return false;
+  }
+  return rec.count >= 15;
+}
+
+function recordFailedLoginAttempt(key: string): void {
+  const now = Date.now();
+  if (loginAttempts.size > 500) {
+    for (const [k, v] of loginAttempts.entries()) {
+      if (v.resetAt < now) loginAttempts.delete(k);
+    }
+  }
   const rec = loginAttempts.get(key);
   if (!rec || rec.resetAt < now) {
     loginAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
-    return true;
+  } else {
+    rec.count += 1;
   }
-  if (rec.count >= 8) return false;
-  rec.count += 1;
-  return true;
+}
+
+function clearFailedLoginAttempts(key: string): void {
+  loginAttempts.delete(key);
 }
 
 async function startServer(): Promise<void> {
   const app = express();
   const port = 3000;
 
-  app.use(express.json({ limit: '1mb' }));
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '5mb' }));
 
   // Public health & non-secret client capability probe
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -659,109 +715,6 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Admin: List Cloudinary assets under school/*
-  app.get('/api/cloudinary/assets', async (req: Request, res: Response) => {
-    const admin = await verifyAdminOrSuper(req);
-    if (!admin) {
-      res.status(403).json({ error: 'Admin authorization required.' });
-      return;
-    }
-
-    const eff = getEffectiveIntegrations();
-    const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
-    const apiKey = eff.cloudinaryApiKey;
-    const apiSecret = eff.cloudinaryApiSecret;
-
-    if (!cloudName || !apiKey || !apiSecret) {
-      res.json({ available: false, assets: [] });
-      return;
-    }
-
-    try {
-      const auth = Buffer.from(`${apiKey}:${apiSecret}`, 'utf8').toString('base64');
-      const resp = await fetch(
-        `https://api.cloudinary.com/v1_1/${encodeURIComponent(
-          cloudName
-        )}/resources/image/upload?prefix=school/&max_results=100`,
-        { headers: { Authorization: `Basic ${auth}` } }
-      );
-      if (!resp.ok) {
-        const errBody = await resp.text();
-        res.status(502).json({ available: true, assets: [], error: errBody.slice(0, 200) });
-        return;
-      }
-      const data = (await resp.json()) as {
-        resources?: {
-          public_id?: string;
-          secure_url?: string;
-          format?: string;
-          bytes?: number;
-          created_at?: string;
-          width?: number;
-          height?: number;
-        }[];
-      };
-      res.json({ available: true, assets: data.resources || [] });
-    } catch (err) {
-      res.status(500).json({
-        available: true,
-        assets: [],
-        error: err instanceof Error ? err.message : 'Failed to list Cloudinary assets',
-      });
-    }
-  });
-
-  // Admin: Delete a Cloudinary asset under school/*
-  app.post('/api/cloudinary/delete', async (req: Request, res: Response) => {
-    const admin = await verifyAdminOrSuper(req);
-    if (!admin) {
-      res.status(403).json({ error: 'Admin authorization required.' });
-      return;
-    }
-
-    const publicId =
-      typeof req.body?.publicId === 'string' ? req.body.publicId.trim().slice(0, 300) : '';
-    if (!publicId || !publicId.startsWith('school/') || !/^[a-zA-Z0-9/_-]+$/.test(publicId)) {
-      res.status(400).json({ error: 'Valid school/* Cloudinary publicId is required.' });
-      return;
-    }
-
-    const eff = getEffectiveIntegrations();
-    const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
-    const apiKey = eff.cloudinaryApiKey;
-    const apiSecret = eff.cloudinaryApiSecret;
-
-    if (!cloudName || !apiKey || !apiSecret) {
-      res.json({ ok: false, skipped: true, reason: 'Signed Cloudinary credentials not configured.' });
-      return;
-    }
-
-    const timestamp = Math.floor(Date.now() / 1000);
-    const paramsToSign = `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
-    const signature = crypto.createHash('sha1').update(paramsToSign).digest('hex');
-
-    try {
-      const form = new URLSearchParams({
-        public_id: publicId,
-        api_key: apiKey,
-        timestamp: String(timestamp),
-        signature,
-      });
-      const resp = await fetch(
-        `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/destroy`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: form.toString(),
-        }
-      );
-      const data = (await resp.json()) as { result?: string; error?: { message?: string } };
-      res.json({ ok: resp.ok && (data.result === 'ok' || data.result === 'not found'), result: data.result, error: data.error?.message });
-    } catch (err) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Cloudinary delete error' });
-    }
-  });
-
   // Server-side Meta WhatsApp Business Cloud API dispatcher
   app.post('/api/whatsapp/dispatch', async (req: Request, res: Response) => {
     const authUser = await verifyAuthenticatedUser(req);
@@ -773,11 +726,10 @@ async function startServer(): Promise<void> {
     const eff = getEffectiveIntegrations();
     const token = eff.whatsappCloudToken;
     const phoneNumberId = eff.whatsappPhoneNumberId;
-    const rawDigits = typeof req.body?.to === 'string' ? req.body.to.replace(/[^0-9]/g, '') : '';
-    const rawTo = rawDigits.startsWith('01') && rawDigits.length === 11 ? `88${rawDigits}` : rawDigits;
+    const rawTo = typeof req.body?.to === 'string' ? req.body.to.replace(/[^0-9]/g, '') : '';
     const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1000) : '';
 
-    if (!rawTo || rawTo.length < 10 || rawTo.length > 15 || rawTo === '8801' || !message) {
+    if (!rawTo || rawTo.length < 8 || rawTo.length > 15 || !message) {
       res.status(400).json({
         dispatched: false,
         status: 'Failed',
@@ -900,17 +852,24 @@ async function startServer(): Promise<void> {
 
     const { salt, hash } =
       password.trim().length >= 6
-        ? hashPortalPassword(password.trim())
+        ? await hashPortalPassword(password.trim())
         : { salt: existingForKey.salt, hash: existingForKey.passwordHash };
+
+    const classNameVal =
+      typeof body.className === 'string' ? body.className.trim().slice(0, 40) : existingForKey?.className;
+    const sectionVal =
+      typeof body.section === 'string' ? body.section.trim().slice(0, 40) : existingForKey?.section;
+    const subjectVal =
+      typeof body.subject === 'string' ? body.subject.trim().slice(0, 120) : existingForKey?.subject;
 
     creds[normalizedKey] = {
       userId: rawUserId,
       role,
       recordId,
       displayName: displayName || existingForKey?.displayName || rawUserId,
-      className: typeof body.className === 'string' ? body.className.trim().slice(0, 40) : existingForKey?.className,
-      section: typeof body.section === 'string' ? body.section.trim().slice(0, 40) : existingForKey?.section,
-      subject: typeof body.subject === 'string' ? body.subject.trim().slice(0, 120) : existingForKey?.subject,
+      className: classNameVal,
+      section: sectionVal,
+      subject: subjectVal,
       salt,
       passwordHash: hash,
       updatedAt: new Date().toISOString(),
@@ -918,6 +877,50 @@ async function startServer(): Promise<void> {
     };
 
     writePortalCredentials(creds);
+
+    // Ensure portal snapshot immediately reflects newly credentialed profile for instant mobile login
+    const prevSnap = readPortalSnapshot();
+    if (role === 'student') {
+      const studentsArr = [...(prevSnap.students || [])];
+      if (!studentsArr.some((s) => s.id === recordId)) {
+        studentsArr.unshift({
+          id: recordId,
+          studentCode: rawUserId,
+          admissionNo: rawUserId,
+          nameBn: displayName || rawUserId,
+          nameEn: displayName || rawUserId,
+          className: classNameVal || 'Class 9',
+          section: sectionVal || 'A',
+          roll: '01',
+          academicYear: new Date().getFullYear().toString(),
+          guardianName: '',
+          guardianPhone: '',
+          guardianOptIn: false,
+          portalUserId: rawUserId,
+          status: 'Active',
+        });
+        writePortalSnapshot({ ...prevSnap, students: studentsArr });
+      }
+    } else {
+      const teachersArr = [...(prevSnap.teachers || [])];
+      if (!teachersArr.some((t) => t.id === recordId)) {
+        teachersArr.unshift({
+          id: recordId,
+          teacherCode: rawUserId,
+          roleType: role,
+          nameBn: displayName || rawUserId,
+          nameEn: displayName || rawUserId,
+          designationBn: role === 'teacher' ? 'শিক্ষক' : 'কর্মচারী',
+          designationEn: role === 'teacher' ? 'Teacher' : 'Staff',
+          subject: subjectVal || 'General',
+          portalUserId: rawUserId,
+          phone: '',
+          status: 'Active',
+        });
+        writePortalSnapshot({ ...prevSnap, teachers: teachersArr });
+      }
+    }
+
     res.json({ ok: true, userId: rawUserId });
   });
 
@@ -941,7 +944,9 @@ async function startServer(): Promise<void> {
       examMarks: Array.isArray(body.examMarks) ? body.examMarks : prev.examMarks || [],
       fees: Array.isArray(body.fees) ? body.fees : prev.fees || [],
       messages: Array.isArray(body.messages) ? body.messages : prev.messages || [],
-      notifications: Array.isArray(body.notifications) ? body.notifications : prev.notifications || [],
+      libraryBooks: Array.isArray(body.libraryBooks)
+        ? body.libraryBooks
+        : prev.libraryBooks || [],
       syncedAt: new Date().toISOString(),
     });
     res.json({ ok: true });
@@ -973,16 +978,16 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, remaining: remaining.length });
   });
 
-  // Student / Teacher / Staff Login using User ID + Password
-  app.post('/api/portal/login', (req: Request, res: Response) => {
+  // Student / Teacher / Staff Login using User ID + Password (async non-blocking for 100+ concurrent logins)
+  app.post('/api/portal/login', async (req: Request, res: Response) => {
     const userIdRaw = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const normalizedKey = userIdRaw.toLowerCase();
     const rateKey = `${req.ip || 'local'}:${normalizedKey}`;
 
-    if (!checkLoginRateLimit(rateKey)) {
+    if (isLoginRateLimited(rateKey)) {
       res.status(429).json({
-        error: 'Too many login attempts. Please wait 10 minutes before trying again.',
+        error: 'Too many failed login attempts. Please wait 10 minutes before trying again.',
       });
       return;
     }
@@ -994,10 +999,13 @@ async function startServer(): Promise<void> {
 
     const creds = readPortalCredentials();
     const rec = creds[normalizedKey];
-    if (!rec || !verifyPortalPassword(password, rec.salt, rec.passwordHash)) {
+    if (!rec || !(await verifyPortalPassword(password, rec.salt, rec.passwordHash))) {
+      recordFailedLoginAttempt(rateKey);
       res.status(401).json({ error: 'Invalid User ID or password.' });
       return;
     }
+
+    clearFailedLoginAttempts(rateKey);
 
     const uid = `cred_${rec.role}_${rec.recordId}`;
     const token = signPortalSession({
@@ -1038,30 +1046,82 @@ async function startServer(): Promise<void> {
     const rid = session.recordId;
     const allNotices = (snap.notices || []).filter((n) => n.status === 'Published');
     const allMessages = snap.messages || [];
+    const allBooks = (snap.libraryBooks || []).filter((b) => b.published !== false);
 
     if (session.role === 'student') {
+      const matchedStudents = (snap.students || []).filter((s) => s.id === rid);
+      const stuProfile =
+        matchedStudents.length > 0
+          ? matchedStudents
+          : [
+              {
+                id: rid,
+                studentCode: session.userId,
+                admissionNo: session.userId,
+                nameBn: session.displayName,
+                nameEn: session.displayName,
+                className: session.className || 'Class 9',
+                section: session.section || 'A',
+                roll: '-',
+                academicYear: new Date().getFullYear().toString(),
+                guardianName: '',
+                guardianPhone: '',
+                guardianOptIn: false,
+                portalUserId: session.userId,
+                status: 'Active',
+              },
+            ];
+      const studentClassName = String(stuProfile[0]?.className || session.className || '');
+      const visibleBooks = allBooks.filter((b) => {
+        const vis = String(b.visibility || 'All');
+        if (vis === 'All' || vis === 'Students') return true;
+        if (vis === 'Specific_Class') {
+          return Boolean(studentClassName) && String(b.targetClass || '') === studentClassName;
+        }
+        return false;
+      });
+
       res.json({
         settings: snap.settings || null,
-        students: (snap.students || []).filter((s) => s.id === rid),
+        students: stuProfile,
         teachers: [],
         qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid && q.active !== false),
         attendance: (snap.attendance || []).filter((a) => a.studentId === rid),
         evaluations: (snap.evaluations || []).filter((e) => e.studentId === rid),
         examMarks: (snap.examMarks || []).filter((m) => m.studentId === rid && m.published === true),
         fees: (snap.fees || []).filter((f) => f.studentId === rid),
-        notices: allNotices.filter((n) => ['All', 'Students', 'Guardians'].includes(String(n.audience || 'All'))),
+        notices: allNotices.filter((n) =>
+          ['All', 'Students', 'Guardians'].includes(String(n.audience || 'All'))
+        ),
         messages: allMessages.filter(
           (m) => m.recipientId === rid || m.senderUid === session.uid || m.recipientUid === session.uid
         ),
-        notifications: (snap.notifications || []).filter(
-          (n) => n.studentId === rid || n.templateType === 'Notice'
-        ),
+        libraryBooks: visibleBooks,
       });
       return;
     }
 
     // Teacher or Staff session
-    const myTeacher = (snap.teachers || []).filter((t) => t.id === rid);
+    const matchedTeacher = (snap.teachers || []).filter((t) => t.id === rid);
+    const myTeacher =
+      matchedTeacher.length > 0
+        ? matchedTeacher
+        : [
+            {
+              id: rid,
+              teacherCode: session.userId,
+              roleType: session.role,
+              nameBn: session.displayName,
+              nameEn: session.displayName,
+              designationBn: session.role === 'teacher' ? 'শিক্ষক' : 'কর্মচারী',
+              designationEn: session.role === 'teacher' ? 'Teacher' : 'Staff',
+              subject: session.subject || 'General',
+              portalUserId: session.userId,
+              phone: '',
+              status: 'Active',
+            },
+          ];
+
     const activeStudents = session.role === 'teacher' ? snap.students || [] : [];
     const directoryTeachers = (snap.teachers || []).map((t) => ({
       id: t.id,
@@ -1074,6 +1134,11 @@ async function startServer(): Promise<void> {
       subject: t.subject,
       phone: t.phone,
     }));
+
+    const visibleTeacherBooks = allBooks.filter((b) => {
+      const vis = String(b.visibility || 'All');
+      return vis === 'All' || vis === 'Teachers' || vis === 'Specific_Class';
+    });
 
     res.json({
       settings: snap.settings || null,
@@ -1093,6 +1158,7 @@ async function startServer(): Promise<void> {
           m.recipientUid === session.uid ||
           m.recipientType === 'all_staff'
       ),
+      libraryBooks: visibleTeacherBooks,
     });
   });
 
@@ -1231,6 +1297,77 @@ async function startServer(): Promise<void> {
     });
 
     res.json({ ok: true, id: docId, whatsappStatus });
+  });
+
+  // Library PDF Upload (Staff/Teacher/Admin only, magic-byte verified, path confined)
+  app.post(
+    '/api/library/upload-pdf',
+    express.raw({ type: 'application/pdf', limit: '20mb' }),
+    async (req: Request, res: Response) => {
+      const staff = await verifyStaffOrAdmin(req);
+      if (!staff) {
+        res.status(403).json({ error: 'Teacher or Admin authorization required to upload PDFs.' });
+        return;
+      }
+
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length < 16 || buf.length > 20 * 1024 * 1024) {
+        res.status(400).json({ error: 'Valid PDF file (up to 20 MB) is required.' });
+        return;
+      }
+
+      if (buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+        res.status(400).json({ error: 'Invalid PDF file signature.' });
+        return;
+      }
+
+      const rawOriginal =
+        typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : 'book.pdf';
+      const sanitizedDisplay = path.basename(rawOriginal).replace(/[^\w.\-\s()]/g, '_').slice(0, 180) || 'book.pdf';
+      const safeFileName = `lib_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.pdf`;
+
+      fs.mkdirSync(LIBRARY_PDF_DIR, { recursive: true });
+      const targetPath = path.resolve(LIBRARY_PDF_DIR, safeFileName);
+      if (!targetPath.startsWith(LIBRARY_PDF_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid storage path.' });
+        return;
+      }
+
+      atomicWriteFileSync(targetPath, buf, 0o600);
+      res.json({
+        ok: true,
+        pdfUrl: `/api/library/pdf/${safeFileName}`,
+        fileName: sanitizedDisplay,
+        sizeBytes: buf.length,
+      });
+    }
+  );
+
+  // Authenticated Library PDF Download/Stream
+  app.get('/api/library/pdf/:fileName', async (req: Request, res: Response) => {
+    const portalSess = verifyPortalToken(req);
+    const fbUser = portalSess ? null : await verifyAuthenticatedUser(req);
+    if (!portalSess && !fbUser) {
+      res.status(401).json({ error: 'Authentication required to access library PDF files.' });
+      return;
+    }
+
+    const fileName = String(req.params.fileName || '');
+    if (!/^[a-zA-Z0-9_-]+\.pdf$/.test(fileName)) {
+      res.status(400).json({ error: 'Invalid PDF filename.' });
+      return;
+    }
+
+    const targetPath = path.resolve(LIBRARY_PDF_DIR, fileName);
+    if (!targetPath.startsWith(LIBRARY_PDF_DIR + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Library PDF not found.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
+    res.sendFile(targetPath);
   });
 
   if (process.env.NODE_ENV !== 'production') {

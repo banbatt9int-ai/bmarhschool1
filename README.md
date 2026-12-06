@@ -1,22 +1,20 @@
-# Baluata M.A Rashid High School — School Management System
+<div align="center">
+<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
+</div>
 
-Bilingual (**Bangla & English**) Single-School Management System built with **React 19, TypeScript, Tailwind CSS v4, Firebase Auth & Firestore**, **Cloudinary**, and **Cloudflare Pages**.
+# Run and deploy your AI Studio app
 
-## Core Features
-- **Public School Portal**: School branding, photo carousel banners, published notices, teacher/staff directory, and student honor roll.
-- **Role-Based Workspaces**: Super Admin, School Admin, Head Teacher, Teacher, Accountant, Receptionist, Student, and Guardian views protected by Firestore Security Rules.
-- **QR Code ID Card & Attendance Scanner**: Camera-based continuous QR check-in/check-out with automatic late/early-exit status and offline IndexedDB sync.
-- **Daily Subject Evaluations, Exams & Finance**: Marks entry, printable bilingual marksheets, fee collection, and ledger tracking.
-- **Bilingual (বাংলা / English) & Dark/Light Theme**.
+This contains everything you need to run your app locally.
 
-## Deploy via GitHub → Cloudflare Pages
-See [`CLOUDFLARE_DEPLOY.md`](./CLOUDFLARE_DEPLOY.md) for full GitHub push + Cloudflare Pages setup instructions:
-- **Build command**: `npm run build`
-- **Build output directory**: `dist`
-- **Node.js version**: `22` (configured in `.node-version`)
+View your app in AI Studio: https://ai.studio/apps/85f11457-72aa-4812-b41d-4a90c9a937d9
 
-## Local Development
-```bash
-npm install
-npm run dev
-```
+## Run Locally
+
+**Prerequisites:**  Node.js
+
+
+1. Install dependencies:
+   `npm install`
+2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
+3. Run the app:
+   `npm run dev`

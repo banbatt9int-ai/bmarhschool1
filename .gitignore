@@ -4,12 +4,7 @@ dist/
 coverage/
 .DS_Store
 *.log
-*.local
 .env*
 !.env.example
 .runtime-data/
-.wrangler/
-.aistudio/
-.firebase/
-firebase-debug*.log
-server.js
+

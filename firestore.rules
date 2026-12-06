@@ -82,6 +82,13 @@ service cloud.firestore {
       );
     }
 
+    function isValidLibraryPdfUrl(val) {
+      return val is string && val.size() >= 1 && val.size() <= 1000 && (
+        val.matches('^https?://.*') ||
+        val.matches('^/api/library/pdf/[a-zA-Z0-9_\\-]+\\.pdf$')
+      );
+    }
+
     // Validation Blueprints
     function isValidAdminRecord(data) {
       return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
@@ -112,8 +119,6 @@ service cloud.firestore {
           'website', 'logoUrl', 'headTeacherNameBn', 'headTeacherNameEn', 'headTeacherPhotoUrl',
           'missionBn', 'missionEn', 'aboutBn', 'aboutEn', 'academicYear', 'lateEntryTime', 'earlyExitTime',
           'duplicateScanWindowSec', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
-          'classTeacherSignatureUrl', 'headTeacherSignatureUrl',
-          'examControllerNameBn', 'examControllerNameEn', 'examControllerSignatureUrl',
           'whatsappEnabled', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
@@ -139,11 +144,6 @@ service cloud.firestore {
         data.duplicateScanWindowSec is number && data.duplicateScanWindowSec >= 5 && data.duplicateScanWindowSec <= 3600 &&
         isValidOptStr(data, 'cloudinaryCloudName', 120) &&
         isValidOptStr(data, 'cloudinaryUploadPreset', 120) &&
-        (!('classTeacherSignatureUrl' in data) || isValidUrlStr(data.classTeacherSignatureUrl)) &&
-        (!('headTeacherSignatureUrl' in data) || isValidUrlStr(data.headTeacherSignatureUrl)) &&
-        isValidOptStr(data, 'examControllerNameBn', 160) &&
-        isValidOptStr(data, 'examControllerNameEn', 160) &&
-        (!('examControllerSignatureUrl' in data) || isValidUrlStr(data.examControllerSignatureUrl)) &&
         data.whatsappEnabled is bool &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
@@ -583,28 +583,25 @@ service cloud.firestore {
     }
 
     function isValidLibraryBook(data) {
-      return data.keys().hasAll(['bookCode', 'titleBn', 'titleEn', 'authorBn', 'authorEn', 'category', 'totalCopies', 'availableCopies', 'available', 'createdBy', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasAll(['titleBn', 'titleEn', 'category', 'visibility', 'pdfUrl', 'published', 'createdBy', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'bookCode', 'titleBn', 'titleEn', 'authorBn', 'authorEn', 'category',
-          'classLevel', 'shelfLocation', 'totalCopies', 'availableCopies',
-          'coverUrl', 'cloudinaryPublicId', 'descriptionBn', 'descriptionEn',
-          'available', 'createdBy', 'createdAt', 'updatedAt'
+          'titleBn', 'titleEn', 'author', 'category', 'description', 'visibility',
+          'targetClass', 'coverUrl', 'coverPublicId', 'pdfUrl', 'pdfFileName',
+          'pdfSizeBytes', 'published', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
-        isValidReqStr(data, 'bookCode', 1, 40) &&
-        isValidReqStr(data, 'titleBn', 1, 200) &&
-        isValidReqStr(data, 'titleEn', 1, 200) &&
-        isValidReqStr(data, 'authorBn', 1, 160) &&
-        isValidReqStr(data, 'authorEn', 1, 160) &&
-        data.category in ['Textbooks', 'Science_Reference', 'Literature', 'General'] &&
-        isValidOptStr(data, 'classLevel', 60) &&
-        isValidOptStr(data, 'shelfLocation', 80) &&
-        data.totalCopies is number && data.totalCopies >= 0 && data.totalCopies <= 10000 &&
-        data.availableCopies is number && data.availableCopies >= 0 && data.availableCopies <= 10000 &&
+        isValidReqStr(data, 'titleBn', 1, 240) &&
+        isValidReqStr(data, 'titleEn', 1, 240) &&
+        isValidOptStr(data, 'author', 160) &&
+        data.category in ['Textbook', 'Reference', 'Literature', 'Science', 'Exam_Guide', 'Other'] &&
+        isValidOptStr(data, 'description', 1000) &&
+        data.visibility in ['All', 'Students', 'Teachers', 'Specific_Class'] &&
+        isValidOptStr(data, 'targetClass', 40) &&
         (!('coverUrl' in data) || isValidUrlStr(data.coverUrl)) &&
-        isValidOptStr(data, 'cloudinaryPublicId', 300) &&
-        isValidOptStr(data, 'descriptionBn', 600) &&
-        isValidOptStr(data, 'descriptionEn', 600) &&
-        data.available is bool &&
+        isValidOptStr(data, 'coverPublicId', 300) &&
+        isValidLibraryPdfUrl(data.pdfUrl) &&
+        isValidOptStr(data, 'pdfFileName', 240) &&
+        (!('pdfSizeBytes' in data) || (data.pdfSizeBytes is number && data.pdfSizeBytes >= 0 && data.pdfSizeBytes <= 25000000)) &&
+        data.published is bool &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -676,7 +673,7 @@ service cloud.firestore {
       );
       allow list: if resource.data.audience == 'All' ||
         isStaff() ||
-        (isSignedIn() && resource.data.audience in ['All', 'Students', 'Guardians']);
+        (isSignedIn() && resource.data.audience in ['Students', 'Guardians']);
       allow create: if isHeadTeacherOrAdmin() && isValidId(noticeId) && isValidNotice(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
@@ -996,17 +993,35 @@ service cloud.firestore {
 
     // 18. School Library Books
     match /library_books/{bookId} {
-      allow get: if isValidId(bookId);
-      allow list: if true;
-      allow create: if isHeadTeacherOrAdmin() && isValidId(bookId) && isValidLibraryBook(incoming()) &&
+      allow get: if isValidId(bookId) && (
+        isStaff() ||
+        (
+          existing().published == true &&
+          (
+            existing().visibility == 'All' ||
+            (isSignedIn() && existing().visibility in ['Students', 'Specific_Class'])
+          )
+        )
+      );
+      allow list: if isStaff() ||
+        (
+          resource.data.published == true &&
+          (
+            resource.data.visibility == 'All' ||
+            (isSignedIn() && resource.data.visibility in ['Students', 'Specific_Class'])
+          )
+        );
+      allow create: if isTeacherOrAbove() && isValidId(bookId) && isValidLibraryBook(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isHeadTeacherOrAdmin() && isValidId(bookId) && isValidLibraryBook(incoming()) &&
+      allow update: if isTeacherOrAbove() && isValidId(bookId) && isValidLibraryBook(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time;
-      allow delete: if isAdmin() && isValidId(bookId);
+        incoming().updatedAt == request.time &&
+        (isHeadTeacherOrAdmin() || existing().createdBy == request.auth.uid);
+      allow delete: if isTeacherOrAbove() && isValidId(bookId) &&
+        (isAdmin() || isHeadTeacherOrAdmin() || existing().createdBy == request.auth.uid);
     }
   }
 }
