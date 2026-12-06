@@ -59,6 +59,11 @@
         "duplicateScanWindowSec": { "type": "number" },
         "cloudinaryCloudName": { "type": "string", "maxLength": 120 },
         "cloudinaryUploadPreset": { "type": "string", "maxLength": 120 },
+        "classTeacherSignatureUrl": { "type": "string", "maxLength": 1000 },
+        "headTeacherSignatureUrl": { "type": "string", "maxLength": 1000 },
+        "examControllerNameBn": { "type": "string", "maxLength": 160 },
+        "examControllerNameEn": { "type": "string", "maxLength": 160 },
+        "examControllerSignatureUrl": { "type": "string", "maxLength": 1000 },
         "whatsappEnabled": { "type": "boolean" },
         "updatedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -472,6 +477,32 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["senderUid", "senderName", "senderRole", "recipientType", "recipientId", "recipientName", "subject", "body", "sendWhatsapp", "whatsappStatus", "read", "createdAt"]
+    },
+    "LibraryBook": {
+      "title": "LibraryBook",
+      "description": "School library book catalog entry displayed on the public portal and managed by staff/admin.",
+      "type": "object",
+      "properties": {
+        "bookCode": { "type": "string", "maxLength": 40 },
+        "titleBn": { "type": "string", "maxLength": 200 },
+        "titleEn": { "type": "string", "maxLength": 200 },
+        "authorBn": { "type": "string", "maxLength": 160 },
+        "authorEn": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "enum": ["Textbooks", "Science_Reference", "Literature", "General"] },
+        "classLevel": { "type": "string", "maxLength": 60 },
+        "shelfLocation": { "type": "string", "maxLength": 80 },
+        "totalCopies": { "type": "number" },
+        "availableCopies": { "type": "number" },
+        "coverUrl": { "type": "string", "maxLength": 1000 },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 300 },
+        "descriptionBn": { "type": "string", "maxLength": 600 },
+        "descriptionEn": { "type": "string", "maxLength": 600 },
+        "available": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bookCode", "titleBn", "titleEn", "authorBn", "authorEn", "category", "totalCopies", "availableCopies", "available", "createdBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -550,6 +581,10 @@
     "/messages/{messageId}": {
       "schema": { "$ref": "#/entities/SchoolMessage" },
       "description": "Direct and broadcast internal messages for teachers and staff."
+    },
+    "/library_books/{bookId}": {
+      "schema": { "$ref": "#/entities/LibraryBook" },
+      "description": "Public school library catalog."
     }
   }
 }

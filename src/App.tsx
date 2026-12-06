@@ -27,6 +27,7 @@ import {
 } from './lib/firebase';
 import {
   DEFAULT_DEMO_BANNERS,
+  DEFAULT_DEMO_LIBRARY_BOOKS,
   DEFAULT_DEMO_NOTICES,
   DEFAULT_DEMO_STUDENTS_PUBLIC,
   DEFAULT_DEMO_TEACHERS_PUBLIC,
@@ -65,6 +66,7 @@ import {
   type FinanceLedgerEntry,
   type HomeBanner,
   type Language,
+  type LibraryBook,
   type Notice,
   type NotificationQueueItem,
   type QrToken,
@@ -98,6 +100,7 @@ function SchoolAppContent() {
   const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
   const [banners, setBanners] = useState<HomeBanner[]>(DEFAULT_DEMO_BANNERS);
   const [notices, setNotices] = useState<Notice[]>(DEFAULT_DEMO_NOTICES);
+  const [libraryBooks, setLibraryBooks] = useState<LibraryBook[]>(DEFAULT_DEMO_LIBRARY_BOOKS);
   const [studentsPublic, setStudentsPublic] = useState<StudentPublicProfile[]>(
     DEFAULT_DEMO_STUDENTS_PUBLIC
   );
@@ -387,13 +390,43 @@ function SchoolAppContent() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'teacher_public_profiles')
     );
 
+    const unsubLibrary = onSnapshot(
+      query(collection(db, 'library_books'), limit(60)),
+      (snap) => {
+        if (!snap.empty) {
+          setLibraryBooks(
+            snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LibraryBook)
+          );
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'library_books')
+    );
+
     return () => {
       unsubSettings();
       unsubBanners();
       unsubStuPub();
       unsubTchPub();
+      unsubLibrary();
     };
   }, []);
+
+  // Live user role/profile link sync
+  useEffect(() => {
+    if (!authReady || !firebaseUser || portalSession) return;
+    const unsub = onSnapshot(
+      doc(db, 'users', firebaseUser.uid),
+      (snap) => {
+        if (snap.exists()) {
+          setUserAccount(snap.data() as UserAccount);
+        }
+      },
+      () => {
+        // ignore transient snapshot error
+      }
+    );
+    return unsub;
+  }, [authReady, firebaseUser, portalSession]);
 
   // Notices listener (respects audience rules)
   useEffect(() => {
@@ -537,12 +570,24 @@ function SchoolAppContent() {
           (e) => handleFirestoreError(e, OperationType.LIST, 'notification_queue')
         )
       );
-    } else if (!isParent) {
+    } else {
+      if (!isParent) {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'qr_tokens'), where('ownerUid', '==', uid), limit(10)),
+            (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
+            (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
+          )
+        );
+      }
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'qr_tokens'), where('ownerUid', '==', uid), limit(10)),
-          (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
-          (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
+          query(collection(db, 'notification_queue'), where(ownershipField, '==', uid), limit(30)),
+          (s) =>
+            setNotifications(
+              s.docs.map((d) => ({ id: d.id, ...d.data() }) as NotificationQueueItem)
+            ),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'notification_queue')
         )
       );
     }
@@ -673,6 +718,7 @@ function SchoolAppContent() {
             examMarks: isTeacher ? examMarks : undefined,
             fees: isAccountant ? fees : undefined,
             messages,
+            notifications,
           }),
         });
       } catch {
@@ -697,6 +743,7 @@ function SchoolAppContent() {
     examMarks,
     fees,
     messages,
+    notifications,
   ]);
 
   const flushPortalPending = useCallback(async () => {
@@ -785,6 +832,7 @@ function SchoolAppContent() {
       fees?: StudentFee[];
       notices?: Notice[];
       messages?: SchoolMessage[];
+      notifications?: NotificationQueueItem[];
     }>(resp);
     if (!data) return;
     if (data.settings) setSettings(data.settings);
@@ -798,6 +846,7 @@ function SchoolAppContent() {
     if (Array.isArray(data.fees)) setFees(data.fees);
     if (Array.isArray(data.notices) && data.notices.length > 0) setNotices(data.notices);
     if (Array.isArray(data.messages)) setMessages(data.messages);
+    if (Array.isArray(data.notifications)) setNotifications(data.notifications);
   }, []);
 
   const handleCredentialLogin = async (
@@ -871,6 +920,7 @@ function SchoolAppContent() {
       setTeachers([]);
       setPeerTeachers([]);
       setMessages([]);
+      setNotifications([]);
       setAttendance([]);
       setEvaluations([]);
       setExamMarks([]);
@@ -944,6 +994,7 @@ function SchoolAppContent() {
           notices={notices}
           studentsPublic={studentsPublic}
           teachersPublic={teachersPublic}
+          libraryBooks={libraryBooks}
           user={activeUser}
           isOffline={isOffline}
           apiAvailable={portalReady}
@@ -1072,6 +1123,7 @@ function SchoolAppContent() {
         <FinanceView
           lang={lang}
           user={activeUser}
+          settings={settings}
           students={students}
           fees={fees}
           ledger={ledger}
@@ -1085,6 +1137,7 @@ function SchoolAppContent() {
           settings={settings}
           banners={banners}
           notices={notices}
+          libraryBooks={libraryBooks}
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
@@ -1098,6 +1151,9 @@ function SchoolAppContent() {
           students={students}
           teachers={teachers}
           qrTokens={qrTokens}
+          banners={banners}
+          notices={notices}
+          libraryBooks={libraryBooks}
           notifications={notifications}
           auditLogs={auditLogs}
           apiAvailable={apiAvailable}
@@ -1121,6 +1177,7 @@ function SchoolAppContent() {
           examMarks={examMarks}
           fees={fees}
           notices={notices}
+          notifications={notifications}
           messages={messages}
           portalToken={portalSession?.token || null}
           onStartDailyEval={handleStartDailyEval}

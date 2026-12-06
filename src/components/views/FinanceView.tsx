@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Plus, Download, Printer } from 'lucide-react';
+import { Plus, Download, Printer, Receipt, X } from 'lucide-react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import type {
   FinanceLedgerEntry,
   Language,
+  SchoolSettings,
   StudentFee,
   StudentPrivateRecord,
   UserAccount,
@@ -14,6 +15,7 @@ import type {
 interface FinanceViewProps {
   lang: Language;
   user: UserAccount;
+  settings: SchoolSettings;
   students: StudentPrivateRecord[];
   fees: StudentFee[];
   ledger: FinanceLedgerEntry[];
@@ -22,6 +24,7 @@ interface FinanceViewProps {
 export const FinanceView: React.FC<FinanceViewProps> = ({
   lang,
   user,
+  settings,
   students,
   fees,
   ledger,
@@ -55,6 +58,9 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   const [ledgerAmount, setLedgerAmount] = useState(2500);
   const [accountType, setAccountType] = useState<'Cash' | 'Bank'>('Cash');
   const [saving, setSaving] = useState(false);
+  const [feeClassFilter, setFeeClassFilter] = useState('All');
+  const [feeStatusFilter, setFeeStatusFilter] = useState<'All' | 'Paid' | 'Partial' | 'Unpaid'>('All');
+  const [receiptFee, setReceiptFee] = useState<StudentFee | null>(null);
 
   const handleClassChange = (nextClass: string) => {
     setSelectedClass(nextClass);
@@ -86,7 +92,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
       const batch = writeBatch(db);
 
-      batch.set(doc(db, 'student_fees', feeId), {
+      const newFeeRecord: StudentFee = {
+        id: feeId,
         studentId: stu.id,
         studentCode: stu.studentCode,
         studentNameBn: stu.nameBn,
@@ -106,6 +113,10 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         ownerUid: stu.ownerUid || '',
         parentUid: stu.parentUid || '',
         collectedBy: user.uid,
+      };
+
+      batch.set(doc(db, 'student_fees', feeId), {
+        ...newFeeRecord,
         createdAt: now,
         updatedAt: now,
       });
@@ -136,6 +147,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       });
 
       await batch.commit();
+      setReceiptFee(newFeeRecord);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'student_fees');
     } finally {
@@ -194,8 +206,18 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const feeFilterClasses = Array.from(
+    new Set([...effectiveClasses, ...fees.map((f) => f.className).filter(Boolean)])
+  );
+  const visibleFees = fees.filter((f) => {
+    if (feeClassFilter !== 'All' && f.className !== feeClassFilter) return false;
+    if (feeStatusFilter !== 'All' && f.status !== feeStatusFilter) return false;
+    return true;
+  });
+
   return (
     <div className="space-y-6">
+      <div className={receiptFee ? 'no-print space-y-6' : 'space-y-6'}>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 no-print">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
@@ -410,6 +432,37 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           </form>
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto print-card">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs no-print">
+              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                {lang === 'bn' ? 'ফি সংগ্রহ তালিকা ও রসিদ' : 'Fee Records & Receipts'} ({visibleFees.length})
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={feeClassFilter}
+                  onChange={(e) => setFeeClassFilter(e.target.value)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="All">{lang === 'bn' ? 'সকল শ্রেণি' : 'All Classes'}</option>
+                  {feeFilterClasses.map((cls) => (
+                    <option key={cls} value={cls}>
+                      {cls}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={feeStatusFilter}
+                  onChange={(e) =>
+                    setFeeStatusFilter(e.target.value as 'All' | 'Paid' | 'Partial' | 'Unpaid')
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="All">{lang === 'bn' ? 'সকল অবস্থা' : 'All Statuses'}</option>
+                  <option value="Paid">Paid</option>
+                  <option value="Partial">Partial</option>
+                  <option value="Unpaid">Unpaid</option>
+                </select>
+              </div>
+            </div>
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                 <tr>
@@ -419,15 +472,20 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                   <th className="py-3 px-4 font-medium text-right">Due</th>
                   <th className="py-3 px-4 font-medium text-right">Paid</th>
                   <th className="py-3 px-4 font-medium">Status</th>
+                  <th className="py-3 px-4 font-medium text-right no-print">
+                    {lang === 'bn' ? 'রসিদ' : 'Receipt'}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {fees.map((f) => (
+                {visibleFees.map((f) => (
                   <tr key={f.id}>
                     <td className="py-3 px-4 font-mono">{f.receiptNo || '-'}</td>
                     <td className="py-3 px-4">
                       <p className="font-semibold">{lang === 'bn' ? f.studentNameBn : f.studentNameEn}</p>
-                      <p className="font-mono text-slate-500">{f.studentCode}</p>
+                      <p className="font-mono text-slate-500">
+                        {f.studentCode} · {f.className}
+                      </p>
                     </td>
                     <td className="py-3 px-4">
                       {f.feeType} · {f.monthLabel}
@@ -440,8 +498,25 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                     <td className="py-3 px-4 font-semibold text-emerald-700 dark:text-emerald-400">
                       {f.status}
                     </td>
+                    <td className="py-3 px-4 text-right no-print">
+                      <button
+                        type="button"
+                        onClick={() => setReceiptFee(f)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium"
+                      >
+                        <Receipt className="w-3.5 h-3.5 text-emerald-800 dark:text-emerald-400" />
+                        <span>{lang === 'bn' ? 'প্রিন্ট' : 'Print'}</span>
+                      </button>
+                    </td>
                   </tr>
                 ))}
+                {visibleFees.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-10 text-center text-slate-500">
+                      {lang === 'bn' ? 'কোনো ফি রেকর্ড পাওয়া যায়নি।' : 'No fee records match the filters.'}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -544,6 +619,140 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+      </div>
+
+      {/* Printable Fee Receipt Modal */}
+      {receiptFee && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-lg w-full max-h-[92vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+            <div className="flex items-center justify-between no-print">
+              <h2 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
+                <Receipt className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
+                <span>{lang === 'bn' ? 'ফি সংগ্রহ রসিদ' : 'Fee Payment Receipt'}</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => setReceiptFee(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white text-slate-900 p-5 space-y-4 text-xs print-card">
+              <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-3">
+                <div className="flex items-center gap-2.5">
+                  {settings.logoUrl && (
+                    <img
+                      src={settings.logoUrl}
+                      alt={settings.nameEn}
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 rounded-lg object-cover border border-slate-200 shrink-0"
+                    />
+                  )}
+                  <div>
+                    <p className="font-bold text-emerald-950 text-sm">
+                      {lang === 'bn' ? settings.nameBn : settings.nameEn}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {lang === 'bn' ? settings.addressBn || settings.addressEn : settings.addressEn || settings.addressBn} · EIIN: {settings.eiin}
+                    </p>
+                  </div>
+                </div>
+                <div className="text-right font-mono">
+                  <p className="text-[10px] uppercase tracking-wider text-emerald-800 font-semibold">
+                    {lang === 'bn' ? 'টাকা জমার রসিদ' : 'Money Receipt'}
+                  </p>
+                  <p className="font-bold text-slate-950">{receiptFee.receiptNo || '-'}</p>
+                  <p className="text-[11px] text-slate-500">{receiptFee.paidDate || '-'}</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                <div>
+                  <p className="text-[10px] text-slate-500">{lang === 'bn' ? 'শিক্ষার্থীর নাম' : 'Student'}</p>
+                  <p className="font-bold text-slate-950">
+                    {lang === 'bn' ? receiptFee.studentNameBn : receiptFee.studentNameEn}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] text-slate-500">{lang === 'bn' ? 'আইডি ও শ্রেণি' : 'ID & Class'}</p>
+                  <p className="font-mono font-semibold">
+                    {receiptFee.studentCode} · {receiptFee.className}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] text-slate-500">{lang === 'bn' ? 'ফি-এর ধরন / মাস' : 'Fee Type & Period'}</p>
+                  <p className="font-medium">
+                    {receiptFee.feeType} · {receiptFee.monthLabel}
+                    {receiptFee.subject ? ` (${receiptFee.subject})` : ''}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] text-slate-500">{lang === 'bn' ? 'মাধ্যম ও অবস্থা' : 'Method & Status'}</p>
+                  <p className="font-semibold text-emerald-800">
+                    {receiptFee.paymentMethod || 'Cash'} · {receiptFee.status}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 border border-slate-200 rounded-lg p-3 font-mono">
+                <div className="flex justify-between text-slate-600">
+                  <span>{lang === 'bn' ? 'নির্ধারিত ফি (Amount Due)' : 'Amount Due'}</span>
+                  <span>৳{receiptFee.amountDue.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>{lang === 'bn' ? 'ছাড় (Discount)' : 'Discount'}</span>
+                  <span>-৳{receiptFee.discount.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between border-t border-slate-200 pt-1.5 font-semibold text-slate-900">
+                  <span>{lang === 'bn' ? 'প্রদেয় (Net Payable)' : 'Net Payable'}</span>
+                  <span>
+                    ৳{Math.max(0, receiptFee.amountDue - receiptFee.discount).toLocaleString()}
+                  </span>
+                </div>
+                <div className="flex justify-between font-bold text-emerald-900 text-sm">
+                  <span>{lang === 'bn' ? 'পরিশোধিত (Paid)' : 'Amount Paid'}</span>
+                  <span>৳{receiptFee.amountPaid.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between text-slate-600 text-[11px]">
+                  <span>{lang === 'bn' ? 'বকেয়া (Balance Due)' : 'Balance Remaining'}</span>
+                  <span>
+                    ৳{Math.max(0, receiptFee.amountDue - receiptFee.discount - receiptFee.amountPaid).toLocaleString()}
+                  </span>
+                </div>
+              </div>
+
+              <div className="pt-6 grid grid-cols-2 gap-8 text-[11px] text-slate-500">
+                <div className="pt-2 border-t border-dashed border-slate-300 text-center">
+                  {lang === 'bn' ? 'অভিভাবক / শিক্ষার্থীর স্বাক্ষর' : 'Guardian / Student Signature'}
+                </div>
+                <div className="pt-2 border-t border-dashed border-slate-300 text-center">
+                  {lang === 'bn' ? 'আদায়কারীর স্বাক্ষর' : 'Collector Signature'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 no-print">
+              <button
+                type="button"
+                onClick={() => setReceiptFee(null)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800"
+              >
+                <Printer className="w-4 h-4" />
+                {t('print')}
+              </button>
+            </div>
           </div>
         </div>
       )}

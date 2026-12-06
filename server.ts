@@ -35,6 +35,8 @@ const ALLOWED_CLOUDINARY_FOLDERS = new Set([
   'school/teachers',
   'school/notices',
   'school/branding',
+  'school/library',
+  'school/marksheet',
 ]);
 
 export interface IntegrationSecrets {
@@ -266,6 +268,17 @@ async function verifyStaffOrAdmin(req: Request): Promise<{
   }
 }
 
+async function verifyAdminOrSuper(req: Request): Promise<{
+  uid: string;
+  email: string;
+  role: string;
+} | null> {
+  const staff = await verifyStaffOrAdmin(req);
+  if (!staff) return null;
+  if (staff.role === 'super_admin' || staff.role === 'school_admin') return staff;
+  return null;
+}
+
 interface PortalCredentialRecord {
   userId: string;
   role: 'student' | 'teacher' | 'staff';
@@ -303,6 +316,7 @@ interface PortalSnapshot {
   examMarks?: Record<string, unknown>[];
   fees?: Record<string, unknown>[];
   messages?: Record<string, unknown>[];
+  notifications?: Record<string, unknown>[];
   syncedAt?: string;
 }
 
@@ -645,6 +659,109 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // Admin: List Cloudinary assets under school/*
+  app.get('/api/cloudinary/assets', async (req: Request, res: Response) => {
+    const admin = await verifyAdminOrSuper(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const eff = getEffectiveIntegrations();
+    const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
+    const apiKey = eff.cloudinaryApiKey;
+    const apiSecret = eff.cloudinaryApiSecret;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      res.json({ available: false, assets: [] });
+      return;
+    }
+
+    try {
+      const auth = Buffer.from(`${apiKey}:${apiSecret}`, 'utf8').toString('base64');
+      const resp = await fetch(
+        `https://api.cloudinary.com/v1_1/${encodeURIComponent(
+          cloudName
+        )}/resources/image/upload?prefix=school/&max_results=100`,
+        { headers: { Authorization: `Basic ${auth}` } }
+      );
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        res.status(502).json({ available: true, assets: [], error: errBody.slice(0, 200) });
+        return;
+      }
+      const data = (await resp.json()) as {
+        resources?: {
+          public_id?: string;
+          secure_url?: string;
+          format?: string;
+          bytes?: number;
+          created_at?: string;
+          width?: number;
+          height?: number;
+        }[];
+      };
+      res.json({ available: true, assets: data.resources || [] });
+    } catch (err) {
+      res.status(500).json({
+        available: true,
+        assets: [],
+        error: err instanceof Error ? err.message : 'Failed to list Cloudinary assets',
+      });
+    }
+  });
+
+  // Admin: Delete a Cloudinary asset under school/*
+  app.post('/api/cloudinary/delete', async (req: Request, res: Response) => {
+    const admin = await verifyAdminOrSuper(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const publicId =
+      typeof req.body?.publicId === 'string' ? req.body.publicId.trim().slice(0, 300) : '';
+    if (!publicId || !publicId.startsWith('school/') || !/^[a-zA-Z0-9/_-]+$/.test(publicId)) {
+      res.status(400).json({ error: 'Valid school/* Cloudinary publicId is required.' });
+      return;
+    }
+
+    const eff = getEffectiveIntegrations();
+    const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
+    const apiKey = eff.cloudinaryApiKey;
+    const apiSecret = eff.cloudinaryApiSecret;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      res.json({ ok: false, skipped: true, reason: 'Signed Cloudinary credentials not configured.' });
+      return;
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const paramsToSign = `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+    const signature = crypto.createHash('sha1').update(paramsToSign).digest('hex');
+
+    try {
+      const form = new URLSearchParams({
+        public_id: publicId,
+        api_key: apiKey,
+        timestamp: String(timestamp),
+        signature,
+      });
+      const resp = await fetch(
+        `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/destroy`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: form.toString(),
+        }
+      );
+      const data = (await resp.json()) as { result?: string; error?: { message?: string } };
+      res.json({ ok: resp.ok && (data.result === 'ok' || data.result === 'not found'), result: data.result, error: data.error?.message });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Cloudinary delete error' });
+    }
+  });
+
   // Server-side Meta WhatsApp Business Cloud API dispatcher
   app.post('/api/whatsapp/dispatch', async (req: Request, res: Response) => {
     const authUser = await verifyAuthenticatedUser(req);
@@ -656,10 +773,11 @@ async function startServer(): Promise<void> {
     const eff = getEffectiveIntegrations();
     const token = eff.whatsappCloudToken;
     const phoneNumberId = eff.whatsappPhoneNumberId;
-    const rawTo = typeof req.body?.to === 'string' ? req.body.to.replace(/[^0-9]/g, '') : '';
+    const rawDigits = typeof req.body?.to === 'string' ? req.body.to.replace(/[^0-9]/g, '') : '';
+    const rawTo = rawDigits.startsWith('01') && rawDigits.length === 11 ? `88${rawDigits}` : rawDigits;
     const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1000) : '';
 
-    if (!rawTo || rawTo.length < 8 || rawTo.length > 15 || !message) {
+    if (!rawTo || rawTo.length < 10 || rawTo.length > 15 || rawTo === '8801' || !message) {
       res.status(400).json({
         dispatched: false,
         status: 'Failed',
@@ -823,6 +941,7 @@ async function startServer(): Promise<void> {
       examMarks: Array.isArray(body.examMarks) ? body.examMarks : prev.examMarks || [],
       fees: Array.isArray(body.fees) ? body.fees : prev.fees || [],
       messages: Array.isArray(body.messages) ? body.messages : prev.messages || [],
+      notifications: Array.isArray(body.notifications) ? body.notifications : prev.notifications || [],
       syncedAt: new Date().toISOString(),
     });
     res.json({ ok: true });
@@ -933,6 +1052,9 @@ async function startServer(): Promise<void> {
         notices: allNotices.filter((n) => ['All', 'Students', 'Guardians'].includes(String(n.audience || 'All'))),
         messages: allMessages.filter(
           (m) => m.recipientId === rid || m.senderUid === session.uid || m.recipientUid === session.uid
+        ),
+        notifications: (snap.notifications || []).filter(
+          (n) => n.studentId === rid || n.templateType === 'Notice'
         ),
       });
       return;

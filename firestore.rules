@@ -112,6 +112,8 @@ service cloud.firestore {
           'website', 'logoUrl', 'headTeacherNameBn', 'headTeacherNameEn', 'headTeacherPhotoUrl',
           'missionBn', 'missionEn', 'aboutBn', 'aboutEn', 'academicYear', 'lateEntryTime', 'earlyExitTime',
           'duplicateScanWindowSec', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
+          'classTeacherSignatureUrl', 'headTeacherSignatureUrl',
+          'examControllerNameBn', 'examControllerNameEn', 'examControllerSignatureUrl',
           'whatsappEnabled', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
@@ -137,6 +139,11 @@ service cloud.firestore {
         data.duplicateScanWindowSec is number && data.duplicateScanWindowSec >= 5 && data.duplicateScanWindowSec <= 3600 &&
         isValidOptStr(data, 'cloudinaryCloudName', 120) &&
         isValidOptStr(data, 'cloudinaryUploadPreset', 120) &&
+        (!('classTeacherSignatureUrl' in data) || isValidUrlStr(data.classTeacherSignatureUrl)) &&
+        (!('headTeacherSignatureUrl' in data) || isValidUrlStr(data.headTeacherSignatureUrl)) &&
+        isValidOptStr(data, 'examControllerNameBn', 160) &&
+        isValidOptStr(data, 'examControllerNameEn', 160) &&
+        (!('examControllerSignatureUrl' in data) || isValidUrlStr(data.examControllerSignatureUrl)) &&
         data.whatsappEnabled is bool &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
@@ -575,6 +582,34 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidLibraryBook(data) {
+      return data.keys().hasAll(['bookCode', 'titleBn', 'titleEn', 'authorBn', 'authorEn', 'category', 'totalCopies', 'availableCopies', 'available', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'bookCode', 'titleBn', 'titleEn', 'authorBn', 'authorEn', 'category',
+          'classLevel', 'shelfLocation', 'totalCopies', 'availableCopies',
+          'coverUrl', 'cloudinaryPublicId', 'descriptionBn', 'descriptionEn',
+          'available', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidReqStr(data, 'bookCode', 1, 40) &&
+        isValidReqStr(data, 'titleBn', 1, 200) &&
+        isValidReqStr(data, 'titleEn', 1, 200) &&
+        isValidReqStr(data, 'authorBn', 1, 160) &&
+        isValidReqStr(data, 'authorEn', 1, 160) &&
+        data.category in ['Textbooks', 'Science_Reference', 'Literature', 'General'] &&
+        isValidOptStr(data, 'classLevel', 60) &&
+        isValidOptStr(data, 'shelfLocation', 80) &&
+        data.totalCopies is number && data.totalCopies >= 0 && data.totalCopies <= 10000 &&
+        data.availableCopies is number && data.availableCopies >= 0 && data.availableCopies <= 10000 &&
+        (!('coverUrl' in data) || isValidUrlStr(data.coverUrl)) &&
+        isValidOptStr(data, 'cloudinaryPublicId', 300) &&
+        isValidOptStr(data, 'descriptionBn', 600) &&
+        isValidOptStr(data, 'descriptionEn', 600) &&
+        data.available is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // 2. Users (Role & Profile Registry)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId));
@@ -957,6 +992,21 @@ service cloud.firestore {
           )
         );
       allow delete: if isAdmin() && isValidId(messageId);
+    }
+
+    // 18. School Library Books
+    match /library_books/{bookId} {
+      allow get: if isValidId(bookId);
+      allow list: if true;
+      allow create: if isHeadTeacherOrAdmin() && isValidId(bookId) && isValidLibraryBook(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isHeadTeacherOrAdmin() && isValidId(bookId) && isValidLibraryBook(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(bookId);
     }
   }
 }

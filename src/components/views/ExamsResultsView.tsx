@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Plus, Printer, CheckCircle2 } from 'lucide-react';
+import { Plus, Printer, CheckCircle2, X, FileText } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import type {
   ExamMark,
   Language,
@@ -151,6 +152,8 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [filterExamEn, setFilterExamEn] = useState('All');
+  const [filterClass, setFilterClass] = useState('All');
+  const [previewStudent, setPreviewStudent] = useState<StudentPrivateRecord | null>(null);
 
   const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
   const canPublish =
@@ -326,8 +329,37 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
   };
 
   const distinctSavedExams = Array.from(new Set(examMarks.map((m) => m.examNameEn).filter(Boolean)));
-  const visibleMarks =
-    filterExamEn === 'All' ? examMarks : examMarks.filter((m) => m.examNameEn === filterExamEn);
+  const distinctSavedClasses = Array.from(new Set(examMarks.map((m) => m.className).filter(Boolean)));
+  const visibleMarks = examMarks.filter((m) => {
+    if (filterExamEn !== 'All' && m.examNameEn !== filterExamEn) return false;
+    if (filterClass !== 'All' && m.className !== filterClass) return false;
+    return true;
+  });
+
+  const handleOpenMarksheet = (mark: ExamMark) => {
+    const matched = students.find(
+      (s) => s.id === mark.studentId || s.studentCode === mark.studentCode
+    );
+    if (matched) {
+      setPreviewStudent(matched);
+      return;
+    }
+    setPreviewStudent({
+      id: mark.studentId,
+      studentCode: mark.studentCode,
+      admissionNo: mark.studentCode,
+      nameBn: mark.studentNameBn,
+      nameEn: mark.studentNameEn,
+      className: mark.className,
+      section: mark.section,
+      roll: mark.roll,
+      academicYear: mark.academicYear || settings.academicYear,
+      guardianName: '',
+      guardianPhone: '',
+      guardianOptIn: false,
+      status: 'Active',
+    });
+  };
 
   const selectedBnDropdown = customExamMode
     ? '__custom__'
@@ -349,6 +381,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
 
   return (
     <div className="space-y-6">
+      <div className={previewStudent ? 'no-print space-y-6' : 'space-y-6'}>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 no-print">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
@@ -576,23 +609,44 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
 
       {/* Results Sheet Filter + Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto print-card">
-        {distinctSavedExams.length > 0 && (
+        {examMarks.length > 0 && (
           <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs no-print">
-            <span className="font-semibold text-slate-700 dark:text-slate-300">
-              {lang === 'bn' ? 'সংরক্ষিত ফলাফল তালিকা' : 'Recorded Marks Sheet'}
-            </span>
-            <select
-              value={filterExamEn}
-              onChange={(e) => setFilterExamEn(e.target.value)}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-            >
-              <option value="All">{lang === 'bn' ? 'সকল পরীক্ষা' : 'All Exams'}</option>
-              {distinctSavedExams.map((en) => (
-                <option key={en} value={en}>
-                  {en}
-                </option>
-              ))}
-            </select>
+            <div>
+              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                {lang === 'bn' ? 'সংরক্ষিত ফলাফল তালিকা' : 'Recorded Marks Sheet'}
+              </span>
+              <span className="ml-2 text-[11px] text-slate-500">
+                {lang === 'bn'
+                  ? '(Student ID-তে ক্লিক করলে সম্পূর্ণ মার্কশিট দেখা যাবে)'
+                  : '(Click a Student ID to open full marksheet)'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={filterClass}
+                onChange={(e) => setFilterClass(e.target.value)}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="All">{lang === 'bn' ? 'সকল শ্রেণি' : 'All Classes'}</option>
+                {distinctSavedClasses.map((cls) => (
+                  <option key={cls} value={cls}>
+                    {cls}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={filterExamEn}
+                onChange={(e) => setFilterExamEn(e.target.value)}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="All">{lang === 'bn' ? 'সকল পরীক্ষা' : 'All Exams'}</option>
+                {distinctSavedExams.map((en) => (
+                  <option key={en} value={en}>
+                    {en}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         )}
         <table className="w-full text-left text-xs">
@@ -608,14 +662,25 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
             {visibleMarks.map((m) => (
-              <tr key={m.id}>
+              <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                 <td className="py-3 px-4">
                   <p className="font-semibold text-slate-900 dark:text-white">
                     {lang === 'bn' ? m.studentNameBn : m.studentNameEn}
                   </p>
-                  <p className="font-mono text-slate-500">
-                    {m.studentCode} · {m.className}-{m.section}
-                  </p>
+                  <div className="flex items-center gap-1.5 font-mono text-slate-500 mt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenMarksheet(m)}
+                      className="inline-flex items-center gap-1 text-emerald-800 dark:text-emerald-400 hover:underline font-semibold"
+                      title={lang === 'bn' ? 'মার্কশিট দেখুন' : 'View Marksheet'}
+                    >
+                      <FileText className="w-3 h-3" />
+                      {m.studentCode}
+                    </button>
+                    <span>
+                      · {m.className}-{m.section}
+                    </span>
+                  </div>
                 </td>
                 <td className="py-3 px-4">{lang === 'bn' ? m.examNameBn : m.examNameEn}</td>
                 <td className="py-3 px-4">{m.subject}</td>
@@ -646,6 +711,39 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           </tbody>
         </table>
       </div>
+      </div>
+
+      {/* Marksheet Preview Modal */}
+      {previewStudent && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-4xl w-full max-h-[92vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3 no-print">
+              <div>
+                <h2 className="text-base font-bold text-slate-950 dark:text-white">
+                  {lang === 'bn' ? previewStudent.nameBn : previewStudent.nameEn}
+                </h2>
+                <p className="text-xs font-mono text-slate-500">
+                  {previewStudent.studentCode} · {previewStudent.className}-{previewStudent.section} · Roll{' '}
+                  {previewStudent.roll}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewStudent(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ExamMarksheetSection
+              lang={lang}
+              settings={settings}
+              student={previewStudent}
+              examMarks={examMarks}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

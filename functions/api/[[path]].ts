@@ -85,6 +85,7 @@ interface PortalSnapshot {
   examMarks?: Record<string, unknown>[];
   fees?: Record<string, unknown>[];
   messages?: Record<string, unknown>[];
+  notifications?: Record<string, unknown>[];
   syncedAt?: string;
 }
 
@@ -112,6 +113,8 @@ const ALLOWED_CLOUDINARY_FOLDERS = new Set([
   'school/teachers',
   'school/notices',
   'school/branding',
+  'school/library',
+  'school/marksheet',
 ]);
 
 const KV_INTEGRATIONS_KEY = 'sms:integrations:enc';
@@ -399,6 +402,16 @@ async function verifyStaffOrAdmin(
   if (STAFF_ROLES.has(role)) {
     return { uid: authUser.uid, email: authUser.email, role };
   }
+  return null;
+}
+
+async function verifyAdminOrSuper(
+  request: Request,
+  env: CloudflareEnv
+): Promise<{ uid: string; email: string; role: string } | null> {
+  const staff = await verifyStaffOrAdmin(request, env);
+  if (!staff) return null;
+  if (staff.role === 'super_admin' || staff.role === 'school_admin') return staff;
   return null;
 }
 
@@ -761,6 +774,115 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     });
   }
 
+  // 6b. Admin: List Cloudinary assets under school/*
+  if (method === 'GET' && route === '/cloudinary/assets') {
+    const admin = await verifyAdminOrSuper(request, env);
+    if (!admin) return jsonResponse({ error: 'Admin authorization required.' }, 403);
+
+    const eff = await getEffectiveIntegrations(env);
+    const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
+    const apiKey = eff.cloudinaryApiKey;
+    const apiSecret = eff.cloudinaryApiSecret;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      return jsonResponse({ available: false, assets: [] });
+    }
+
+    try {
+      const auth = btoa(`${apiKey}:${apiSecret}`);
+      const resp = await fetch(
+        `https://api.cloudinary.com/v1_1/${encodeURIComponent(
+          cloudName
+        )}/resources/image/upload?prefix=school/&max_results=100`,
+        { headers: { Authorization: `Basic ${auth}` } }
+      );
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        return jsonResponse({ available: true, assets: [], error: errBody.slice(0, 200) }, 502);
+      }
+      const data = (await resp.json()) as {
+        resources?: {
+          public_id?: string;
+          secure_url?: string;
+          format?: string;
+          bytes?: number;
+          created_at?: string;
+          width?: number;
+          height?: number;
+        }[];
+      };
+      return jsonResponse({ available: true, assets: data.resources || [] });
+    } catch (err) {
+      return jsonResponse(
+        {
+          available: true,
+          assets: [],
+          error: err instanceof Error ? err.message : 'Failed to list Cloudinary assets',
+        },
+        500
+      );
+    }
+  }
+
+  // 6c. Admin: Delete a Cloudinary asset under school/*
+  if (method === 'POST' && route === '/cloudinary/delete') {
+    const admin = await verifyAdminOrSuper(request, env);
+    if (!admin) return jsonResponse({ error: 'Admin authorization required.' }, 403);
+
+    const body = await parseJsonBody(request);
+    const publicId =
+      typeof body.publicId === 'string' ? body.publicId.trim().slice(0, 300) : '';
+    if (!publicId || !publicId.startsWith('school/') || !/^[a-zA-Z0-9/_-]+$/.test(publicId)) {
+      return jsonResponse({ error: 'Valid school/* Cloudinary publicId is required.' }, 400);
+    }
+
+    const eff = await getEffectiveIntegrations(env);
+    const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
+    const apiKey = eff.cloudinaryApiKey;
+    const apiSecret = eff.cloudinaryApiSecret;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      return jsonResponse({
+        ok: false,
+        skipped: true,
+        reason: 'Signed Cloudinary credentials not configured.',
+      });
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const paramsToSign = `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+    const digest = await crypto.subtle.digest('SHA-1', encoder.encode(paramsToSign));
+    const signature = toHex(new Uint8Array(digest));
+
+    try {
+      const form = new URLSearchParams({
+        public_id: publicId,
+        api_key: apiKey,
+        timestamp: String(timestamp),
+        signature,
+      });
+      const resp = await fetch(
+        `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/destroy`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: form.toString(),
+        }
+      );
+      const data = (await resp.json()) as { result?: string; error?: { message?: string } };
+      return jsonResponse({
+        ok: resp.ok && (data.result === 'ok' || data.result === 'not found'),
+        result: data.result,
+        error: data.error?.message,
+      });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Cloudinary delete error' },
+        500
+      );
+    }
+  }
+
   // 7. Meta WhatsApp Business Cloud API Dispatcher
   if (method === 'POST' && route === '/whatsapp/dispatch') {
     const authUser = await verifyAuthenticatedUser(request, env);
@@ -772,10 +894,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const token = eff.whatsappCloudToken;
     const phoneNumberId = eff.whatsappPhoneNumberId;
     const body = await parseJsonBody(request);
-    const rawTo = typeof body.to === 'string' ? body.to.replace(/[^0-9]/g, '') : '';
+    const rawDigits = typeof body.to === 'string' ? body.to.replace(/[^0-9]/g, '') : '';
+    const rawTo = rawDigits.startsWith('01') && rawDigits.length === 11 ? `88${rawDigits}` : rawDigits;
     const message = typeof body.message === 'string' ? body.message.trim().slice(0, 1000) : '';
 
-    if (!rawTo || rawTo.length < 8 || rawTo.length > 15 || !message) {
+    if (!rawTo || rawTo.length < 10 || rawTo.length > 15 || rawTo === '8801' || !message) {
       return jsonResponse(
         {
           dispatched: false,
@@ -943,6 +1066,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       examMarks: Array.isArray(body.examMarks) ? body.examMarks : prev.examMarks || [],
       fees: Array.isArray(body.fees) ? body.fees : prev.fees || [],
       messages: Array.isArray(body.messages) ? body.messages : prev.messages || [],
+      notifications: Array.isArray(body.notifications) ? body.notifications : prev.notifications || [],
       syncedAt: new Date().toISOString(),
     });
     return jsonResponse({ ok: true });
@@ -1046,6 +1170,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         ),
         messages: allMessages.filter(
           (m) => m.recipientId === rid || m.senderUid === session.uid || m.recipientUid === session.uid
+        ),
+        notifications: (snap.notifications || []).filter(
+          (n) => n.studentId === rid || n.templateType === 'Notice'
         ),
       });
     }

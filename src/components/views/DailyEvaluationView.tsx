@@ -4,6 +4,7 @@ import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { getApiAvailable } from '../../lib/apiClient';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
+import { normalizePhoneForStorage, toWhatsAppDigits } from '../../lib/phoneUtils';
 import { useT } from '../../i18n/translations';
 import type {
   DailyEvaluation,
@@ -282,7 +283,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
             batch.set(notifRef, {
               eventId,
               recipientName: stu.guardianName || 'Guardian',
-              recipientPhone: stu.guardianWhatsapp || stu.guardianPhone || '',
+              recipientPhone: normalizePhoneForStorage(stu.guardianWhatsapp, stu.guardianPhone),
               studentId: stu.id,
               channel: 'WhatsApp',
               templateType: 'Daily_Evaluation',
@@ -318,7 +319,8 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         if (idToken) {
           for (const stu of classStudents) {
             const row = getRow(stu.id);
-            if (stu.guardianOptIn && row.homeworkStatus === 'Incomplete') {
+            const waDigits = toWhatsAppDigits(stu.guardianWhatsapp, stu.guardianPhone);
+            if (stu.guardianOptIn && row.homeworkStatus === 'Incomplete' && waDigits) {
               const messageBn = `আপনার সন্তান ${stu.nameBn}, ${date}-এ ${subject} বিষয়ের বাড়ির কাজ সম্পন্ন করেনি। শিক্ষক: ${user.displayName}।`;
               void fetch('/api/whatsapp/dispatch', {
                 method: 'POST',
@@ -327,7 +329,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                   Authorization: `Bearer ${idToken}`,
                 },
                 body: JSON.stringify({
-                  to: stu.guardianWhatsapp || stu.guardianPhone,
+                  to: waDigits,
                   message: messageBn,
                 }),
               });

@@ -8,10 +8,12 @@ import {
   CheckCircle2,
   UserCheck,
   QrCode,
+  Bell,
 } from 'lucide-react';
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { getApiAvailable, readJsonResponse } from '../../lib/apiClient';
+import { normalizePhoneForStorage, toWhatsAppDigits } from '../../lib/phoneUtils';
 import { useT } from '../../i18n/translations';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import type {
@@ -20,6 +22,7 @@ import type {
   ExamMark,
   Language,
   Notice,
+  NotificationQueueItem,
   QrToken,
   SchoolMessage,
   SchoolSettings,
@@ -42,6 +45,7 @@ interface PersonalPortalViewProps {
   examMarks: ExamMark[];
   fees: StudentFee[];
   notices: Notice[];
+  notifications?: NotificationQueueItem[];
   messages: SchoolMessage[];
   portalToken?: string | null;
   onStartDailyEval?: (subject?: string, classSection?: string) => void;
@@ -61,6 +65,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   examMarks,
   fees,
   notices,
+  notifications = [],
   messages,
   portalToken,
   onStartDailyEval,
@@ -157,7 +162,8 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         onPortalMessageSent?.();
       } else {
         let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = msgSendWa ? 'Pending' : 'None';
-        if (getApiAvailable() && msgSendWa && targetTeacher?.phone && settings.whatsappEnabled) {
+        const cleanWaDigits = toWhatsAppDigits(targetTeacher?.phone);
+        if (getApiAvailable() && msgSendWa && cleanWaDigits && settings.whatsappEnabled) {
           const idToken = await auth.currentUser?.getIdToken().catch(() => null);
           if (idToken) {
             const waResp = await fetch('/api/whatsapp/dispatch', {
@@ -167,7 +173,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 Authorization: `Bearer ${idToken}`,
               },
               body: JSON.stringify({
-                to: targetTeacher.phone,
+                to: cleanWaDigits,
                 message: `[${msgSubject.trim()}] ${msgBody.trim()} — ${user.displayName}`,
               }),
             });
@@ -186,7 +192,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           recipientId,
           recipientUid: targetTeacher?.ownerUid || '',
           recipientName,
-          recipientPhone: targetTeacher?.phone || '',
+          recipientPhone: normalizePhoneForStorage(targetTeacher?.phone),
           subject: msgSubject.trim().slice(0, 160),
           body: msgBody.trim().slice(0, 1500),
           sendWhatsapp: msgSendWa,
@@ -258,47 +264,81 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Left Column: Teacher/Staff QR ID Card */}
-            <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 print-card">
-              <div className="flex items-center justify-between no-print">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-400">
-                  <QrCode className="w-4 h-4" />
-                  {t('teacherQrCard')}
-                </span>
+            {/* Left Column: Teacher/Staff 2:3 Portrait QR ID Card */}
+            <div className="space-y-4">
+              <div className="w-[270px] aspect-[2/3] mx-auto rounded-2xl border-2 border-emerald-900/20 bg-white text-slate-900 p-4 flex flex-col justify-between shadow-xs print-card">
+                <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {settings.logoUrl && (
+                      <img
+                        src={settings.logoUrl}
+                        alt={settings.nameEn}
+                        referrerPolicy="no-referrer"
+                        className="w-8 h-8 rounded-lg object-cover shrink-0"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold text-emerald-950 truncate">{settings.nameBn}</p>
+                      <p className="text-[9px] text-slate-500 truncate">{settings.nameEn}</p>
+                    </div>
+                  </div>
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-900 text-white text-[9px] font-bold tracking-wider shrink-0">
+                    {primaryTeacher.roleType === 'teacher' ? 'FACULTY ID' : 'STAFF ID'}
+                  </span>
+                </div>
+
+                <div className="flex flex-col items-center text-center space-y-1.5 my-auto py-1">
+                  <div className="w-20 h-24 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center font-bold text-emerald-900">
+                    {primaryTeacher.photoUrl ? (
+                      <img
+                        src={primaryTeacher.photoUrl}
+                        alt={primaryTeacher.nameEn}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      primaryTeacher.nameEn.slice(0, 2)
+                    )}
+                  </div>
+                  <div className="space-y-0.5 w-full px-1">
+                    <p className="text-sm font-bold text-slate-950 leading-tight truncate">
+                      {primaryTeacher.nameBn}
+                    </p>
+                    <p className="text-[11px] text-slate-700 font-medium truncate">
+                      {primaryTeacher.nameEn}
+                    </p>
+                    <p className="font-mono text-[11px] font-semibold text-emerald-900">
+                      {primaryTeacher.teacherCode}
+                    </p>
+                    <p className="text-[11px] text-emerald-800 font-semibold truncate">
+                      {lang === 'bn' ? primaryTeacher.designationBn : primaryTeacher.designationEn}
+                    </p>
+                    <p className="text-[10px] text-slate-600 truncate">{primaryTeacher.subject}</p>
+                  </div>
+                </div>
+
+                <div className="pt-2.5 border-t border-slate-200 flex items-center justify-between gap-2">
+                  <div className="text-[9px] text-slate-500 space-y-0.5 min-w-0">
+                    <p className="font-semibold text-slate-700">Year: {settings.academicYear}</p>
+                    <p className="font-mono truncate">{token?.token || 'Pending'}</p>
+                    <p>Verified Campus ID</p>
+                  </div>
+                  {qrDataUrl && (
+                    <img src={qrDataUrl} alt="Staff QR ID" className="w-20 h-20 shrink-0" />
+                  )}
+                </div>
+              </div>
+
+              <div className="flex justify-center no-print">
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
-                  <Printer className="w-4 h-4" />
+                  <Printer className="w-3.5 h-3.5" />
+                  {t('print')}
                 </button>
               </div>
-
-              <div className="space-y-1">
-                <h2 className="text-base font-bold text-slate-950 dark:text-white">
-                  {lang === 'bn' ? primaryTeacher.nameBn : primaryTeacher.nameEn}
-                </h2>
-                <p className="text-xs text-emerald-800 dark:text-emerald-400 font-medium">
-                  {lang === 'bn' ? primaryTeacher.designationBn : primaryTeacher.designationEn}
-                </p>
-                <p className="text-xs font-mono text-slate-500">
-                  {primaryTeacher.teacherCode} · {primaryTeacher.subject}
-                </p>
-              </div>
-
-              {qrDataUrl ? (
-                <div className="pt-2 flex flex-col items-center">
-                  <img src={qrDataUrl} alt="Staff QR ID" className="w-44 h-44 rounded-lg border border-slate-200 p-2 bg-white" />
-                  <p className="text-[11px] font-mono text-slate-500 mt-2">{token?.token}</p>
-                  <p className="text-[11px] text-slate-500">{settings.nameEn}</p>
-                </div>
-              ) : (
-                <p className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-200 dark:border-slate-700 rounded-lg">
-                  {lang === 'bn'
-                    ? 'QR কার্ড এখনও ইস্যু হয়নি।'
-                    : 'QR ID token pending issuance.'}
-                </p>
-              )}
             </div>
 
             {/* Right 2 Columns: Biodata + Daily Eval History + Messaging */}
@@ -375,30 +415,91 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 print-card">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold">{lang === 'bn' ? primaryStudent.nameBn : primaryStudent.nameEn}</h2>
+          {/* Student 2:3 Portrait QR ID Card */}
+          <div className="space-y-4">
+            <div className="w-[270px] aspect-[2/3] mx-auto rounded-2xl border-2 border-emerald-900/20 bg-white text-slate-900 p-4 flex flex-col justify-between shadow-xs print-card">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  {settings.logoUrl && (
+                    <img
+                      src={settings.logoUrl}
+                      alt={settings.nameEn}
+                      referrerPolicy="no-referrer"
+                      className="w-8 h-8 rounded-lg object-cover shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-bold text-emerald-950 truncate">{settings.nameBn}</p>
+                    <p className="text-[9px] text-slate-500 truncate">{settings.nameEn}</p>
+                  </div>
+                </div>
+                <span className="px-1.5 py-0.5 rounded bg-emerald-900 text-white text-[9px] font-bold tracking-wider shrink-0">
+                  STUDENT ID
+                </span>
+              </div>
+
+              <div className="flex flex-col items-center text-center space-y-1.5 my-auto py-1">
+                <div className="w-20 h-24 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center font-bold text-emerald-900">
+                  {primaryStudent.photoUrl ? (
+                    <img
+                      src={primaryStudent.photoUrl}
+                      alt={primaryStudent.nameEn}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    primaryStudent.nameEn.slice(0, 2)
+                  )}
+                </div>
+                <div className="space-y-0.5 w-full px-1">
+                  <p className="text-sm font-bold text-slate-950 leading-tight truncate">
+                    {primaryStudent.nameBn}
+                  </p>
+                  <p className="text-[11px] text-slate-700 font-medium truncate">
+                    {primaryStudent.nameEn}
+                  </p>
+                  <p className="font-mono text-[11px] font-semibold text-emerald-900">
+                    {primaryStudent.studentCode}
+                  </p>
+                  <p className="text-[11px] text-slate-700">
+                    {primaryStudent.className}-{primaryStudent.section} · Roll {primaryStudent.roll}
+                  </p>
+                  {primaryStudent.bloodGroup && (
+                    <p className="text-[10px] text-rose-700 font-semibold">
+                      Blood Group: {primaryStudent.bloodGroup}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-2.5 border-t border-slate-200 flex items-center justify-between gap-2">
+                <div className="text-[9px] text-slate-500 space-y-0.5 min-w-0">
+                  <p className="font-semibold text-slate-700">
+                    Year: {primaryStudent.academicYear}
+                  </p>
+                  <p className="font-mono truncate">{token?.token || 'Pending'}</p>
+                  <p>Verified Campus ID</p>
+                </div>
+                {qrDataUrl && (
+                  <img src={qrDataUrl} alt="QR ID" className="w-20 h-20 shrink-0" />
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-center no-print">
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 no-print"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
               >
-                <Printer className="w-4 h-4" />
+                <Printer className="w-3.5 h-3.5" />
+                {t('print')}
               </button>
             </div>
-            <p className="text-xs font-mono text-slate-500">
-              {primaryStudent.studentCode} · {primaryStudent.className}-{primaryStudent.section} · Roll {primaryStudent.roll}
-            </p>
-            {qrDataUrl && (
-              <div className="pt-2 flex flex-col items-center">
-                <img src={qrDataUrl} alt="QR ID" className="w-40 h-40" />
-                <p className="text-[11px] text-slate-500 mt-1">{settings.nameEn}</p>
-              </div>
-            )}
           </div>
 
           <div className="lg:col-span-2 space-y-6">
-            <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 no-print">
               <h3 className="text-sm font-semibold">
                 {lang === 'bn' ? 'দৈনিক বিষয়ভিত্তিক মূল্যায়ন' : 'Daily Subject Evaluations'}
               </h3>
@@ -420,7 +521,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 no-print">
               <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
                 <h3 className="text-sm font-semibold">{lang === 'bn' ? 'উপস্থিতি' : 'Attendance'}</h3>
                 {attendance.slice(0, 6).map((a) => (
@@ -429,6 +530,11 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                     <span className="font-semibold">{a.eventType}</span>
                   </div>
                 ))}
+                {attendance.length === 0 && (
+                  <p className="text-slate-500">
+                    {lang === 'bn' ? 'এখনও কোনো উপস্থিতি রেকর্ড নেই।' : 'No attendance records yet.'}
+                  </p>
+                )}
               </div>
               <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
                 <h3 className="text-sm font-semibold">{lang === 'bn' ? 'ফি ও লেনদেন' : 'Fee Ledger'}</h3>
@@ -446,8 +552,44 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               </div>
             </div>
 
+            {/* WhatsApp & School Alerts */}
+            <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs no-print">
+              <h3 className="text-sm font-semibold flex items-center gap-2">
+                <Bell className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
+                <span>
+                  {lang === 'bn'
+                    ? 'WhatsApp ও স্কুল নোটিফিকেশন'
+                    : 'WhatsApp & School Alerts'}
+                </span>
+              </h3>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto">
+                {notifications.slice(0, 12).map((n) => (
+                  <div key={n.id} className="py-2.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] font-semibold text-emerald-800 dark:text-emerald-400">
+                        {n.templateType}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {n.status}
+                      </span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                      {lang === 'bn' ? n.messageBn : n.messageEn}
+                    </p>
+                  </div>
+                ))}
+                {notifications.length === 0 && (
+                  <p className="py-4 text-slate-500">
+                    {lang === 'bn'
+                      ? 'এখনও কোনো প্রবেশ/প্রস্থান বা মূল্যায়ন নোটিফিকেশন আসেনি।'
+                      : 'No WhatsApp or gate notifications yet.'}
+                  </p>
+                )}
+              </div>
+            </div>
+
             <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-              <h3 className="text-sm font-semibold">
+              <h3 className="text-sm font-semibold no-print">
                 {lang === 'bn' ? 'পরীক্ষাভিত্তিক ফলাফল ও মার্কশিট' : 'Exam-Wise Results & Marksheet'}
               </h3>
               <ExamMarksheetSection

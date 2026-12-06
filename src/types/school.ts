@@ -61,6 +61,11 @@ export interface SchoolSettings {
   duplicateScanWindowSec: number;
   cloudinaryCloudName?: string;
   cloudinaryUploadPreset?: string;
+  classTeacherSignatureUrl?: string;
+  headTeacherSignatureUrl?: string;
+  examControllerNameBn?: string;
+  examControllerNameEn?: string;
+  examControllerSignatureUrl?: string;
   whatsappEnabled: boolean;
   updatedBy?: string;
   updatedAt?: unknown;
@@ -409,3 +414,26 @@ export interface SchoolMessage {
   read: boolean;
   createdAt?: unknown;
 }
+
+export interface LibraryBook {
+  id: string;
+  bookCode: string;
+  titleBn: string;
+  titleEn: string;
+  authorBn: string;
+  authorEn: string;
+  category: 'Textbooks' | 'Science_Reference' | 'Literature' | 'General';
+  classLevel?: string;
+  shelfLocation?: string;
+  totalCopies: number;
+  availableCopies: number;
+  coverUrl?: string;
+  cloudinaryPublicId?: string;
+  descriptionBn?: string;
+  descriptionEn?: string;
+  available: boolean;
+  createdBy?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+

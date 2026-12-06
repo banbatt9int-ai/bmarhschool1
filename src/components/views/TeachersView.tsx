@@ -17,6 +17,7 @@ import {
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { getApiAvailable, readJsonResponse } from '../../lib/apiClient';
+import { isValidPhoneNumber, normalizePhoneForStorage, toWhatsAppDigits } from '../../lib/phoneUtils';
 import { useT } from '../../i18n/translations';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
@@ -145,7 +146,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       address: '',
       bioBn: '',
       bioEn: '',
-      phone: '+8801',
+      phone: '',
       email: '',
       salaryAmount: 30000,
       assignedClassesText: 'Class 9 - A',
@@ -178,7 +179,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       address: item.address || '',
       bioBn: item.bioBn || '',
       bioEn: item.bioEn || '',
-      phone: item.phone,
+      phone: normalizePhoneForStorage(item.phone),
       email: item.email || '',
       salaryAmount: item.salaryAmount ?? 0,
       assignedClassesText: (item.assignedClasses || []).join(', '),
@@ -194,6 +195,15 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+
+    if (!isValidPhoneNumber(form.phone)) {
+      setFormError(
+        lang === 'bn'
+          ? 'সঠিক ১০–১৫ অঙ্কের মোবাইল নম্বর দিন (যেমন: 01712345678 বা +8801712345678)।'
+          : 'Please enter a valid 10–15 digit phone number (e.g. +8801712345678).'
+      );
+      return;
+    }
 
     const trimmedPortalId = form.portalUserId.trim().slice(0, 80);
     const trimmedPassword = form.portalPassword.trim();
@@ -269,7 +279,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         bioBn: form.bioBn.trim().slice(0, 400),
         bioEn: form.bioEn.trim().slice(0, 400),
         portalUserId: trimmedPortalId,
-        phone: form.phone.trim().slice(0, 40),
+        phone: normalizePhoneForStorage(form.phone).slice(0, 40),
         email: form.email.trim().slice(0, 160),
         salaryAmount: Number(form.salaryAmount) || 0,
         assignedClasses,
@@ -417,7 +427,9 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     setMsgStatus(null);
     try {
       let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = msgSendWa ? 'Pending' : 'None';
-      if (getApiAvailable() && msgSendWa && selectedTeacher.phone && settings.whatsappEnabled) {
+      const cleanWaDigits = toWhatsAppDigits(selectedTeacher.phone);
+      const cleanRecipientPhone = normalizePhoneForStorage(selectedTeacher.phone);
+      if (getApiAvailable() && msgSendWa && cleanWaDigits && settings.whatsappEnabled) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
           const waResp = await fetch('/api/whatsapp/dispatch', {
@@ -427,7 +439,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               Authorization: `Bearer ${idToken}`,
             },
             body: JSON.stringify({
-              to: selectedTeacher.phone,
+              to: cleanWaDigits,
               message: `[${msgSubject.trim()}] ${msgBody.trim()} — ${user.displayName}`,
             }),
           });
@@ -450,7 +462,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         recipientId: selectedTeacher.id,
         recipientUid: selectedTeacher.ownerUid || '',
         recipientName: lang === 'bn' ? selectedTeacher.nameBn : selectedTeacher.nameEn,
-        recipientPhone: selectedTeacher.phone || '',
+        recipientPhone: cleanRecipientPhone,
         subject: msgSubject.trim().slice(0, 160),
         body: msgBody.trim().slice(0, 1500),
         sendWhatsapp: msgSendWa,
@@ -487,6 +499,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
   return (
     <div className="space-y-6">
+      <div className={selectedTeacher ? 'no-print space-y-6' : 'space-y-6'}>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
@@ -653,6 +666,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           </tbody>
         </table>
       </div>
+      </div>
 
       {/* Add / Edit Detailed Biodata Modal */}
       {showModal && (
@@ -814,6 +828,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   required
                   value={form.phone}
                   onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                  placeholder="+8801712345678"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>
@@ -1071,23 +1086,32 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
             {profileTab === 'idcard' && (
               <div className="space-y-4">
-                <div className="max-w-sm mx-auto rounded-2xl border border-slate-300 dark:border-slate-700 bg-white text-slate-900 p-6 space-y-4 print-card">
-                  <div className="flex items-center gap-3 border-b border-slate-200 pb-3">
-                    {settings.logoUrl && (
-                      <img
-                        src={settings.logoUrl}
-                        alt={settings.nameEn}
-                        referrerPolicy="no-referrer"
-                        className="w-10 h-10 rounded-lg object-cover"
-                      />
-                    )}
-                    <div>
-                      <p className="text-xs font-bold text-emerald-950">{settings.nameBn}</p>
-                      <p className="text-[11px] text-slate-500">{settings.nameEn}</p>
+                <div className="w-[270px] aspect-[2/3] mx-auto rounded-2xl border-2 border-emerald-900/20 bg-white text-slate-900 p-4 flex flex-col justify-between shadow-xs print-card">
+                  {/* Top Bar */}
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {settings.logoUrl && (
+                        <img
+                          src={settings.logoUrl}
+                          alt={settings.nameEn}
+                          referrerPolicy="no-referrer"
+                          className="w-8 h-8 rounded-lg object-cover shrink-0"
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-emerald-950 truncate">
+                          {settings.nameBn}
+                        </p>
+                        <p className="text-[9px] text-slate-500 truncate">{settings.nameEn}</p>
+                      </div>
                     </div>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-900 text-white text-[9px] font-bold tracking-wider shrink-0">
+                      {selectedTeacher.roleType === 'teacher' ? 'FACULTY ID' : 'STAFF ID'}
+                    </span>
                   </div>
 
-                  <div className="flex items-center gap-4">
+                  {/* Center Portrait & Details */}
+                  <div className="flex flex-col items-center text-center space-y-1.5 my-auto py-1">
                     <div className="w-20 h-24 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center font-bold text-emerald-900">
                       {selectedTeacher.photoUrl ? (
                         <img
@@ -1100,27 +1124,39 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                         selectedTeacher.nameEn.slice(0, 2)
                       )}
                     </div>
-                    <div className="text-xs space-y-1">
-                      <p className="text-sm font-bold text-slate-950">{selectedTeacher.nameBn}</p>
-                      <p className="text-slate-700 font-medium">{selectedTeacher.nameEn}</p>
-                      <p className="font-mono text-slate-600">{selectedTeacher.teacherCode}</p>
-                      <p className="text-emerald-800 font-semibold">
+                    <div className="space-y-0.5 w-full px-1">
+                      <p className="text-sm font-bold text-slate-950 leading-tight truncate">
+                        {selectedTeacher.nameBn}
+                      </p>
+                      <p className="text-[11px] text-slate-700 font-medium truncate">
+                        {selectedTeacher.nameEn}
+                      </p>
+                      <p className="font-mono text-[11px] font-semibold text-emerald-900">
+                        {selectedTeacher.teacherCode}
+                      </p>
+                      <p className="text-[11px] text-emerald-800 font-semibold truncate">
                         {lang === 'bn' ? selectedTeacher.designationBn : selectedTeacher.designationEn}
                       </p>
-                      <p className="text-slate-600">{selectedTeacher.subject}</p>
+                      <p className="text-[10px] text-slate-600 truncate">
+                        {selectedTeacher.subject}
+                        {selectedTeacher.bloodGroup ? ` · Blood: ${selectedTeacher.bloodGroup}` : ''}
+                      </p>
                     </div>
                   </div>
 
-                  <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
-                    <div className="text-[11px] text-slate-500 space-y-0.5">
-                      <p>Category: {selectedTeacher.roleType.toUpperCase()}</p>
-                      <p className="font-mono text-[10px]">
-                        Token: {activeToken?.token || 'Not issued yet'}
+                  {/* Bottom Bar */}
+                  <div className="pt-2.5 border-t border-slate-200 flex items-center justify-between gap-2">
+                    <div className="text-[9px] text-slate-500 space-y-0.5 min-w-0">
+                      <p className="font-semibold text-slate-700">
+                        {selectedTeacher.roleType === 'teacher' ? 'Faculty' : 'Staff'} · {settings.academicYear}
                       </p>
-                      <p className="text-[10px]">Verified Campus ID</p>
+                      <p className="font-mono truncate">
+                        {activeToken?.token || 'Pending'}
+                      </p>
+                      <p>Verified Campus ID</p>
                     </div>
                     {qrDataUrl && (
-                      <img src={qrDataUrl} alt="Staff QR Code" className="w-24 h-24 shrink-0" />
+                      <img src={qrDataUrl} alt="Staff QR Code" className="w-20 h-20 shrink-0" />
                     )}
                   </div>
                 </div>

@@ -6,7 +6,9 @@ export type CloudinaryFolder =
   | 'school/students'
   | 'school/teachers'
   | 'school/notices'
-  | 'school/branding';
+  | 'school/branding'
+  | 'school/library'
+  | 'school/marksheet';
 
 export interface CloudinaryUploadResult {
   secureUrl: string;
