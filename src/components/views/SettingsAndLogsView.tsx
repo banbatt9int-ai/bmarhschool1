@@ -51,6 +51,7 @@ interface SettingsAndLogsViewProps {
   notifications: NotificationQueueItem[];
   auditLogs: AuditLog[];
   apiAvailable?: boolean;
+  kvAvailable?: boolean;
   serverCapabilities: { cloudinarySignedReady: boolean; whatsappReady: boolean };
   onCapabilitiesChange?: (caps: {
     cloudinarySignedReady: boolean;
@@ -69,6 +70,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   notifications,
   auditLogs,
   apiAvailable = false,
+  kvAvailable = false,
   serverCapabilities,
   onCapabilitiesChange,
 }) => {
@@ -409,7 +411,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setSaving(true);
     setStatusMessage(null);
     try {
-      if (!apiAvailable) {
+      if (!apiAvailable || !kvAvailable) {
         if (
           !fbForm.projectId.trim() ||
           !fbForm.appId.trim() ||
@@ -473,7 +475,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     if (!isSuperAdmin) return;
     setSaving(true);
     try {
-      if (!apiAvailable) {
+      if (!apiAvailable || !kvAvailable) {
         saveStaticFirebaseConfig(null);
         window.location.reload();
         return;
@@ -784,7 +786,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             [
               'integrations',
               lang === 'bn' ? 'Cloudinary ও WhatsApp' : 'Cloudinary & WhatsApp',
-              isSuperAdmin && apiAvailable,
+              isSuperAdmin && apiAvailable && kvAvailable,
             ],
             [
               'firebase',

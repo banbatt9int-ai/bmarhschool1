@@ -131,6 +131,7 @@ function SchoolAppContent() {
   const [syncing, setSyncing] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [apiAvailable, setApiAvailable] = useState(false);
+  const [kvAvailable, setKvAvailable] = useState(false);
   const [serverCapabilities, setServerCapabilities] = useState({
     cloudinarySignedReady: false,
     whatsappReady: false,
@@ -139,6 +140,7 @@ function SchoolAppContent() {
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
   const isCredentialSession = Boolean(portalSession);
+  const portalReady = apiAvailable && kvAvailable;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -173,6 +175,7 @@ function SchoolAppContent() {
         r.ok
           ? readJsonResponse<{
               ok?: boolean;
+              kvBound?: boolean;
               cloudinarySignedReady?: boolean;
               whatsappReady?: boolean;
             }>(r)
@@ -182,6 +185,7 @@ function SchoolAppContent() {
         if (data?.ok) {
           setApiAvailableFlag(true);
           setApiAvailable(true);
+          setKvAvailable(data.kvBound !== false);
           setServerCapabilities({
             cloudinarySignedReady: Boolean(data.cloudinarySignedReady),
             whatsappReady: Boolean(data.whatsappReady),
@@ -639,7 +643,7 @@ function SchoolAppContent() {
 
   // Staff/Admin: Sync school snapshot to server for ID+Password portal logins & flush pending credential writes
   useEffect(() => {
-    if (!apiAvailable || !firebaseUser || !userAccount || portalSession || isOffline) return;
+    if (!portalReady || !firebaseUser || !userAccount || portalSession || isOffline) return;
     const role = userAccount.role;
     const isAdmin = role === 'super_admin' || role === 'school_admin';
     const isHead = isAdmin || role === 'head_teacher';
@@ -678,7 +682,7 @@ function SchoolAppContent() {
 
     return () => window.clearTimeout(timer);
   }, [
-    apiAvailable,
+    portalReady,
     firebaseUser,
     userAccount,
     portalSession,
@@ -696,7 +700,7 @@ function SchoolAppContent() {
   ]);
 
   const flushPortalPending = useCallback(async () => {
-    if (!apiAvailable || !firebaseUser || !userAccount || portalSession || isOffline) return;
+    if (!portalReady || !firebaseUser || !userAccount || portalSession || isOffline) return;
     const isTeacher = ['super_admin', 'school_admin', 'head_teacher', 'teacher'].includes(
       userAccount.role
     );
@@ -758,7 +762,7 @@ function SchoolAppContent() {
     } catch {
       // ignore
     }
-  }, [apiAvailable, firebaseUser, userAccount, portalSession, isOffline]);
+  }, [portalReady, firebaseUser, userAccount, portalSession, isOffline]);
 
   useEffect(() => {
     void flushPortalPending();
@@ -942,7 +946,7 @@ function SchoolAppContent() {
           teachersPublic={teachersPublic}
           user={activeUser}
           isOffline={isOffline}
-          apiAvailable={apiAvailable}
+          apiAvailable={portalReady}
           onSignInClick={() => void handleSignIn()}
           onCredentialLogin={handleCredentialLogin}
           onOpenPortal={() => setMode('workspace')}
@@ -1000,7 +1004,7 @@ function SchoolAppContent() {
           evaluations={evaluations}
           examMarks={examMarks}
           fees={fees}
-          apiAvailable={apiAvailable}
+          apiAvailable={portalReady}
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
@@ -1013,7 +1017,7 @@ function SchoolAppContent() {
           teachers={teachers}
           qrTokens={qrTokens}
           messages={messages}
-          apiAvailable={apiAvailable}
+          apiAvailable={portalReady}
           onOpenSettings={() => setActiveTab('settings')}
           onStartDailyEval={handleStartDailyEval}
         />
@@ -1097,6 +1101,7 @@ function SchoolAppContent() {
           notifications={notifications}
           auditLogs={auditLogs}
           apiAvailable={apiAvailable}
+          kvAvailable={kvAvailable}
           serverCapabilities={serverCapabilities}
           onCapabilitiesChange={setServerCapabilities}
         />

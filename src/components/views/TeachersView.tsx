@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import { readJsonResponse } from '../../lib/apiClient';
+import { getApiAvailable, readJsonResponse } from '../../lib/apiClient';
 import { useT } from '../../i18n/translations';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
@@ -417,7 +417,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     setMsgStatus(null);
     try {
       let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = msgSendWa ? 'Pending' : 'None';
-      if (apiAvailable && msgSendWa && selectedTeacher.phone && settings.whatsappEnabled) {
+      if (getApiAvailable() && msgSendWa && selectedTeacher.phone && settings.whatsappEnabled) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
           const waResp = await fetch('/api/whatsapp/dispatch', {
