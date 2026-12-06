@@ -15,15 +15,7 @@ pages_build_output_dir = "dist"
 #   Workers & Pages -> your project -> Settings -> Bindings -> Add -> KV Namespace -> Variable name: SCHOOL_KV
 # Or create via CLI (`npx wrangler kv namespace create SCHOOL_KV`) and uncomment below:
 #
-# [[kv_namespaces]]
-# binding = "SCHOOL_KV"
-# id = "31b858c2da464e2bb4f69d1188514280"
-  "kv_namespaces": [
-    {
-      "binding": "KV",
-      "id": "31b858c2da464e2bb4f69d1188514280",
-      
-      // Optional: preview_id used when running `wrangler dev` for local dev
-      "preview_id": "<ID_OF_PREVIEW_KV_NAMESPACE_FOR_LOCAL_DEVELOPMENT>"
-    }
-  ]
+[[kv_namespaces]]
+binding = "SCHOOL_KV"
+id = "31b858c2da464e2bb4f69d1188514280"
+  
