@@ -1,0 +1,20 @@
+# Cloudflare Pages configuration
+# Deploy via Git integration (Build command: npm run build, Output dir: dist)
+# or CLI: npm run build && npx wrangler pages deploy dist
+
+name = "baluata-school-sms"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+# Optional: Bind a Cloudflare KV namespace named SCHOOL_KV for:
+# - Saving Cloudinary/WhatsApp secrets from the Super Admin UI
+# - Saving custom Firebase config from the Super Admin UI
+# - Student/Teacher/Staff ID + Password portal login & sync
+#
+# You can bind SCHOOL_KV in Cloudflare Dashboard:
+#   Workers & Pages -> your project -> Settings -> Bindings -> Add -> KV Namespace -> Variable name: SCHOOL_KV
+# Or create via CLI (`npx wrangler kv namespace create SCHOOL_KV`) and uncomment below:
+#
+# [[kv_namespaces]]
+# binding = "SCHOOL_KV"
+# id = "YOUR_KV_NAMESPACE_ID"

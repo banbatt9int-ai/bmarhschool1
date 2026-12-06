@@ -1,0 +1,237 @@
+import React, { useState } from 'react';
+import {
+  LayoutDashboard,
+  Users,
+  BookOpen,
+  ClipboardCheck,
+  QrCode,
+  Award,
+  Wallet,
+  Megaphone,
+  Settings,
+  UserCheck,
+  Globe,
+  LogOut,
+  Menu,
+  X,
+  Moon,
+  Sun,
+} from 'lucide-react';
+import { useT } from '../i18n/translations';
+import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
+import type { Language, SchoolSettings, UserAccount } from '../types/school';
+
+export type WorkspaceTab =
+  | 'dashboard'
+  | 'students'
+  | 'teachers'
+  | 'dailyEval'
+  | 'qrScanner'
+  | 'exams'
+  | 'finance'
+  | 'bannersNotices'
+  | 'settings'
+  | 'myPortal';
+
+interface WorkspaceShellProps {
+  lang: Language;
+  onLangChange: (lang: Language) => void;
+  darkMode: boolean;
+  onToggleDark: () => void;
+  user: UserAccount;
+  settings: SchoolSettings;
+  activeTab: WorkspaceTab;
+  onTabChange: (tab: WorkspaceTab) => void;
+  isOffline: boolean;
+  pendingCount: number;
+  isCredentialSession?: boolean;
+  onBackToPublic: () => void;
+  onSignOut: () => void;
+  children: React.ReactNode;
+}
+
+export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
+  lang,
+  onLangChange,
+  darkMode,
+  onToggleDark,
+  user,
+  settings,
+  activeTab,
+  onTabChange,
+  isOffline,
+  pendingCount,
+  isCredentialSession = false,
+  onBackToPublic,
+  onSignOut,
+  children,
+}) => {
+  const t = useT(lang);
+  const [mobileOpen, setMobileOpen] = useState(false);
+
+  const isAdmin = !isCredentialSession && (user.role === 'super_admin' || user.role === 'school_admin');
+  const isHead = !isCredentialSession && (isAdmin || user.role === 'head_teacher');
+  const isTeacher = isHead || user.role === 'teacher';
+  const isAccountant = !isCredentialSession && (isHead || user.role === 'accountant');
+  const isStaff =
+    !isCredentialSession && (isTeacher || isAccountant || user.role === 'receptionist');
+
+  const navItems: { id: WorkspaceTab; label: string; icon: React.ReactNode; visible: boolean }[] = [
+    { id: 'dashboard', label: t('dashboard'), icon: <LayoutDashboard className="w-4 h-4" />, visible: isStaff },
+    { id: 'students', label: t('students'), icon: <Users className="w-4 h-4" />, visible: isStaff },
+    { id: 'teachers', label: t('teachers'), icon: <BookOpen className="w-4 h-4" />, visible: isHead },
+    { id: 'dailyEval', label: t('dailyEval'), icon: <ClipboardCheck className="w-4 h-4" />, visible: isTeacher },
+    { id: 'qrScanner', label: t('qrScanner'), icon: <QrCode className="w-4 h-4" />, visible: isStaff },
+    { id: 'exams', label: t('exams'), icon: <Award className="w-4 h-4" />, visible: !isCredentialSession && isTeacher },
+    { id: 'finance', label: t('finance'), icon: <Wallet className="w-4 h-4" />, visible: isAccountant },
+    { id: 'bannersNotices', label: t('bannersNotices'), icon: <Megaphone className="w-4 h-4" />, visible: isHead },
+    { id: 'settings', label: t('settings'), icon: <Settings className="w-4 h-4" />, visible: isAdmin },
+    { id: 'myPortal', label: t('myPortal'), icon: <UserCheck className="w-4 h-4" />, visible: true },
+  ];
+
+  const visibleItems = navItems.filter((item) => item.visible);
+
+  const sidebarContent = (
+    <div className="h-full flex flex-col bg-white dark:bg-slate-950 border-r border-slate-200 dark:border-slate-800">
+      <div className="h-16 px-5 flex items-center gap-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <img
+          src={settings.logoUrl || SCHOOL_IMAGES.crestEmblem}
+          alt={settings.nameEn}
+          referrerPolicy="no-referrer"
+          className="w-8 h-8 rounded-lg object-cover shrink-0"
+        />
+        <div className="min-w-0">
+          <p className="text-xs font-bold text-slate-950 dark:text-white truncate">
+            {lang === 'bn' ? settings.nameBn : settings.nameEn}
+          </p>
+          <p className="text-[11px] text-slate-500 font-mono">EIIN {settings.eiin}</p>
+        </div>
+      </div>
+
+      <nav className="flex-1 overflow-y-auto p-3 space-y-1">
+        {visibleItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => {
+              onTabChange(item.id);
+              setMobileOpen(false);
+            }}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === item.id
+                ? 'bg-emerald-900 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900'
+            }`}
+          >
+            {item.icon}
+            <span className="truncate">{item.label}</span>
+          </button>
+        ))}
+      </nav>
+
+      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => onLangChange('bn')}
+              className={`px-2.5 py-1 rounded-md font-medium ${
+                lang === 'bn' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs' : 'text-slate-500'
+              }`}
+            >
+              বাংলা
+            </button>
+            <button
+              type="button"
+              onClick={() => onLangChange('en')}
+              className={`px-2.5 py-1 rounded-md font-medium ${
+                lang === 'en' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs' : 'text-slate-500'
+              }`}
+            >
+              EN
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleDark}
+            aria-label="Toggle theme"
+            className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300"
+          >
+            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={onBackToPublic}
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900"
+        >
+          <Globe className="w-3.5 h-3.5" />
+          <span>{t('publicSite')}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onSignOut}
+          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>{t('signOut')}</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen flex bg-[#F8FAFC] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100">
+      <aside className="hidden lg:block w-64 shrink-0 no-print">{sidebarContent}</aside>
+
+      {mobileOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex no-print">
+          <div className="w-64 h-full">{sidebarContent}</div>
+          <div className="flex-1 bg-slate-950/50" onClick={() => setMobileOpen(false)} />
+        </div>
+      )}
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-16 px-6 bg-white dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 no-print">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileOpen((v) => !v)}
+              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-800"
+            >
+              {mobileOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+            </button>
+            <span className="text-xs font-medium text-slate-500 truncate">
+              {lang === 'bn' ? settings.nameBn : settings.nameEn} /{' '}
+              <strong className="text-slate-900 dark:text-white">
+                {visibleItems.find((i) => i.id === activeTab)?.label || t('dashboard')}
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-4 text-xs shrink-0">
+            {isOffline && (
+              <span className="font-semibold text-amber-700 dark:text-amber-400">
+                Offline ({pendingCount} pending)
+              </span>
+            )}
+            <span className="hidden sm:inline text-slate-500">
+              {user.displayName} · <strong className="text-slate-800 dark:text-slate-200">{user.role}</strong>
+            </span>
+          </div>
+        </header>
+
+        {isOffline && (
+          <div className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-900 px-6 py-2 text-xs text-amber-900 dark:text-amber-200 no-print">
+            {t('offlineBanner')}
+          </div>
+        )}
+
+        <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">{children}</main>
+      </div>
+    </div>
+  );
+};

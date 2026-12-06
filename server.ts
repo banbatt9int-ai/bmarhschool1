@@ -1,0 +1,1139 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import express from 'express';
+import type { Request, Response } from 'express';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const RUNTIME_DIR = path.resolve(__dirname, '.runtime-data');
+const INTEGRATIONS_FILE = path.join(RUNTIME_DIR, 'integrations.enc');
+const PORTAL_CREDS_FILE = path.join(RUNTIME_DIR, 'portal-credentials.enc');
+const PORTAL_SNAPSHOT_FILE = path.join(RUNTIME_DIR, 'portal-snapshot.json');
+const PORTAL_PENDING_FILE = path.join(RUNTIME_DIR, 'portal-pending.json');
+const FIREBASE_OVERRIDE_FILE = path.join(RUNTIME_DIR, 'firebase-config.json');
+const DEFAULT_FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
+
+const BOOTSTRAP_ADMIN_EMAIL = 'banbatt9int@gmail.com';
+const STAFF_ROLES = new Set([
+  'super_admin',
+  'school_admin',
+  'head_teacher',
+  'teacher',
+  'accountant',
+  'receptionist',
+]);
+
+const ALLOWED_CLOUDINARY_FOLDERS = new Set([
+  'school/banners',
+  'school/students',
+  'school/teachers',
+  'school/notices',
+  'school/branding',
+]);
+
+export interface IntegrationSecrets {
+  cloudinaryCloudName?: string;
+  cloudinaryApiKey?: string;
+  cloudinaryApiSecret?: string;
+  viteCloudinaryCloudName?: string;
+  cloudinaryUploadPreset?: string;
+  whatsappCloudToken?: string;
+  whatsappPhoneNumberId?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface FirebaseWebConfig {
+  projectId: string;
+  appId: string;
+  apiKey: string;
+  authDomain: string;
+  firestoreDatabaseId: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  measurementId?: string;
+}
+
+function readDefaultFirebaseConfig(): FirebaseWebConfig {
+  const raw = fs.readFileSync(DEFAULT_FIREBASE_CONFIG_FILE, 'utf8');
+  return JSON.parse(raw) as FirebaseWebConfig;
+}
+
+function getActiveFirebaseConfig(): { config: FirebaseWebConfig; isCustom: boolean } {
+  try {
+    if (fs.existsSync(FIREBASE_OVERRIDE_FILE)) {
+      const raw = fs.readFileSync(FIREBASE_OVERRIDE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as FirebaseWebConfig;
+      if (parsed.projectId && parsed.apiKey && parsed.appId && parsed.authDomain) {
+        return { config: parsed, isCustom: true };
+      }
+    }
+  } catch {
+    // fallback to default
+  }
+  return { config: readDefaultFirebaseConfig(), isCustom: false };
+}
+
+function getEncryptionKey(): Buffer {
+  const defaultFb = readDefaultFirebaseConfig();
+  const secretSource =
+    process.env.CONFIG_ENCRYPTION_KEY?.trim() ||
+    `${defaultFb.projectId}:${defaultFb.appId}:provati-sms-key`;
+  return crypto.scryptSync(secretSource, 'provati-school-runtime-salt', 32);
+}
+
+function readStoredIntegrations(): IntegrationSecrets {
+  try {
+    if (!fs.existsSync(INTEGRATIONS_FILE)) return {};
+    const raw = fs.readFileSync(INTEGRATIONS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { iv: string; tag: string; data: string };
+    const key = getEncryptionKey();
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(parsed.iv, 'hex')
+    );
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(parsed.data, 'hex')),
+      decipher.final(),
+    ]).toString('utf8');
+    return JSON.parse(decrypted) as IntegrationSecrets;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredIntegrations(data: IntegrationSecrets): void {
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(data), 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  fs.writeFileSync(
+    INTEGRATIONS_FILE,
+    JSON.stringify({
+      iv: iv.toString('hex'),
+      tag: tag.toString('hex'),
+      data: encrypted.toString('hex'),
+    }),
+    { mode: 0o600 }
+  );
+}
+
+function getEffectiveIntegrations(): IntegrationSecrets {
+  const stored = readStoredIntegrations();
+  return {
+    cloudinaryCloudName:
+      stored.cloudinaryCloudName || process.env.CLOUDINARY_CLOUD_NAME?.trim() || '',
+    cloudinaryApiKey:
+      stored.cloudinaryApiKey || process.env.CLOUDINARY_API_KEY?.trim() || '',
+    cloudinaryApiSecret:
+      stored.cloudinaryApiSecret || process.env.CLOUDINARY_API_SECRET?.trim() || '',
+    viteCloudinaryCloudName:
+      stored.viteCloudinaryCloudName || process.env.VITE_CLOUDINARY_CLOUD_NAME?.trim() || '',
+    cloudinaryUploadPreset:
+      stored.cloudinaryUploadPreset || process.env.VITE_CLOUDINARY_UPLOAD_PRESET?.trim() || '',
+    whatsappCloudToken:
+      stored.whatsappCloudToken || process.env.WHATSAPP_CLOUD_TOKEN?.trim() || '',
+    whatsappPhoneNumberId:
+      stored.whatsappPhoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || '',
+    updatedAt: stored.updatedAt,
+    updatedBy: stored.updatedBy,
+  };
+}
+
+function maskSecret(val?: string): string {
+  if (!val) return '';
+  if (val.length <= 4) return '••••';
+  return `••••${val.slice(-4)}`;
+}
+
+async function verifyAuthenticatedUser(req: Request): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  idToken: string;
+} | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ') || authHeader.length < 20) {
+    return null;
+  }
+  const idToken = authHeader.slice(7).trim();
+  const { config } = getActiveFirebaseConfig();
+
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(config.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      users?: { localId?: string; email?: string; emailVerified?: boolean }[];
+    };
+    const u = data.users?.[0];
+    if (!u?.localId || !u?.email) return null;
+    return {
+      uid: u.localId,
+      email: u.email,
+      emailVerified: Boolean(u.emailVerified),
+      idToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function verifySuperAdmin(req: Request): Promise<{
+  uid: string;
+  email: string;
+} | null> {
+  const authUser = await verifyAuthenticatedUser(req);
+  if (!authUser || !authUser.emailVerified) return null;
+
+  if (authUser.email === BOOTSTRAP_ADMIN_EMAIL) {
+    return { uid: authUser.uid, email: authUser.email };
+  }
+
+  const { config } = getActiveFirebaseConfig();
+  const dbId = config.firestoreDatabaseId || '(default)';
+  try {
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      config.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/users/${encodeURIComponent(authUser.uid)}`;
+    const resp = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${authUser.idToken}` },
+    });
+    if (!resp.ok) return null;
+    const docJson = (await resp.json()) as {
+      fields?: { role?: { stringValue?: string } };
+    };
+    if (docJson.fields?.role?.stringValue === 'super_admin') {
+      return { uid: authUser.uid, email: authUser.email };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyStaffOrAdmin(req: Request): Promise<{
+  uid: string;
+  email: string;
+  role: string;
+} | null> {
+  const authUser = await verifyAuthenticatedUser(req);
+  if (!authUser || !authUser.emailVerified) return null;
+
+  if (authUser.email === BOOTSTRAP_ADMIN_EMAIL) {
+    return { uid: authUser.uid, email: authUser.email, role: 'super_admin' };
+  }
+
+  const { config } = getActiveFirebaseConfig();
+  const dbId = config.firestoreDatabaseId || '(default)';
+  try {
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      config.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/users/${encodeURIComponent(authUser.uid)}`;
+    const resp = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${authUser.idToken}` },
+    });
+    if (!resp.ok) return null;
+    const docJson = (await resp.json()) as {
+      fields?: { role?: { stringValue?: string } };
+    };
+    const role = docJson.fields?.role?.stringValue || '';
+    if (STAFF_ROLES.has(role)) {
+      return { uid: authUser.uid, email: authUser.email, role };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+interface PortalCredentialRecord {
+  userId: string;
+  role: 'student' | 'teacher' | 'staff';
+  recordId: string;
+  displayName: string;
+  className?: string;
+  section?: string;
+  subject?: string;
+  salt: string;
+  passwordHash: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+interface PortalSessionPayload {
+  uid: string;
+  userId: string;
+  role: 'student' | 'teacher' | 'staff';
+  recordId: string;
+  displayName: string;
+  className?: string;
+  section?: string;
+  subject?: string;
+  exp: number;
+}
+
+interface PortalSnapshot {
+  settings?: Record<string, unknown>;
+  notices?: Record<string, unknown>[];
+  students?: Record<string, unknown>[];
+  teachers?: Record<string, unknown>[];
+  qrTokens?: Record<string, unknown>[];
+  attendance?: Record<string, unknown>[];
+  evaluations?: Record<string, unknown>[];
+  examMarks?: Record<string, unknown>[];
+  fees?: Record<string, unknown>[];
+  messages?: Record<string, unknown>[];
+  syncedAt?: string;
+}
+
+interface PendingPortalWrite {
+  id: string;
+  kind: 'evaluation' | 'message';
+  docId: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+function readPortalCredentials(): Record<string, PortalCredentialRecord> {
+  try {
+    if (!fs.existsSync(PORTAL_CREDS_FILE)) return {};
+    const raw = fs.readFileSync(PORTAL_CREDS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { iv: string; tag: string; data: string };
+    const key = getEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(parsed.data, 'hex')),
+      decipher.final(),
+    ]).toString('utf8');
+    return JSON.parse(decrypted) as Record<string, PortalCredentialRecord>;
+  } catch {
+    return {};
+  }
+}
+
+function writePortalCredentials(creds: Record<string, PortalCredentialRecord>): void {
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(creds), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  fs.writeFileSync(
+    PORTAL_CREDS_FILE,
+    JSON.stringify({
+      iv: iv.toString('hex'),
+      tag: tag.toString('hex'),
+      data: encrypted.toString('hex'),
+    }),
+    { mode: 0o600 }
+  );
+}
+
+function hashPortalPassword(password: string, salt?: string): { salt: string; hash: string } {
+  const actualSalt = salt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, actualSalt, 64).toString('hex');
+  return { salt: actualSalt, hash };
+}
+
+function verifyPortalPassword(password: string, salt: string, storedHash: string): boolean {
+  try {
+    const computed = crypto.scryptSync(password, salt, 64);
+    const storedBuf = Buffer.from(storedHash, 'hex');
+    if (computed.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(computed, storedBuf);
+  } catch {
+    return false;
+  }
+}
+
+function signPortalSession(payload: Omit<PortalSessionPayload, 'exp'>): string {
+  const full: PortalSessionPayload = {
+    ...payload,
+    exp: Date.now() + 12 * 60 * 60 * 1000,
+  };
+  const body = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getEncryptionKey())
+    .update(body)
+    .digest('base64url');
+  return `ps1.${body}.${sig}`;
+}
+
+function verifyPortalToken(req: Request): PortalSessionPayload | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ps1.')) return null;
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== 'ps1') return null;
+  const [, body, sig] = parts;
+  if (!body || !sig) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getEncryptionKey())
+    .update(body)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as PortalSessionPayload;
+    if (!decoded.exp || decoded.exp < Date.now() || !decoded.recordId) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function readPortalSnapshot(): PortalSnapshot {
+  try {
+    if (!fs.existsSync(PORTAL_SNAPSHOT_FILE)) return {};
+    return JSON.parse(fs.readFileSync(PORTAL_SNAPSHOT_FILE, 'utf8')) as PortalSnapshot;
+  } catch {
+    return {};
+  }
+}
+
+function writePortalSnapshot(snapshot: PortalSnapshot): void {
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  fs.writeFileSync(PORTAL_SNAPSHOT_FILE, JSON.stringify(snapshot), { mode: 0o600 });
+}
+
+function readPortalPending(): PendingPortalWrite[] {
+  try {
+    if (!fs.existsSync(PORTAL_PENDING_FILE)) return [];
+    return JSON.parse(fs.readFileSync(PORTAL_PENDING_FILE, 'utf8')) as PendingPortalWrite[];
+  } catch {
+    return [];
+  }
+}
+
+function writePortalPending(items: PendingPortalWrite[]): void {
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  fs.writeFileSync(PORTAL_PENDING_FILE, JSON.stringify(items), { mode: 0o600 });
+}
+
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkLoginRateLimit(key: string): boolean {
+  const now = Date.now();
+  const rec = loginAttempts.get(key);
+  if (!rec || rec.resetAt < now) {
+    loginAttempts.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    return true;
+  }
+  if (rec.count >= 8) return false;
+  rec.count += 1;
+  return true;
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  const port = 3000;
+
+  app.use(express.json({ limit: '1mb' }));
+
+  // Public health & non-secret client capability probe
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const eff = getEffectiveIntegrations();
+    const cloudinarySignedReady = Boolean(
+      eff.cloudinaryCloudName && eff.cloudinaryApiKey && eff.cloudinaryApiSecret
+    );
+    const whatsappReady = Boolean(eff.whatsappCloudToken && eff.whatsappPhoneNumberId);
+    res.json({
+      ok: true,
+      cloudinarySignedReady,
+      whatsappReady,
+      publicCloudName: eff.viteCloudinaryCloudName || eff.cloudinaryCloudName || '',
+      publicUploadPreset: eff.cloudinaryUploadPreset || '',
+    });
+  });
+
+  // Public active Firebase web config (non-secret browser client configuration)
+  app.get('/api/firebase-config', (_req: Request, res: Response) => {
+    const active = getActiveFirebaseConfig();
+    res.json({
+      config: active.config,
+      isCustom: active.isCustom,
+    });
+  });
+
+  // Super Admin: Get masked integration configuration
+  app.get('/api/admin/integrations', async (req: Request, res: Response) => {
+    const admin = await verifySuperAdmin(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Super Admin authorization required.' });
+      return;
+    }
+    const eff = getEffectiveIntegrations();
+    res.json({
+      cloudinaryCloudName: eff.cloudinaryCloudName || '',
+      cloudinaryApiKey: eff.cloudinaryApiKey || '',
+      hasCloudinaryApiSecret: Boolean(eff.cloudinaryApiSecret),
+      cloudinaryApiSecretMasked: maskSecret(eff.cloudinaryApiSecret),
+      viteCloudinaryCloudName: eff.viteCloudinaryCloudName || '',
+      cloudinaryUploadPreset: eff.cloudinaryUploadPreset || '',
+      hasWhatsappCloudToken: Boolean(eff.whatsappCloudToken),
+      whatsappCloudTokenMasked: maskSecret(eff.whatsappCloudToken),
+      whatsappPhoneNumberId: eff.whatsappPhoneNumberId || '',
+      updatedAt: eff.updatedAt || null,
+      updatedBy: eff.updatedBy || null,
+    });
+  });
+
+  // Super Admin: Update Cloudinary & WhatsApp credentials (stored encrypted on server)
+  app.post('/api/admin/integrations', async (req: Request, res: Response) => {
+    const admin = await verifySuperAdmin(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Super Admin authorization required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const current = readStoredIntegrations();
+    const cleanStr = (v: unknown, max = 240) =>
+      typeof v === 'string' ? v.trim().slice(0, max) : undefined;
+
+    const next: IntegrationSecrets = {
+      ...current,
+      cloudinaryCloudName:
+        cleanStr(body.cloudinaryCloudName, 120) ?? current.cloudinaryCloudName,
+      cloudinaryApiKey:
+        cleanStr(body.cloudinaryApiKey, 120) ?? current.cloudinaryApiKey,
+      viteCloudinaryCloudName:
+        cleanStr(body.viteCloudinaryCloudName, 120) ?? current.viteCloudinaryCloudName,
+      cloudinaryUploadPreset:
+        cleanStr(body.cloudinaryUploadPreset, 120) ?? current.cloudinaryUploadPreset,
+      whatsappPhoneNumberId:
+        cleanStr(body.whatsappPhoneNumberId, 120) ?? current.whatsappPhoneNumberId,
+      updatedAt: new Date().toISOString(),
+      updatedBy: admin.email,
+    };
+
+    // Write-only secret updates (keep existing if blank unless clear flag passed)
+    if (body.clearCloudinaryApiSecret === true) {
+      delete next.cloudinaryApiSecret;
+    } else {
+      const secretVal = cleanStr(body.cloudinaryApiSecret, 256);
+      if (secretVal) next.cloudinaryApiSecret = secretVal;
+    }
+
+    if (body.clearWhatsappCloudToken === true) {
+      delete next.whatsappCloudToken;
+    } else {
+      const tokenVal = cleanStr(body.whatsappCloudToken, 512);
+      if (tokenVal) next.whatsappCloudToken = tokenVal;
+    }
+
+    writeStoredIntegrations(next);
+
+    const eff = getEffectiveIntegrations();
+    res.json({
+      ok: true,
+      cloudinarySignedReady: Boolean(
+        eff.cloudinaryCloudName && eff.cloudinaryApiKey && eff.cloudinaryApiSecret
+      ),
+      whatsappReady: Boolean(eff.whatsappCloudToken && eff.whatsappPhoneNumberId),
+      hasCloudinaryApiSecret: Boolean(eff.cloudinaryApiSecret),
+      cloudinaryApiSecretMasked: maskSecret(eff.cloudinaryApiSecret),
+      hasWhatsappCloudToken: Boolean(eff.whatsappCloudToken),
+      whatsappCloudTokenMasked: maskSecret(eff.whatsappCloudToken),
+    });
+  });
+
+  // Super Admin: Switch or reset active Firebase Web Config
+  app.post('/api/admin/firebase-config', async (req: Request, res: Response) => {
+    const admin = await verifySuperAdmin(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Super Admin authorization required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    if (body.reset === true) {
+      if (fs.existsSync(FIREBASE_OVERRIDE_FILE)) {
+        fs.unlinkSync(FIREBASE_OVERRIDE_FILE);
+      }
+      res.json({ ok: true, isCustom: false, config: readDefaultFirebaseConfig() });
+      return;
+    }
+
+    const reqStr = (k: string, max = 300) =>
+      typeof body[k] === 'string' ? (body[k] as string).trim().slice(0, max) : '';
+
+    const candidate: FirebaseWebConfig = {
+      projectId: reqStr('projectId', 128),
+      appId: reqStr('appId', 200),
+      apiKey: reqStr('apiKey', 200),
+      authDomain: reqStr('authDomain', 200),
+      firestoreDatabaseId: reqStr('firestoreDatabaseId', 128) || '(default)',
+      storageBucket: reqStr('storageBucket', 200),
+      messagingSenderId: reqStr('messagingSenderId', 80),
+      measurementId: reqStr('measurementId', 80),
+    };
+
+    if (!candidate.projectId || !candidate.appId || !candidate.apiKey || !candidate.authDomain) {
+      res.status(400).json({
+        error: 'projectId, appId, apiKey, and authDomain are required.',
+      });
+      return;
+    }
+
+    fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+    fs.writeFileSync(FIREBASE_OVERRIDE_FILE, JSON.stringify(candidate, null, 2), {
+      mode: 0o600,
+    });
+
+    res.json({ ok: true, isCustom: true, config: candidate });
+  });
+
+  // Server-side Cloudinary upload signature generator
+  app.post('/api/cloudinary/sign', async (req: Request, res: Response) => {
+    const authUser = await verifyAuthenticatedUser(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required for signed uploads.' });
+      return;
+    }
+
+    const eff = getEffectiveIntegrations();
+    const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
+    const apiKey = eff.cloudinaryApiKey;
+    const apiSecret = eff.cloudinaryApiSecret;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      res.json({ signed: false });
+      return;
+    }
+
+    const requestedFolder = typeof req.body?.folder === 'string' ? req.body.folder : 'school/banners';
+    const folder = ALLOWED_CLOUDINARY_FOLDERS.has(requestedFolder)
+      ? requestedFolder
+      : 'school/banners';
+    const timestamp = Math.floor(Date.now() / 1000);
+
+    const paramsToSign = `folder=${folder}&timestamp=${timestamp}${apiSecret}`;
+    const signature = crypto.createHash('sha1').update(paramsToSign).digest('hex');
+
+    res.json({
+      signed: true,
+      cloudName,
+      apiKey,
+      timestamp,
+      folder,
+      signature,
+    });
+  });
+
+  // Server-side Meta WhatsApp Business Cloud API dispatcher
+  app.post('/api/whatsapp/dispatch', async (req: Request, res: Response) => {
+    const authUser = await verifyAuthenticatedUser(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required to dispatch notifications.' });
+      return;
+    }
+
+    const eff = getEffectiveIntegrations();
+    const token = eff.whatsappCloudToken;
+    const phoneNumberId = eff.whatsappPhoneNumberId;
+    const rawTo = typeof req.body?.to === 'string' ? req.body.to.replace(/[^0-9]/g, '') : '';
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1000) : '';
+
+    if (!rawTo || rawTo.length < 8 || rawTo.length > 15 || !message) {
+      res.status(400).json({
+        dispatched: false,
+        status: 'Failed',
+        errorReason: 'Invalid phone number or empty message.',
+      });
+      return;
+    }
+
+    if (!token || !phoneNumberId) {
+      res.json({
+        dispatched: false,
+        status: 'Pending',
+        errorReason:
+          'Meta WhatsApp Cloud API credentials not configured; queued in delivery log.',
+      });
+      return;
+    }
+
+    try {
+      const response = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to: rawTo,
+            type: 'text',
+            text: { body: message },
+          }),
+        }
+      );
+
+      const data = (await response.json()) as {
+        messages?: { id?: string }[];
+        error?: { message?: string };
+      };
+
+      if (!response.ok) {
+        res.json({
+          dispatched: false,
+          status: 'Failed',
+          errorReason: data.error?.message || `WhatsApp API HTTP ${response.status}`,
+        });
+        return;
+      }
+
+      res.json({
+        dispatched: true,
+        status: 'Sent',
+        messageId: data.messages?.[0]?.id || '',
+      });
+    } catch (err) {
+      res.json({
+        dispatched: false,
+        status: 'Failed',
+        errorReason: err instanceof Error ? err.message : 'Network failure contacting WhatsApp API',
+      });
+    }
+  });
+
+  // Staff/Admin: Manage Student/Teacher/Staff Portal Login Credentials (salted scrypt hashed on server)
+  app.post('/api/admin/portal-credentials', async (req: Request, res: Response) => {
+    const staff = await verifyStaffOrAdmin(req);
+    if (!staff) {
+      res.status(403).json({ error: 'Staff or Admin authorization required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawUserId = typeof body.userId === 'string' ? body.userId.trim() : '';
+    const recordId = typeof body.recordId === 'string' ? body.recordId.trim() : '';
+    const role = body.role === 'teacher' || body.role === 'staff' ? body.role : 'student';
+    const displayName = typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 160) : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const remove = body.remove === true;
+
+    if (!rawUserId || !recordId || rawUserId.length < 3 || rawUserId.length > 80) {
+      res.status(400).json({ error: 'Valid User ID (3-80 characters) and recordId are required.' });
+      return;
+    }
+
+    const normalizedKey = rawUserId.toLowerCase();
+    const creds = readPortalCredentials();
+
+    if (remove) {
+      if (creds[normalizedKey]?.recordId === recordId) {
+        delete creds[normalizedKey];
+        writePortalCredentials(creds);
+      }
+      res.json({ ok: true });
+      return;
+    }
+
+    const existingForKey = creds[normalizedKey];
+    if (existingForKey && existingForKey.recordId !== recordId) {
+      res.status(409).json({ error: 'This User ID is already assigned to another record.' });
+      return;
+    }
+
+    // Remove previous old userId for the same recordId if renamed
+    for (const [k, v] of Object.entries(creds)) {
+      if (v.recordId === recordId && k !== normalizedKey) {
+        delete creds[k];
+      }
+    }
+
+    if (!existingForKey && password.trim().length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
+    if (password.trim().length > 0 && password.trim().length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
+    const { salt, hash } =
+      password.trim().length >= 6
+        ? hashPortalPassword(password.trim())
+        : { salt: existingForKey.salt, hash: existingForKey.passwordHash };
+
+    creds[normalizedKey] = {
+      userId: rawUserId,
+      role,
+      recordId,
+      displayName: displayName || existingForKey?.displayName || rawUserId,
+      className: typeof body.className === 'string' ? body.className.trim().slice(0, 40) : existingForKey?.className,
+      section: typeof body.section === 'string' ? body.section.trim().slice(0, 40) : existingForKey?.section,
+      subject: typeof body.subject === 'string' ? body.subject.trim().slice(0, 120) : existingForKey?.subject,
+      salt,
+      passwordHash: hash,
+      updatedAt: new Date().toISOString(),
+      updatedBy: staff.email,
+    };
+
+    writePortalCredentials(creds);
+    res.json({ ok: true, userId: rawUserId });
+  });
+
+  // Staff/Admin: Sync school snapshot for ID+Password portal sessions
+  app.post('/api/admin/portal-sync', async (req: Request, res: Response) => {
+    const staff = await verifyStaffOrAdmin(req);
+    if (!staff) {
+      res.status(403).json({ error: 'Staff authorization required.' });
+      return;
+    }
+    const body = req.body as PortalSnapshot;
+    const prev = readPortalSnapshot();
+    writePortalSnapshot({
+      settings: body.settings ?? prev.settings,
+      notices: Array.isArray(body.notices) ? body.notices : prev.notices || [],
+      students: Array.isArray(body.students) ? body.students : prev.students || [],
+      teachers: Array.isArray(body.teachers) ? body.teachers : prev.teachers || [],
+      qrTokens: Array.isArray(body.qrTokens) ? body.qrTokens : prev.qrTokens || [],
+      attendance: Array.isArray(body.attendance) ? body.attendance : prev.attendance || [],
+      evaluations: Array.isArray(body.evaluations) ? body.evaluations : prev.evaluations || [],
+      examMarks: Array.isArray(body.examMarks) ? body.examMarks : prev.examMarks || [],
+      fees: Array.isArray(body.fees) ? body.fees : prev.fees || [],
+      messages: Array.isArray(body.messages) ? body.messages : prev.messages || [],
+      syncedAt: new Date().toISOString(),
+    });
+    res.json({ ok: true });
+  });
+
+  // Staff/Admin: Fetch & Acknowledge pending writes submitted from ID+Password teacher sessions
+  app.get('/api/admin/portal-pending', async (req: Request, res: Response) => {
+    const staff = await verifyStaffOrAdmin(req);
+    if (!staff) {
+      res.status(403).json({ error: 'Staff authorization required.' });
+      return;
+    }
+    res.json({ items: readPortalPending() });
+  });
+
+  app.post('/api/admin/portal-pending/ack', async (req: Request, res: Response) => {
+    const staff = await verifyStaffOrAdmin(req);
+    if (!staff) {
+      res.status(403).json({ error: 'Staff authorization required.' });
+      return;
+    }
+    const ids = Array.isArray(req.body?.ids) ? new Set(req.body.ids as string[]) : null;
+    if (!ids) {
+      res.status(400).json({ error: 'ids array required.' });
+      return;
+    }
+    const remaining = readPortalPending().filter((item) => !ids.has(item.id));
+    writePortalPending(remaining);
+    res.json({ ok: true, remaining: remaining.length });
+  });
+
+  // Student / Teacher / Staff Login using User ID + Password
+  app.post('/api/portal/login', (req: Request, res: Response) => {
+    const userIdRaw = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const normalizedKey = userIdRaw.toLowerCase();
+    const rateKey = `${req.ip || 'local'}:${normalizedKey}`;
+
+    if (!checkLoginRateLimit(rateKey)) {
+      res.status(429).json({
+        error: 'Too many login attempts. Please wait 10 minutes before trying again.',
+      });
+      return;
+    }
+
+    if (!userIdRaw || !password) {
+      res.status(400).json({ error: 'User ID and password are required.' });
+      return;
+    }
+
+    const creds = readPortalCredentials();
+    const rec = creds[normalizedKey];
+    if (!rec || !verifyPortalPassword(password, rec.salt, rec.passwordHash)) {
+      res.status(401).json({ error: 'Invalid User ID or password.' });
+      return;
+    }
+
+    const uid = `cred_${rec.role}_${rec.recordId}`;
+    const token = signPortalSession({
+      uid,
+      userId: rec.userId,
+      role: rec.role,
+      recordId: rec.recordId,
+      displayName: rec.displayName,
+      className: rec.className,
+      section: rec.section,
+      subject: rec.subject,
+    });
+
+    res.json({
+      token,
+      user: {
+        uid,
+        userId: rec.userId,
+        displayName: rec.displayName,
+        email: `${rec.userId}@portal.local`,
+        role: rec.role,
+        linkedStudentId: rec.role === 'student' ? rec.recordId : '',
+        linkedTeacherId: rec.role !== 'student' ? rec.recordId : '',
+      },
+      recordId: rec.recordId,
+    });
+  });
+
+  // Portal Data endpoint (strictly ownership/role filtered by signed HMAC token)
+  app.get('/api/portal/data', (req: Request, res: Response) => {
+    const session = verifyPortalToken(req);
+    if (!session) {
+      res.status(401).json({ error: 'Invalid or expired portal session.' });
+      return;
+    }
+
+    const snap = readPortalSnapshot();
+    const rid = session.recordId;
+    const allNotices = (snap.notices || []).filter((n) => n.status === 'Published');
+    const allMessages = snap.messages || [];
+
+    if (session.role === 'student') {
+      res.json({
+        settings: snap.settings || null,
+        students: (snap.students || []).filter((s) => s.id === rid),
+        teachers: [],
+        qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid && q.active !== false),
+        attendance: (snap.attendance || []).filter((a) => a.studentId === rid),
+        evaluations: (snap.evaluations || []).filter((e) => e.studentId === rid),
+        examMarks: (snap.examMarks || []).filter((m) => m.studentId === rid && m.published === true),
+        fees: (snap.fees || []).filter((f) => f.studentId === rid),
+        notices: allNotices.filter((n) => ['All', 'Students', 'Guardians'].includes(String(n.audience || 'All'))),
+        messages: allMessages.filter(
+          (m) => m.recipientId === rid || m.senderUid === session.uid || m.recipientUid === session.uid
+        ),
+      });
+      return;
+    }
+
+    // Teacher or Staff session
+    const myTeacher = (snap.teachers || []).filter((t) => t.id === rid);
+    const activeStudents = session.role === 'teacher' ? snap.students || [] : [];
+    const directoryTeachers = (snap.teachers || []).map((t) => ({
+      id: t.id,
+      teacherCode: t.teacherCode,
+      roleType: t.roleType,
+      nameBn: t.nameBn,
+      nameEn: t.nameEn,
+      designationBn: t.designationBn,
+      designationEn: t.designationEn,
+      subject: t.subject,
+      phone: t.phone,
+    }));
+
+    res.json({
+      settings: snap.settings || null,
+      students: activeStudents,
+      teachers: myTeacher,
+      peerTeachers: directoryTeachers,
+      qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid),
+      attendance: (snap.attendance || []).filter((a) => a.studentId === rid),
+      evaluations: session.role === 'teacher' ? snap.evaluations || [] : [],
+      examMarks: [],
+      fees: [],
+      notices: allNotices,
+      messages: allMessages.filter(
+        (m) =>
+          m.recipientId === rid ||
+          m.senderUid === session.uid ||
+          m.recipientUid === session.uid ||
+          m.recipientType === 'all_staff'
+      ),
+    });
+  });
+
+  // Credential-authenticated Teacher submits daily evaluation
+  app.post('/api/portal/teacher-eval', (req: Request, res: Response) => {
+    const session = verifyPortalToken(req);
+    if (!session || session.role !== 'teacher') {
+      res.status(403).json({ error: 'Teacher portal session required.' });
+      return;
+    }
+    const items = Array.isArray(req.body?.items) ? (req.body.items as { docId: string; payload: Record<string, unknown> }[]) : [];
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Evaluation items required.' });
+      return;
+    }
+
+    const pending = readPortalPending();
+    const snap = readPortalSnapshot();
+    const evals = [...(snap.evaluations || [])];
+
+    for (const item of items.slice(0, 80)) {
+      const safeDocId = String(item.docId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      if (!safeDocId || !item.payload) continue;
+      const sanitizedPayload = {
+        ...item.payload,
+        teacherUid: session.uid,
+        teacherName: session.displayName,
+      };
+      pending.push({
+        id: `peval_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        kind: 'evaluation',
+        docId: safeDocId,
+        payload: sanitizedPayload,
+        createdAt: new Date().toISOString(),
+      });
+      const existingIdx = evals.findIndex((e) => e.id === safeDocId);
+      const merged = { id: safeDocId, ...sanitizedPayload };
+      if (existingIdx >= 0) evals[existingIdx] = merged;
+      else evals.unshift(merged);
+    }
+
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, evaluations: evals });
+    res.json({ ok: true, count: items.length });
+  });
+
+  // Credential-authenticated Portal User sends message
+  app.post('/api/portal/messages', async (req: Request, res: Response) => {
+    const session = verifyPortalToken(req);
+    if (!session || session.role === 'student') {
+      res.status(403).json({ error: 'Teacher or staff portal session required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
+    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 1500) : '';
+    const recipientType =
+      body.recipientType === 'teacher' ||
+      body.recipientType === 'staff' ||
+      body.recipientType === 'student' ||
+      body.recipientType === 'all_staff'
+        ? body.recipientType
+        : 'teacher';
+    const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim().slice(0, 128) : '';
+    const recipientName = typeof body.recipientName === 'string' ? body.recipientName.trim().slice(0, 160) : '';
+    const recipientPhone = typeof body.recipientPhone === 'string' ? body.recipientPhone.trim().slice(0, 40) : '';
+    const recipientUid = typeof body.recipientUid === 'string' ? body.recipientUid.trim().slice(0, 128) : '';
+    const sendWhatsapp = Boolean(body.sendWhatsapp);
+
+    if (!subject || !messageBody || !recipientId || !recipientName) {
+      res.status(400).json({ error: 'Recipient, subject, and message body are required.' });
+      return;
+    }
+
+    let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
+    if (sendWhatsapp && recipientPhone) {
+      const eff = getEffectiveIntegrations();
+      const digits = recipientPhone.replace(/[^0-9]/g, '');
+      if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits.length >= 8) {
+        try {
+          const waResp = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${eff.whatsappCloudToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                to: digits,
+                type: 'text',
+                text: { body: `[${subject}] ${messageBody} — ${session.displayName}` },
+              }),
+            }
+          );
+          whatsappStatus = waResp.ok ? 'Sent' : 'Failed';
+        } catch {
+          whatsappStatus = 'Failed';
+        }
+      }
+    }
+
+    const docId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const payload: Record<string, unknown> = {
+      senderUid: session.uid,
+      senderName: session.displayName,
+      senderRole: session.role,
+      recipientType,
+      recipientId,
+      recipientUid,
+      recipientName,
+      recipientPhone,
+      subject,
+      body: messageBody,
+      sendWhatsapp,
+      whatsappStatus,
+      read: false,
+    };
+
+    const pending = readPortalPending();
+    pending.push({
+      id: `pmsg_${Date.now()}`,
+      kind: 'message',
+      docId,
+      payload,
+      createdAt: new Date().toISOString(),
+    });
+    writePortalPending(pending);
+
+    const snap = readPortalSnapshot();
+    writePortalSnapshot({
+      ...snap,
+      messages: [{ id: docId, ...payload, createdAt: new Date().toISOString() }, ...(snap.messages || [])],
+    });
+
+    res.json({ ok: true, id: docId, whatsappStatus });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`School Management System server running on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

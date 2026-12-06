@@ -1,0 +1,1137 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './lib/firebase';
+import {
+  DEFAULT_DEMO_BANNERS,
+  DEFAULT_DEMO_NOTICES,
+  DEFAULT_DEMO_STUDENTS_PUBLIC,
+  DEFAULT_DEMO_TEACHERS_PUBLIC,
+  DEFAULT_SCHOOL_SETTINGS,
+  seedSampleSchoolData,
+} from './lib/defaultSchoolData';
+import {
+  cacheCoreSchoolData,
+  clearSyncedOperations,
+  getCachedSnapshot,
+  listPendingOperations,
+  updateOperationStatus,
+  type PendingOperation,
+} from './lib/offlineSync';
+import { readJsonResponse, setApiAvailableFlag } from './lib/apiClient';
+import { useT } from './i18n/translations';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { PublicPortal } from './components/PublicPortal';
+import { WorkspaceShell, type WorkspaceTab } from './components/WorkspaceShell';
+import { DashboardView } from './components/views/DashboardView';
+import { StudentsView } from './components/views/StudentsView';
+import { TeachersView } from './components/views/TeachersView';
+import { DailyEvaluationView } from './components/views/DailyEvaluationView';
+import { QrScannerView } from './components/views/QrScannerView';
+import { ExamsResultsView } from './components/views/ExamsResultsView';
+import { FinanceView } from './components/views/FinanceView';
+import { NoticesBannersView } from './components/views/NoticesBannersView';
+import { SettingsAndLogsView } from './components/views/SettingsAndLogsView';
+import { PersonalPortalView } from './components/views/PersonalPortalView';
+import {
+  BOOTSTRAP_ADMIN_EMAIL,
+  type AttendanceEvent,
+  type AuditLog,
+  type DailyEvaluation,
+  type ExamMark,
+  type FinanceLedgerEntry,
+  type HomeBanner,
+  type Language,
+  type Notice,
+  type NotificationQueueItem,
+  type QrToken,
+  type ScannerDevice,
+  type SchoolMessage,
+  type SchoolSettings,
+  type StudentFee,
+  type StudentPrivateRecord,
+  type StudentPublicProfile,
+  type TeacherPrivateRecord,
+  type TeacherPublicProfile,
+  type UserAccount,
+} from './types/school';
+
+function SchoolAppContent() {
+  const [lang, setLang] = useState<Language>('bn');
+  const [darkMode, setDarkMode] = useState(false);
+  const [mode, setMode] = useState<'public' | 'workspace'>('public');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
+  const [isOffline, setIsOffline] = useState(!navigator.onLine);
+  const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
+
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
+  const [portalSession, setPortalSession] = useState<{
+    token: string;
+    user: UserAccount;
+  } | null>(null);
+
+  const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
+  const [banners, setBanners] = useState<HomeBanner[]>(DEFAULT_DEMO_BANNERS);
+  const [notices, setNotices] = useState<Notice[]>(DEFAULT_DEMO_NOTICES);
+  const [studentsPublic, setStudentsPublic] = useState<StudentPublicProfile[]>(
+    DEFAULT_DEMO_STUDENTS_PUBLIC
+  );
+  const [teachersPublic, setTeachersPublic] = useState<TeacherPublicProfile[]>(
+    DEFAULT_DEMO_TEACHERS_PUBLIC
+  );
+
+  // Authenticated collections
+  const [students, setStudents] = useState<StudentPrivateRecord[]>([]);
+  const [teachers, setTeachers] = useState<TeacherPrivateRecord[]>([]);
+  const [peerTeachers, setPeerTeachers] = useState<TeacherPrivateRecord[]>([]);
+  const [qrTokens, setQrTokens] = useState<QrToken[]>([]);
+  const [scanners, setScanners] = useState<ScannerDevice[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceEvent[]>([]);
+  const [evaluations, setEvaluations] = useState<DailyEvaluation[]>([]);
+  const [examMarks, setExamMarks] = useState<ExamMark[]>([]);
+  const [fees, setFees] = useState<StudentFee[]>([]);
+  const [ledger, setLedger] = useState<FinanceLedgerEntry[]>([]);
+  const [notifications, setNotifications] = useState<NotificationQueueItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [usersList, setUsersList] = useState<UserAccount[]>([]);
+  const [messages, setMessages] = useState<SchoolMessage[]>([]);
+
+  const [evalContext, setEvalContext] = useState<{
+    subject?: string;
+    className?: string;
+    section?: string;
+  }>({});
+
+  const [pendingOps, setPendingOps] = useState<PendingOperation[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [seeding, setSeeding] = useState(false);
+  const [apiAvailable, setApiAvailable] = useState(false);
+  const [serverCapabilities, setServerCapabilities] = useState({
+    cloudinarySignedReady: false,
+    whatsappReady: false,
+  });
+
+  const t = useT(lang);
+  const activeUser = portalSession?.user || userAccount;
+  const isCredentialSession = Boolean(portalSession);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
+
+  // Network online/offline listeners + IndexedDB initial hydration
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    void (async () => {
+      const [cSettings, cBanners, cNotices, cStuPub, cTchPub, cPending] = await Promise.all([
+        getCachedSnapshot<SchoolSettings>('settings'),
+        getCachedSnapshot<HomeBanner[]>('banners'),
+        getCachedSnapshot<Notice[]>('notices'),
+        getCachedSnapshot<StudentPublicProfile[]>('studentsPublic'),
+        getCachedSnapshot<TeacherPublicProfile[]>('teachersPublic'),
+        listPendingOperations(),
+      ]);
+      if (cSettings) setSettings(cSettings);
+      if (cBanners && cBanners.length > 0) setBanners(cBanners);
+      if (cNotices && cNotices.length > 0) setNotices(cNotices);
+      if (cStuPub && cStuPub.length > 0) setStudentsPublic(cStuPub);
+      if (cTchPub && cTchPub.length > 0) setTeachersPublic(cTchPub);
+      setPendingOps(cPending);
+    })();
+
+    fetch('/api/health')
+      .then((r) =>
+        r.ok
+          ? readJsonResponse<{
+              ok?: boolean;
+              cloudinarySignedReady?: boolean;
+              whatsappReady?: boolean;
+            }>(r)
+          : null
+      )
+      .then((data) => {
+        if (data?.ok) {
+          setApiAvailableFlag(true);
+          setApiAvailable(true);
+          setServerCapabilities({
+            cloudinarySignedReady: Boolean(data.cloudinarySignedReady),
+            whatsappReady: Boolean(data.whatsappReady),
+          });
+        }
+      })
+      .catch(() => {
+        // static-only or offline
+      });
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  const refreshPending = useCallback(async () => {
+    const ops = await listPendingOperations();
+    setPendingOps(ops.filter((o) => o.status !== 'Synced'));
+  }, []);
+
+  const handleSyncNow = useCallback(async () => {
+    if (!navigator.onLine || !firebaseUser) return;
+    const ops = await listPendingOperations();
+    const toSync = ops.filter((o) => o.status === 'Pending' || o.status === 'Failed');
+    if (toSync.length === 0) return;
+
+    setSyncing(true);
+    try {
+      for (const op of toSync) {
+        await updateOperationStatus(op.operationId, 'Syncing');
+        try {
+          const batch = writeBatch(db);
+          const now = serverTimestamp();
+          if (op.type === 'attendance') {
+            batch.set(doc(db, 'attendance_events', op.docId), {
+              ...op.payload,
+              createdAt: now,
+            });
+          } else {
+            batch.set(doc(db, 'daily_evaluations', op.docId), {
+              ...op.payload,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+          await batch.commit();
+          await updateOperationStatus(op.operationId, 'Synced');
+        } catch (err) {
+          await updateOperationStatus(
+            op.operationId,
+            'Failed',
+            err instanceof Error ? err.message : 'Sync failed'
+          );
+        }
+      }
+      await clearSyncedOperations();
+      await refreshPending();
+    } finally {
+      setSyncing(false);
+    }
+  }, [firebaseUser, refreshPending]);
+
+  useEffect(() => {
+    if (!isOffline && firebaseUser) {
+      void handleSyncNow();
+    }
+  }, [isOffline, firebaseUser, handleSyncNow]);
+
+  // Auth listener & User RBAC profile bootstrap + super_admin repair
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      setFirebaseUser(fbUser);
+      if (!fbUser) {
+        setUserAccount(null);
+        setAuthReady(true);
+        setMode((prev) => (portalSession ? prev : 'public'));
+        return;
+      }
+
+      try {
+        const userRef = doc(db, 'users', fbUser.uid);
+        const snap = await getDoc(userRef);
+        const isBootstrapAdmin =
+          Boolean(fbUser.emailVerified) && fbUser.email === BOOTSTRAP_ADMIN_EMAIL;
+
+        if (snap.exists()) {
+          const account = snap.data() as UserAccount;
+          if (isBootstrapAdmin && account.role !== 'super_admin') {
+            await updateDoc(userRef, {
+              role: 'super_admin',
+              updatedAt: serverTimestamp(),
+            });
+            account.role = 'super_admin';
+          }
+          if (isBootstrapAdmin) {
+            const adminRef = doc(db, 'admins', fbUser.uid);
+            const adminSnap = await getDoc(adminRef).catch(() => null);
+            if (!adminSnap || !adminSnap.exists()) {
+              await setDoc(adminRef, {
+                uid: fbUser.uid,
+                email: fbUser.email || BOOTSTRAP_ADMIN_EMAIL,
+                createdAt: serverTimestamp(),
+              });
+            }
+          }
+          setUserAccount(account);
+          setPortalSession(null);
+          const isStaff = [
+            'super_admin',
+            'school_admin',
+            'head_teacher',
+            'teacher',
+            'accountant',
+            'receptionist',
+          ].includes(account.role);
+          setActiveTab(isStaff ? 'dashboard' : 'myPortal');
+        } else {
+          const initialRole = isBootstrapAdmin ? 'super_admin' : 'student';
+          const newAccount: UserAccount = {
+            uid: fbUser.uid,
+            displayName: fbUser.displayName || fbUser.email || 'School User',
+            email: fbUser.email || '',
+            role: initialRole,
+            photoUrl: fbUser.photoURL || '',
+          };
+          await setDoc(userRef, {
+            ...newAccount,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (isBootstrapAdmin) {
+            await setDoc(doc(db, 'admins', fbUser.uid), {
+              uid: fbUser.uid,
+              email: newAccount.email,
+              createdAt: serverTimestamp(),
+            });
+          }
+          setUserAccount(newAccount);
+          setPortalSession(null);
+          setActiveTab(isBootstrapAdmin ? 'dashboard' : 'myPortal');
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `users/${fbUser.uid}`);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Public collections listeners (zero PII)
+  useEffect(() => {
+    const unsubSettings = onSnapshot(
+      doc(db, 'school_settings', 'main'),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as SchoolSettings;
+          setSettings(data);
+          void cacheCoreSchoolData({ settings: data });
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, 'school_settings/main')
+    );
+
+    const unsubBanners = onSnapshot(
+      query(collection(db, 'home_banners'), limit(20)),
+      (snap) => {
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as HomeBanner);
+          setBanners(list);
+          void cacheCoreSchoolData({ banners: list });
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'home_banners')
+    );
+
+    const unsubStuPub = onSnapshot(
+      query(collection(db, 'student_public_profiles'), limit(50)),
+      (snap) => {
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentPublicProfile);
+          setStudentsPublic(list);
+          void cacheCoreSchoolData({ studentsPublic: list });
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'student_public_profiles')
+    );
+
+    const unsubTchPub = onSnapshot(
+      query(collection(db, 'teacher_public_profiles'), limit(50)),
+      (snap) => {
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPublicProfile);
+          setTeachersPublic(list);
+          void cacheCoreSchoolData({ teachersPublic: list });
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'teacher_public_profiles')
+    );
+
+    return () => {
+      unsubSettings();
+      unsubBanners();
+      unsubStuPub();
+      unsubTchPub();
+    };
+  }, []);
+
+  // Notices listener (respects audience rules)
+  useEffect(() => {
+    if (portalSession) return;
+    const role = userAccount?.role;
+    const isStaff =
+      role &&
+      ['super_admin', 'school_admin', 'head_teacher', 'teacher', 'accountant', 'receptionist'].includes(
+        role
+      );
+    const noticesQ = isStaff
+      ? query(collection(db, 'notices'), limit(50))
+      : userAccount
+        ? query(
+            collection(db, 'notices'),
+            where('audience', 'in', ['All', 'Students', 'Guardians']),
+            limit(50)
+          )
+        : query(collection(db, 'notices'), where('audience', '==', 'All'), limit(30));
+
+    const unsub = onSnapshot(
+      noticesQ,
+      (snap) => {
+        if (!snap.empty) {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Notice);
+          setNotices(list);
+          void cacheCoreSchoolData({ notices: list });
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'notices')
+    );
+    return unsub;
+  }, [userAccount, portalSession]);
+
+  // Role-gated authenticated listeners
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !userAccount || portalSession) return;
+
+    const uid = firebaseUser.uid;
+    const role = userAccount.role;
+    const isAdmin = role === 'super_admin' || role === 'school_admin';
+    const isHead = isAdmin || role === 'head_teacher';
+    const isTeacher = isHead || role === 'teacher';
+    const isAccountant = isHead || role === 'accountant';
+    const isStaff = isTeacher || isAccountant || role === 'receptionist';
+    const isParent = role === 'parent';
+    const ownershipField = isParent ? 'parentUid' : 'ownerUid';
+
+    const unsubs: (() => void)[] = [];
+
+    // Students
+    const stuQ = isStaff
+      ? query(collection(db, 'students'), limit(80))
+      : query(collection(db, 'students'), where(ownershipField, '==', uid), limit(10));
+    unsubs.push(
+      onSnapshot(
+        stuQ,
+        (s) => setStudents(s.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentPrivateRecord)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'students')
+      )
+    );
+
+    // Attendance
+    const attQ = isStaff
+      ? query(collection(db, 'attendance_events'), limit(80))
+      : query(collection(db, 'attendance_events'), where(ownershipField, '==', uid), limit(30));
+    unsubs.push(
+      onSnapshot(
+        attQ,
+        (s) => setAttendance(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AttendanceEvent)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
+      )
+    );
+
+    // Daily Evaluations
+    const evalQ = isStaff
+      ? query(collection(db, 'daily_evaluations'), limit(80))
+      : query(collection(db, 'daily_evaluations'), where(ownershipField, '==', uid), limit(30));
+    unsubs.push(
+      onSnapshot(
+        evalQ,
+        (s) => setEvaluations(s.docs.map((d) => ({ id: d.id, ...d.data() }) as DailyEvaluation)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'daily_evaluations')
+      )
+    );
+
+    // Exam Marks
+    const marksQ = isTeacher
+      ? query(collection(db, 'exam_marks'), limit(80))
+      : query(
+          collection(db, 'exam_marks'),
+          where('published', '==', true),
+          where(ownershipField, '==', uid),
+          limit(30)
+        );
+    unsubs.push(
+      onSnapshot(
+        marksQ,
+        (s) => setExamMarks(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ExamMark)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'exam_marks')
+      )
+    );
+
+    // Fees
+    if (isAccountant || !isStaff) {
+      const feesQ = isAccountant
+        ? query(collection(db, 'student_fees'), limit(80))
+        : query(collection(db, 'student_fees'), where(ownershipField, '==', uid), limit(30));
+      unsubs.push(
+        onSnapshot(
+          feesQ,
+          (s) => setFees(s.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentFee)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'student_fees')
+        )
+      );
+    }
+
+    // QR tokens (Staff see all; linked student/teacher owner sees own)
+    if (isStaff) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'qr_tokens'), limit(80)),
+          (s) => {
+            const list = s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken);
+            setQrTokens(list);
+            void cacheCoreSchoolData({ qrTokens: list });
+          },
+          (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
+        ),
+        onSnapshot(
+          query(collection(db, 'scanner_devices'), limit(20)),
+          (s) => setScanners(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ScannerDevice)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'scanner_devices')
+        ),
+        onSnapshot(
+          query(collection(db, 'notification_queue'), limit(80)),
+          (s) =>
+            setNotifications(
+              s.docs.map((d) => ({ id: d.id, ...d.data() }) as NotificationQueueItem)
+            ),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'notification_queue')
+        )
+      );
+    } else if (!isParent) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'qr_tokens'), where('ownerUid', '==', uid), limit(10)),
+          (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
+        )
+      );
+    }
+
+    // Teachers (Head/Admin see all; other staff see own linked teacher record)
+    if (isHead) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'teachers'), limit(80)),
+          (s) =>
+            setTeachers(s.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPrivateRecord)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'teachers')
+        ),
+        onSnapshot(
+          query(collection(db, 'audit_logs'), limit(100)),
+          (s) => setAuditLogs(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'audit_logs')
+        )
+      );
+    } else if (isStaff) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'teachers'), where('ownerUid', '==', uid), limit(5)),
+          (s) =>
+            setTeachers(s.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPrivateRecord)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'teachers')
+        )
+      );
+    }
+
+    // Messages listener
+    if (isHead) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'messages'), limit(80)),
+          (s) => setMessages(s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+        )
+      );
+    } else {
+      const msgMap = new Map<string, Map<string, SchoolMessage>>();
+      const mergeMsgs = (bucket: string, snapDocs: SchoolMessage[]) => {
+        const b = new Map<string, SchoolMessage>();
+        snapDocs.forEach((m) => b.set(m.id, m));
+        msgMap.set(bucket, b);
+        const combined = new Map<string, SchoolMessage>();
+        msgMap.forEach((m) => m.forEach((v, k) => combined.set(k, v)));
+        setMessages(Array.from(combined.values()));
+      };
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'messages'), where('recipientUid', '==', uid), limit(30)),
+          (s) => mergeMsgs('rec', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+        ),
+        onSnapshot(
+          query(collection(db, 'messages'), where('senderUid', '==', uid), limit(30)),
+          (s) => mergeMsgs('snd', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+        )
+      );
+      if (isStaff) {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'messages'), where('recipientType', '==', 'all_staff'), limit(30)),
+            (s) => mergeMsgs('all', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+            (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+          )
+        );
+      }
+    }
+
+    if (isAccountant) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'finance_ledger'), limit(80)),
+          (s) =>
+            setLedger(s.docs.map((d) => ({ id: d.id, ...d.data() }) as FinanceLedgerEntry)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'finance_ledger')
+        )
+      );
+    }
+
+    if (isAdmin) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(80)),
+          (s) => setUsersList(s.docs.map((d) => d.data() as UserAccount)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'users')
+        )
+      );
+    }
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, firebaseUser, userAccount, portalSession]);
+
+  // Staff/Admin: Sync school snapshot to server for ID+Password portal logins & flush pending credential writes
+  useEffect(() => {
+    if (!apiAvailable || !firebaseUser || !userAccount || portalSession || isOffline) return;
+    const role = userAccount.role;
+    const isAdmin = role === 'super_admin' || role === 'school_admin';
+    const isHead = isAdmin || role === 'head_teacher';
+    const isTeacher = isHead || role === 'teacher';
+    const isAccountant = isHead || role === 'accountant';
+    const isStaff = isTeacher || isAccountant || role === 'receptionist';
+    if (!isStaff) return;
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const idToken = await firebaseUser.getIdToken().catch(() => null);
+        if (!idToken) return;
+        await fetch('/api/admin/portal-sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            settings,
+            notices,
+            students,
+            teachers: isHead ? teachers : undefined,
+            qrTokens,
+            attendance,
+            evaluations,
+            examMarks: isTeacher ? examMarks : undefined,
+            fees: isAccountant ? fees : undefined,
+            messages,
+          }),
+        });
+      } catch {
+        // ignore network hiccup
+      }
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    apiAvailable,
+    firebaseUser,
+    userAccount,
+    portalSession,
+    isOffline,
+    settings,
+    notices,
+    students,
+    teachers,
+    qrTokens,
+    attendance,
+    evaluations,
+    examMarks,
+    fees,
+    messages,
+  ]);
+
+  const flushPortalPending = useCallback(async () => {
+    if (!apiAvailable || !firebaseUser || !userAccount || portalSession || isOffline) return;
+    const isTeacher = ['super_admin', 'school_admin', 'head_teacher', 'teacher'].includes(
+      userAccount.role
+    );
+    if (!isTeacher) return;
+
+    try {
+      const idToken = await firebaseUser.getIdToken().catch(() => null);
+      if (!idToken) return;
+      const resp = await fetch('/api/admin/portal-pending', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!resp.ok) return;
+      const data = await readJsonResponse<{
+        items?: {
+          id: string;
+          kind: 'evaluation' | 'message';
+          docId: string;
+          payload: Record<string, unknown>;
+        }[];
+      }>(resp);
+      const items = data?.items || [];
+      if (items.length === 0) return;
+
+      const ackIds: string[] = [];
+      for (const item of items) {
+        try {
+          const batch = writeBatch(db);
+          const now = serverTimestamp();
+          if (item.kind === 'evaluation') {
+            batch.set(doc(db, 'daily_evaluations', item.docId), {
+              ...item.payload,
+              teacherUid: firebaseUser.uid,
+              createdAt: now,
+              updatedAt: now,
+            });
+          } else if (item.kind === 'message') {
+            batch.set(doc(db, 'messages', item.docId), {
+              ...item.payload,
+              senderUid: firebaseUser.uid,
+              createdAt: now,
+            });
+          }
+          await batch.commit();
+          ackIds.push(item.id);
+        } catch {
+          // skip failed item and continue
+        }
+      }
+      if (ackIds.length > 0) {
+        await fetch('/api/admin/portal-pending/ack', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ ids: ackIds }),
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }, [apiAvailable, firebaseUser, userAccount, portalSession, isOffline]);
+
+  useEffect(() => {
+    void flushPortalPending();
+  }, [flushPortalPending]);
+
+  const fetchPortalData = useCallback(async (token: string) => {
+    const resp = await fetch('/api/portal/data', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) return;
+    const data = await readJsonResponse<{
+      settings?: SchoolSettings | null;
+      students?: StudentPrivateRecord[];
+      teachers?: TeacherPrivateRecord[];
+      peerTeachers?: TeacherPrivateRecord[];
+      qrTokens?: QrToken[];
+      attendance?: AttendanceEvent[];
+      evaluations?: DailyEvaluation[];
+      examMarks?: ExamMark[];
+      fees?: StudentFee[];
+      notices?: Notice[];
+      messages?: SchoolMessage[];
+    }>(resp);
+    if (!data) return;
+    if (data.settings) setSettings(data.settings);
+    if (Array.isArray(data.students)) setStudents(data.students);
+    if (Array.isArray(data.teachers)) setTeachers(data.teachers);
+    if (Array.isArray(data.peerTeachers)) setPeerTeachers(data.peerTeachers);
+    if (Array.isArray(data.qrTokens)) setQrTokens(data.qrTokens);
+    if (Array.isArray(data.attendance)) setAttendance(data.attendance);
+    if (Array.isArray(data.evaluations)) setEvaluations(data.evaluations);
+    if (Array.isArray(data.examMarks)) setExamMarks(data.examMarks);
+    if (Array.isArray(data.fees)) setFees(data.fees);
+    if (Array.isArray(data.notices) && data.notices.length > 0) setNotices(data.notices);
+    if (Array.isArray(data.messages)) setMessages(data.messages);
+  }, []);
+
+  const handleCredentialLogin = async (
+    userId: string,
+    password: string
+  ): Promise<string | null> => {
+    if (!navigator.onLine) {
+      return t('noInternetLogin');
+    }
+    try {
+      const resp = await fetch('/api/portal/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId, password }),
+      });
+      const data = await readJsonResponse<{
+        token?: string;
+        user?: UserAccount;
+        error?: string;
+      }>(resp);
+      if (!data) {
+        return lang === 'bn'
+          ? 'পোর্টাল লগইন API সক্রিয় নয় (Cloudflare Pages Functions + SCHOOL_KV যুক্ত করুন)।'
+          : 'Portal login API is unavailable (enable Cloudflare Pages Functions + SCHOOL_KV binding).';
+      }
+      if (!resp.ok || !data.token || !data.user) {
+        return (
+          data.error ||
+          (lang === 'bn' ? 'ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।' : 'Invalid User ID or password.')
+        );
+      }
+      setPortalSession({ token: data.token, user: data.user });
+      await fetchPortalData(data.token);
+      setActiveTab('myPortal');
+      setMode('workspace');
+      return null;
+    } catch {
+      return lang === 'bn' ? 'সার্ভারে লগইন করতে ব্যর্থ হয়েছে।' : 'Unable to reach portal login service.';
+    }
+  };
+
+  const handleSignIn = async () => {
+    setAuthBannerMsg(null);
+    if (!navigator.onLine) {
+      setAuthBannerMsg(t('noInternetLogin'));
+      return;
+    }
+    try {
+      await signInWithPopup(auth, googleProvider);
+      setPortalSession(null);
+      setMode('workspace');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sign-in cancelled.';
+      if (msg.includes('auth/unauthorized-domain')) {
+        const host = window.location.hostname;
+        setAuthBannerMsg(
+          lang === 'bn'
+            ? `এই ডোমেইনটি (${host}) Firebase Console > Authentication > Settings > Authorized domains-এ যোগ করুন।`
+            : `Add "${host}" to Firebase Console > Authentication > Settings > Authorized domains to enable Google sign-in.`
+        );
+      } else {
+        setAuthBannerMsg(msg);
+      }
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (portalSession) {
+      setPortalSession(null);
+      setStudents([]);
+      setTeachers([]);
+      setPeerTeachers([]);
+      setMessages([]);
+      setAttendance([]);
+      setEvaluations([]);
+      setExamMarks([]);
+      setFees([]);
+      setMode('public');
+      return;
+    }
+    await signOut(auth);
+    setMode('public');
+  };
+
+  const handleSeedDemo = async () => {
+    if (!userAccount) return;
+    setSeeding(true);
+    try {
+      await seedSampleSchoolData(userAccount.uid);
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  const handleStartDailyEval = (subject?: string, classSection?: string) => {
+    let className: string | undefined;
+    let section: string | undefined;
+    if (classSection) {
+      const parts = classSection.split(' - ').map((s) => s.trim());
+      if (parts[0]) className = parts[0];
+      if (parts[1]) section = parts[1];
+    }
+    setEvalContext({ subject, className, section });
+    setActiveTab('dailyEval');
+  };
+
+  const isHeadOrAdmin = Boolean(
+    activeUser && ['super_admin', 'school_admin', 'head_teacher'].includes(activeUser.role)
+  );
+
+  const fallbackPeerTeachers: TeacherPrivateRecord[] =
+    peerTeachers.length > 0
+      ? peerTeachers
+      : isHeadOrAdmin
+        ? teachers
+        : teachersPublic.map((tp) => ({
+            id: tp.id,
+            teacherCode: tp.teacherCode,
+            roleType: tp.roleType || 'teacher',
+            nameBn: tp.nameBn,
+            nameEn: tp.nameEn,
+            designationBn: tp.designationBn,
+            designationEn: tp.designationEn,
+            subject: tp.subject,
+            phone: '',
+            status: tp.status,
+          }));
+
+  if (mode === 'public' || !activeUser) {
+    return (
+      <>
+        {authBannerMsg && (
+          <div className="bg-rose-700 text-white text-xs font-medium px-6 py-2.5 text-center">
+            {authBannerMsg}
+          </div>
+        )}
+        <PublicPortal
+          lang={lang}
+          onLangChange={setLang}
+          darkMode={darkMode}
+          onToggleDark={() => setDarkMode((d) => !d)}
+          settings={settings}
+          banners={banners}
+          notices={notices}
+          studentsPublic={studentsPublic}
+          teachersPublic={teachersPublic}
+          user={activeUser}
+          isOffline={isOffline}
+          apiAvailable={apiAvailable}
+          onSignInClick={() => void handleSignIn()}
+          onCredentialLogin={handleCredentialLogin}
+          onOpenPortal={() => setMode('workspace')}
+        />
+      </>
+    );
+  }
+
+  return (
+    <WorkspaceShell
+      lang={lang}
+      onLangChange={setLang}
+      darkMode={darkMode}
+      onToggleDark={() => setDarkMode((d) => !d)}
+      user={activeUser}
+      settings={settings}
+      activeTab={activeTab}
+      onTabChange={setActiveTab}
+      isOffline={isOffline}
+      pendingCount={pendingOps.length}
+      isCredentialSession={isCredentialSession}
+      onBackToPublic={() => setMode('public')}
+      onSignOut={() => void handleSignOut()}
+    >
+      {activeTab === 'dashboard' && !isCredentialSession && (
+        <DashboardView
+          lang={lang}
+          user={activeUser}
+          students={students}
+          teachers={teachers}
+          attendance={attendance}
+          evaluations={evaluations}
+          fees={fees}
+          notices={notices}
+          scanners={scanners}
+          notifications={notifications}
+          pendingOps={pendingOps}
+          isOffline={isOffline}
+          syncing={syncing}
+          seeding={seeding}
+          onSyncNow={() => void handleSyncNow()}
+          onSeedDemo={() => void handleSeedDemo()}
+          onNavigate={(tab) => setActiveTab(tab as WorkspaceTab)}
+        />
+      )}
+
+      {activeTab === 'students' && !isCredentialSession && (
+        <StudentsView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          students={students}
+          qrTokens={qrTokens}
+          attendance={attendance}
+          evaluations={evaluations}
+          examMarks={examMarks}
+          fees={fees}
+          apiAvailable={apiAvailable}
+          onOpenSettings={() => setActiveTab('settings')}
+        />
+      )}
+
+      {activeTab === 'teachers' && !isCredentialSession && (
+        <TeachersView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          teachers={teachers}
+          qrTokens={qrTokens}
+          messages={messages}
+          apiAvailable={apiAvailable}
+          onOpenSettings={() => setActiveTab('settings')}
+          onStartDailyEval={handleStartDailyEval}
+        />
+      )}
+
+      {activeTab === 'dailyEval' && (
+        <DailyEvaluationView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          students={students}
+          evaluations={evaluations}
+          isOffline={isOffline}
+          onPendingChanged={() => void refreshPending()}
+          initialClass={evalContext.className}
+          initialSection={evalContext.section}
+          initialSubject={evalContext.subject}
+          portalToken={portalSession?.token || null}
+          onPortalEvalSuccess={() => {
+            if (portalSession) void fetchPortalData(portalSession.token);
+          }}
+        />
+      )}
+
+      {activeTab === 'qrScanner' && !isCredentialSession && (
+        <QrScannerView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          students={students}
+          teachers={teachers}
+          qrTokens={qrTokens}
+          scanners={scanners}
+          attendance={attendance}
+          evaluations={evaluations}
+          isOffline={isOffline}
+          onPendingChanged={() => void refreshPending()}
+        />
+      )}
+
+      {activeTab === 'exams' && !isCredentialSession && (
+        <ExamsResultsView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          students={students}
+          examMarks={examMarks}
+        />
+      )}
+
+      {activeTab === 'finance' && !isCredentialSession && (
+        <FinanceView
+          lang={lang}
+          user={activeUser}
+          students={students}
+          fees={fees}
+          ledger={ledger}
+        />
+      )}
+
+      {activeTab === 'bannersNotices' && !isCredentialSession && (
+        <NoticesBannersView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          banners={banners}
+          notices={notices}
+          onOpenSettings={() => setActiveTab('settings')}
+        />
+      )}
+
+      {activeTab === 'settings' && !isCredentialSession && (
+        <SettingsAndLogsView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          usersList={usersList}
+          students={students}
+          teachers={teachers}
+          qrTokens={qrTokens}
+          notifications={notifications}
+          auditLogs={auditLogs}
+          apiAvailable={apiAvailable}
+          serverCapabilities={serverCapabilities}
+          onCapabilitiesChange={setServerCapabilities}
+        />
+      )}
+
+      {activeTab === 'myPortal' && (
+        <PersonalPortalView
+          lang={lang}
+          user={activeUser}
+          settings={settings}
+          myStudents={students}
+          myTeachers={teachers}
+          peerTeachers={fallbackPeerTeachers}
+          qrTokens={qrTokens}
+          attendance={attendance}
+          evaluations={evaluations}
+          examMarks={examMarks}
+          fees={fees}
+          notices={notices}
+          messages={messages}
+          portalToken={portalSession?.token || null}
+          onStartDailyEval={handleStartDailyEval}
+          onPortalMessageSent={() => {
+            if (portalSession) void fetchPortalData(portalSession.token);
+          }}
+        />
+      )}
+    </WorkspaceShell>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <SchoolAppContent />
+    </ErrorBoundary>
+  );
+}
