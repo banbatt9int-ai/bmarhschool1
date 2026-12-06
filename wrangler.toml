@@ -18,3 +18,12 @@ pages_build_output_dir = "dist"
 # [[kv_namespaces]]
 # binding = "SCHOOL_KV"
 # id = "31b858c2da464e2bb4f69d1188514280"
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      "id": "31b858c2da464e2bb4f69d1188514280",
+      
+      // Optional: preview_id used when running `wrangler dev` for local dev
+      "preview_id": "<ID_OF_PREVIEW_KV_NAMESPACE_FOR_LOCAL_DEVELOPMENT>"
+    }
+  ]
