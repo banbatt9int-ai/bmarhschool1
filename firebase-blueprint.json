@@ -60,6 +60,8 @@
         "cloudinaryCloudName": { "type": "string", "maxLength": 120 },
         "cloudinaryUploadPreset": { "type": "string", "maxLength": 120 },
         "whatsappEnabled": { "type": "boolean" },
+        "headTeacherPhone": { "type": "string", "maxLength": 40 },
+        "staffAlertPhones": { "type": "string", "maxLength": 300 },
         "updatedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

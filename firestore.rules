@@ -119,7 +119,7 @@ service cloud.firestore {
           'website', 'logoUrl', 'headTeacherNameBn', 'headTeacherNameEn', 'headTeacherPhotoUrl',
           'missionBn', 'missionEn', 'aboutBn', 'aboutEn', 'academicYear', 'lateEntryTime', 'earlyExitTime',
           'duplicateScanWindowSec', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
-          'whatsappEnabled', 'updatedBy', 'updatedAt'
+          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
         isValidReqStr(data, 'nameEn', 1, 200) &&
@@ -145,6 +145,8 @@ service cloud.firestore {
         isValidOptStr(data, 'cloudinaryCloudName', 120) &&
         isValidOptStr(data, 'cloudinaryUploadPreset', 120) &&
         data.whatsappEnabled is bool &&
+        isValidOptStr(data, 'headTeacherPhone', 40) &&
+        isValidOptStr(data, 'staffAlertPhones', 300) &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
     }
@@ -635,7 +637,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt'])
           )
         );
-      allow delete: if isSuperAdmin() && isValidId(userId) && existing().email != 'banbatt9int@gmail.com';
+      allow delete: if isAdmin() && isValidId(userId) &&
+        existing().email != 'banbatt9int@gmail.com' &&
+        request.auth.uid != userId &&
+        (existing().role != 'super_admin' || isSuperAdmin());
     }
 
     // 3. School Settings (Public school profile + public Cloudinary upload preset)
@@ -923,9 +928,14 @@ service cloud.firestore {
       allow create: if isAccountantOrAbove() && isValidId(entryId) && isValidFinanceLedger(incoming()) &&
         incoming().recordedBy == request.auth.uid &&
         incoming().createdAt == request.time;
-      allow update: if isAdmin() && isValidId(entryId) && isValidFinanceLedger(incoming()) &&
-        incoming().createdAt == existing().createdAt;
-      allow delete: if isAdmin() && isValidId(entryId);
+      allow update: if isAccountantOrAbove() && isValidId(entryId) && isValidFinanceLedger(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().recordedBy == existing().recordedBy &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['type', 'category', 'description', 'amount', 'accountType', 'date', 'referenceNo'])
+        );
+      allow delete: if isAccountantOrAbove() && isValidId(entryId);
     }
 
     // 15. Notification Queue

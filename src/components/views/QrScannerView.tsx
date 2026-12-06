@@ -11,9 +11,10 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
+import { parsePhoneList, pickValidPhone } from '../../lib/phone';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
@@ -230,19 +231,63 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       }
     }
 
+    const staffRoleLabelBn = tokenRecord.designationBn || (holderType === 'staff' ? 'কর্মচারী' : 'শিক্ষক');
+    const staffRoleLabelEn = tokenRecord.designationEn || (holderType === 'staff' ? 'Staff' : 'Teacher');
+
     const msgBn =
       holderType === 'student'
         ? scanMode === 'Entry'
           ? `প্রিয় অভিভাবক, আপনার সন্তান ${tokenRecord.nameBn} আজ ${todayStr} ${timeLabel}-এ ${settings.nameBn}-এ প্রবেশ করেছে।`
           : `প্রিয় অভিভাবক, আপনার সন্তান ${tokenRecord.nameBn} আজ ${timeLabel}-এ স্কুল ত্যাগ করেছে।${exitEvalSummaryBn}`
-        : `${tokenRecord.nameBn} (${tokenRecord.designationBn || holderType}) — ${scanMode} @ ${timeLabel}`;
+        : `স্কুল এলার্ট: ${tokenRecord.nameBn} (${staffRoleLabelBn}) আজ ${todayStr} ${timeLabel}-এ ${settings.nameBn}-এ ${scanMode === 'Entry' ? 'প্রবেশ (Entry)' : 'প্রস্থান (Exit)'} স্ক্যান করেছেন।`;
 
     const msgEn =
       holderType === 'student'
         ? scanMode === 'Entry'
           ? `Dear Guardian, your child ${tokenRecord.nameEn} entered ${settings.nameEn} on ${todayStr} at ${timeLabel}.`
           : `Dear Guardian, your child ${tokenRecord.nameEn} exited campus at ${timeLabel}.${exitEvalSummaryEn}`
-        : `${tokenRecord.nameEn} (${tokenRecord.designationEn || holderType}) — ${scanMode} @ ${timeLabel}`;
+        : `Staff Alert: ${tokenRecord.nameEn} (${staffRoleLabelEn}) recorded ${scanMode} at ${settings.nameEn} on ${todayStr} ${timeLabel}.`;
+
+    // Build alert targets for Teacher/Staff scans (Head Teacher + designated numbers)
+    const staffAlertTargets: { name: string; phone: string }[] = [];
+    if (holderType !== 'student') {
+      const seenPhones = new Set<string>();
+      const headTeacherRecord = teachers.find(
+        (tch) =>
+          (tch.designationEn || '').toLowerCase().includes('head') ||
+          (tch.designationEn || '').toLowerCase().includes('principal') ||
+          (tch.designationBn || '').includes('প্রধান')
+      );
+      const htPhone = pickValidPhone(
+        settings.headTeacherPhone,
+        headTeacherRecord?.phone,
+        settings.phone
+      );
+      if (htPhone) {
+        seenPhones.add(htPhone);
+        staffAlertTargets.push({
+          name:
+            settings.headTeacherNameBn ||
+            settings.headTeacherNameEn ||
+            headTeacherRecord?.nameBn ||
+            'Head Teacher',
+          phone: htPhone,
+        });
+      }
+      for (const extraPhone of parsePhoneList(settings.staffAlertPhones)) {
+        if (!seenPhones.has(extraPhone)) {
+          seenPhones.add(extraPhone);
+          staffAlertTargets.push({
+            name: lang === 'bn' ? 'নির্ধারিত কর্তৃপক্ষ' : 'Designated Alert Number',
+            phone: extraPhone,
+          });
+        }
+      }
+    }
+    const studentGuardianPhone =
+      holderType === 'student'
+        ? pickValidPhone(student?.guardianWhatsapp, student?.guardianPhone)
+        : '';
 
     if (isOffline) {
       await enqueueOfflineOperation({
@@ -310,45 +355,103 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         createdAt: now,
       });
 
+      const queuedNotifs: { id: string; phone: string; message: string }[] = [];
+
       if (holderType === 'student' && settings.whatsappEnabled && student?.guardianOptIn) {
         const notifId = `notif_${operationId}`;
         batch.set(doc(db, 'notification_queue', notifId), {
           eventId: operationId,
           recipientName: student.guardianName,
-          recipientPhone: student.guardianWhatsapp || student.guardianPhone,
+          recipientPhone: studentGuardianPhone,
           studentId: student.id,
           channel: 'WhatsApp',
           templateType:
             scanMode === 'Entry' ? 'Attendance_Entry' : 'Attendance_Exit_Evaluation',
           messageBn: msgBn,
           messageEn: msgEn,
-          status: 'Pending',
+          status: studentGuardianPhone ? 'Pending' : 'Failed',
+          errorReason: studentGuardianPhone ? '' : 'Missing valid guardian phone number',
           ownerUid,
           parentUid,
           createdBy: user.uid,
           createdAt: now,
           updatedAt: now,
         });
+        if (studentGuardianPhone) {
+          queuedNotifs.push({ id: notifId, phone: studentGuardianPhone, message: msgBn });
+        }
+      } else if (holderType !== 'student' && staffAlertTargets.length > 0) {
+        staffAlertTargets.forEach((target, idx) => {
+          const notifId = `notif_${operationId}_${idx}`;
+          batch.set(doc(db, 'notification_queue', notifId), {
+            eventId: `${operationId}_${idx}`,
+            recipientName: target.name.slice(0, 160),
+            recipientPhone: target.phone.slice(0, 40),
+            studentId: tokenRecord.studentId,
+            channel: 'WhatsApp',
+            templateType:
+              scanMode === 'Entry' ? 'Attendance_Entry' : 'Attendance_Exit_Evaluation',
+            messageBn: msgBn,
+            messageEn: msgEn,
+            status: 'Pending',
+            ownerUid,
+            parentUid: '',
+            createdBy: user.uid,
+            createdAt: now,
+            updatedAt: now,
+          });
+          queuedNotifs.push({ id: notifId, phone: target.phone, message: msgBn });
+        });
       }
 
       await batch.commit();
 
-      if (holderType === 'student' && settings.whatsappEnabled && student?.guardianOptIn) {
+      if (queuedNotifs.length > 0) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
-          void fetch('/api/whatsapp/dispatch', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              to: student.guardianWhatsapp || student.guardianPhone,
-              message: msgBn,
-            }),
-          });
+          void Promise.all(
+            queuedNotifs.map(async (q) => {
+              try {
+                const resp = await fetch('/api/whatsapp/dispatch', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    to: q.phone,
+                    message: q.message,
+                  }),
+                });
+                const resJson = (await resp.json().catch(() => ({}))) as {
+                  status?: 'Pending' | 'Sent' | 'Failed';
+                  errorReason?: string;
+                };
+                if (resJson.status) {
+                  await updateDoc(doc(db, 'notification_queue', q.id), {
+                    status: resJson.status,
+                    errorReason: (resJson.errorReason || '').slice(0, 300),
+                    updatedAt: serverTimestamp(),
+                  }).catch(() => {});
+                }
+              } catch {
+                // queue item remains Pending for manual retry / WhatsApp link
+              }
+            })
+          );
         }
       }
+
+      const staffNotifLine =
+        holderType !== 'student'
+          ? staffAlertTargets.length > 0
+            ? lang === 'bn'
+              ? `প্রধান শিক্ষক ও নির্ধারিত নম্বরে এলার্ট পাঠানো হয়েছে: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
+              : `Head Teacher & designated alert queued for: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
+            : lang === 'bn'
+              ? 'প্রধান শিক্ষক / নির্ধারিত এলার্ট নম্বর সেটিংস থেকে যুক্ত করুন।'
+              : 'Add Head Teacher / designated alert phone numbers in Settings to send scan alerts.'
+          : undefined;
 
       playTone('success', soundPreset, soundVolume);
       setLastResult({
@@ -356,7 +459,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         title: `${lang === 'bn' ? tokenRecord.nameBn : tokenRecord.nameEn} — ${scanMode}`,
         detail: `${holderType !== 'student' ? `${tokenRecord.designationBn || holderType} · ` : ''}${tokenRecord.className}-${tokenRecord.section} · ${timeLabel}${isLate ? ' (Late)' : ''}${isEarlyExit ? ' (Early Exit)' : ''}`,
         photoUrl: tokenRecord.photoUrl,
-        exitSummary: holderType === 'student' && scanMode === 'Exit' ? msgBn : undefined,
+        exitSummary:
+          holderType === 'student' && scanMode === 'Exit'
+            ? msgBn
+            : staffNotifLine,
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
@@ -653,7 +759,8 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               </div>
               {lastResult.exitSummary && (
                 <p className="text-xs pt-2 border-t border-emerald-200 dark:border-emerald-800 leading-relaxed">
-                  <strong>WhatsApp Exit Message:</strong> {lastResult.exitSummary}
+                  <strong>{lang === 'bn' ? 'WhatsApp বার্তা / এলার্ট:' : 'WhatsApp Alert / Summary:'}</strong>{' '}
+                  {lastResult.exitSummary}
                 </p>
               )}
             </div>

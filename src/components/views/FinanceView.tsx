@@ -7,8 +7,12 @@ import {
   AlertCircle,
   FileText,
   X,
+  Edit3,
+  Trash2,
+  ShieldAlert,
+  KeyRound,
 } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { downloadFeeReceiptPdf } from '../../lib/pdfReceipt';
 import { useT } from '../../i18n/translations';
@@ -39,15 +43,21 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   ledger,
 }) => {
   const t = useT(lang);
+  const isSuperAdmin = user.role === 'super_admin';
+  const isAdmin = isSuperAdmin || user.role === 'school_admin';
   const [tab, setTab] = useState<'fees' | 'ledger'>('fees');
 
   const classOptions = Array.from(
-    new Set(students.map((s) => s.className).filter(Boolean))
+    new Set([
+      ...students.map((s) => s.className).filter(Boolean),
+      ...fees.map((f) => f.className).filter(Boolean),
+    ])
   );
   const effectiveClasses =
     classOptions.length > 0 ? classOptions : ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
 
   const [selectedClass, setSelectedClass] = useState<string>('All');
+  const [tableClassFilter, setTableClassFilter] = useState<string>('All');
   const [subject, setSubject] = useState('সকল বিষয় / General');
   const classStudents =
     selectedClass === 'All'
@@ -71,6 +81,38 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [activeReceipt, setActiveReceipt] = useState<StudentFee | null>(null);
   const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
+
+  // Edit / Partial Payment Fee Modal state
+  const [editingFee, setEditingFee] = useState<StudentFee | null>(null);
+  const [editFeeDue, setEditFeeDue] = useState(0);
+  const [editFeeDiscount, setEditFeeDiscount] = useState(0);
+  const [editFeeAddPaid, setEditFeeAddPaid] = useState(0);
+  const [editFeeMethod, setEditFeeMethod] = useState('Cash');
+  const [confirmDeleteFeeId, setConfirmDeleteFeeId] = useState<string | null>(null);
+
+  // Cashbook Ledger Edit & Delete state
+  const [editingLedger, setEditingLedger] = useState<FinanceLedgerEntry | null>(null);
+  const [editLedgerType, setEditLedgerType] = useState<'Income' | 'Expense'>('Expense');
+  const [editLedgerCategory, setEditLedgerCategory] = useState('');
+  const [editLedgerDescription, setEditLedgerDescription] = useState('');
+  const [editLedgerAmount, setEditLedgerAmount] = useState(0);
+  const [editLedgerAccount, setEditLedgerAccount] = useState<'Cash' | 'Bank'>('Cash');
+  const [editLedgerDate, setEditLedgerDate] = useState('');
+  const [editLedgerRef, setEditLedgerRef] = useState('');
+  const [confirmDeleteLedgerId, setConfirmDeleteLedgerId] = useState<string | null>(null);
+
+  // Super Admin Purge All Accounts Modal state
+  const [purgeModalOpen, setPurgeModalOpen] = useState(false);
+  const [purgePwdStatus, setPurgePwdStatus] = useState<{
+    loading: boolean;
+    configured: boolean;
+    source: 'env' | 'stored' | 'unset';
+  }>({ loading: false, configured: false, source: 'unset' });
+  const [purgePassword, setPurgePassword] = useState('');
+  const [setupNewPwd, setSetupNewPwd] = useState('');
+  const [setupConfirmPwd, setSetupConfirmPwd] = useState('');
+  const [purgeError, setPurgeError] = useState<string | null>(null);
+  const [purgeBusy, setPurgeBusy] = useState(false);
 
   // Keep selectedClass and studentId synchronized when Firestore students snapshot arrives or class changes
   useEffect(() => {
@@ -96,12 +138,25 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
   const handleClassChange = (nextClass: string) => {
     setSelectedClass(nextClass);
+    setTableClassFilter(nextClass);
     const pool =
       nextClass === 'All'
         ? students
         : students.filter((s) => s.className === nextClass);
     setStudentId(pool[0]?.id || '');
   };
+
+  const filteredFees =
+    tableClassFilter === 'All'
+      ? fees
+      : fees.filter((f) => f.className === tableClassFilter);
+
+  const classFeeDueTotal = filteredFees.reduce(
+    (sum, f) => sum + Math.max(0, (f.amountDue || 0) - (f.discount || 0)),
+    0
+  );
+  const classFeePaidTotal = filteredFees.reduce((sum, f) => sum + (f.amountPaid || 0), 0);
+  const classFeeBalanceTotal = Math.max(0, classFeeDueTotal - classFeePaidTotal);
 
   const totalIncome = ledger
     .filter((l) => l.type === 'Income')
@@ -185,7 +240,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         batch.set(doc(db, 'finance_ledger', `inc_${uniqueSuffix}`), {
           type: 'Income',
           category: `Student Fee (${feeType})`.slice(0, 100),
-          description: `${feeDocPayload.studentCode} — ${cleanMonth}`.slice(0, 400),
+          description: `${feeDocPayload.studentCode} (${feeDocPayload.className}) — ${cleanMonth}`.slice(0, 400),
           amount: cleanPaid,
           accountType: paymentMethod === 'Bank' ? 'Bank' : 'Cash',
           date: todayStr,
@@ -240,6 +295,114 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     }
   };
 
+  const openEditFee = (f: StudentFee) => {
+    const remaining = Math.max(0, (f.amountDue || 0) - (f.discount || 0) - (f.amountPaid || 0));
+    setEditingFee(f);
+    setEditFeeDue(f.amountDue || 0);
+    setEditFeeDiscount(f.discount || 0);
+    setEditFeeAddPaid(remaining);
+    setEditFeeMethod(f.paymentMethod || 'Cash');
+  };
+
+  const handleSaveEditFee = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingFee) return;
+    const actorUid = auth.currentUser?.uid || user.uid;
+    if (!actorUid) return;
+
+    const cleanDue = isAdmin ? Math.max(0, Number(editFeeDue) || 0) : editingFee.amountDue;
+    const cleanDiscount = Math.max(0, Number(editFeeDiscount) || 0);
+    const cleanAddPaid = Math.max(0, Number(editFeeAddPaid) || 0);
+    const nextTotalPaid = Math.max(0, (editingFee.amountPaid || 0) + cleanAddPaid);
+    const netDue = Math.max(0, cleanDue - cleanDiscount);
+    const nextStatus: StudentFee['status'] =
+      nextTotalPaid >= netDue ? 'Paid' : nextTotalPaid > 0 ? 'Partial' : 'Unpaid';
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const receiptNo = editingFee.receiptNo || `RCP-${Date.now().toString().slice(-6)}`;
+
+    setSaving(true);
+    try {
+      const now = serverTimestamp();
+      const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const batch = writeBatch(db);
+
+      const feePatch: Record<string, unknown> = {
+        discount: cleanDiscount,
+        amountPaid: nextTotalPaid,
+        status: nextStatus,
+        receiptNo: receiptNo.slice(0, 60),
+        paymentMethod: (editFeeMethod || 'Cash').slice(0, 40),
+        paidDate: todayStr,
+        updatedAt: now,
+      };
+      if (isAdmin) {
+        feePatch.amountDue = cleanDue;
+      }
+
+      batch.update(doc(db, 'student_fees', editingFee.id), feePatch);
+
+      if (cleanAddPaid > 0) {
+        batch.set(doc(db, 'finance_ledger', `inc_${uniqueSuffix}`), {
+          type: 'Income',
+          category: `Due Payment (${editingFee.feeType})`.slice(0, 100),
+          description: `${editingFee.studentCode} (${editingFee.className}) — ${editingFee.monthLabel}`.slice(0, 400),
+          amount: cleanAddPaid,
+          accountType: editFeeMethod === 'Bank' ? 'Bank' : 'Cash',
+          date: todayStr,
+          referenceNo: receiptNo,
+          recordedBy: actorUid,
+          createdAt: now,
+        });
+      }
+
+      batch.set(doc(db, 'audit_logs', `log_${uniqueSuffix}`), {
+        action: 'UPDATE_FEE_PAYMENT',
+        module: 'student_fees',
+        targetId: editingFee.id,
+        summary: `Updated fee ${editingFee.studentCode}: +৳${cleanAddPaid} (Total paid ৳${nextTotalPaid}, ${nextStatus})`.slice(0, 500),
+        actorUid,
+        actorEmail: (user.email || '').slice(0, 200),
+        actorRole: user.role.slice(0, 60),
+        createdAt: now,
+      });
+
+      await batch.commit();
+      setEditingFee(null);
+      setFeedback({
+        type: 'ok',
+        text:
+          lang === 'bn'
+            ? `ফি ও বকেয়া আপডেট হয়েছে (মোট পরিশোধিত: ৳${nextTotalPaid}, স্ট্যাটাস: ${nextStatus})`
+            : `Fee updated (Total paid: ৳${nextTotalPaid}, Status: ${nextStatus})`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `student_fees/${editingFee.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteFee = async (fee: StudentFee) => {
+    if (!isAdmin) return;
+    setSaving(true);
+    try {
+      await deleteDoc(doc(db, 'student_fees', fee.id));
+      setConfirmDeleteFeeId(null);
+      if (activeReceipt?.id === fee.id) setActiveReceipt(null);
+      setFeedback({
+        type: 'ok',
+        text:
+          lang === 'bn'
+            ? `ফি রেকর্ড (${fee.receiptNo || fee.studentCode}) মুছে ফেলা হয়েছে।`
+            : `Deleted fee record (${fee.receiptNo || fee.studentCode}).`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `student_fees/${fee.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleAddLedger = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
@@ -283,6 +446,253 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openEditLedger = (entry: FinanceLedgerEntry) => {
+    setEditingLedger(entry);
+    setEditLedgerType(entry.type);
+    setEditLedgerCategory(entry.category);
+    setEditLedgerDescription(entry.description);
+    setEditLedgerAmount(entry.amount);
+    setEditLedgerAccount(entry.accountType);
+    setEditLedgerDate(entry.date);
+    setEditLedgerRef(entry.referenceNo || '');
+  };
+
+  const handleSaveEditLedger = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingLedger) return;
+    const actorUid = auth.currentUser?.uid || user.uid;
+    if (!actorUid) return;
+
+    setSaving(true);
+    try {
+      const cleanAmt = Number.isFinite(Number(editLedgerAmount))
+        ? Math.max(0, Number(editLedgerAmount))
+        : 0;
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'finance_ledger', editingLedger.id), {
+        type: editLedgerType,
+        category: (editLedgerCategory.trim() || 'General').slice(0, 100),
+        description: editLedgerDescription.trim().slice(0, 400),
+        amount: cleanAmt,
+        accountType: editLedgerAccount,
+        date: (editLedgerDate.trim() || editingLedger.date).slice(0, 20),
+        referenceNo: editLedgerRef.trim().slice(0, 60),
+      });
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'UPDATE_LEDGER_ENTRY',
+        module: 'finance_ledger',
+        targetId: editingLedger.id,
+        summary: `Edited cashbook entry (${editLedgerType}): ৳${cleanAmt} — ${editLedgerDescription.trim()}`.slice(0, 500),
+        actorUid,
+        actorEmail: (user.email || '').slice(0, 200),
+        actorRole: user.role.slice(0, 60),
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setEditingLedger(null);
+      setFeedback({
+        type: 'ok',
+        text: lang === 'bn' ? 'দৈনিক ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated.',
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `finance_ledger/${editingLedger.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteLedger = async (entry: FinanceLedgerEntry) => {
+    const actorUid = auth.currentUser?.uid || user.uid;
+    if (!actorUid) return;
+    setSaving(true);
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'finance_ledger', entry.id));
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'DELETE_LEDGER_ENTRY',
+        module: 'finance_ledger',
+        targetId: entry.id,
+        summary: `Deleted cashbook entry (${entry.type}): ৳${entry.amount} — ${entry.description}`.slice(0, 500),
+        actorUid,
+        actorEmail: (user.email || '').slice(0, 200),
+        actorRole: user.role.slice(0, 60),
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setConfirmDeleteLedgerId(null);
+      setFeedback({
+        type: 'ok',
+        text: lang === 'bn' ? 'ক্যাশবুক এন্ট্রি মুছে ফেলা হয়েছে।' : 'Cashbook entry deleted.',
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `finance_ledger/${entry.id}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openPurgeModal = async () => {
+    if (!isSuperAdmin) return;
+    setPurgeModalOpen(true);
+    setPurgePassword('');
+    setSetupNewPwd('');
+    setSetupConfirmPwd('');
+    setPurgeError(null);
+    setPurgePwdStatus({ loading: true, configured: false, source: 'unset' });
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        setPurgePwdStatus({ loading: false, configured: false, source: 'unset' });
+        setPurgeError('Authentication session missing.');
+        return;
+      }
+      const resp = await fetch('/api/admin/finance-password/status', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        configured?: boolean;
+        source?: 'env' | 'stored' | 'unset';
+        error?: string;
+      };
+      setPurgePwdStatus({
+        loading: false,
+        configured: Boolean(data.configured),
+        source: data.source || 'unset',
+      });
+      if (!resp.ok && data.error) {
+        setPurgeError(data.error);
+      }
+    } catch (err) {
+      setPurgePwdStatus({ loading: false, configured: false, source: 'unset' });
+      setPurgeError(err instanceof Error ? err.message : 'Unable to check password status.');
+    }
+  };
+
+  const handleSetupPurgePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPurgeError(null);
+    if (setupNewPwd.trim().length < 6) {
+      setPurgeError(
+        lang === 'bn'
+          ? 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'
+          : 'Password must be at least 6 characters.'
+      );
+      return;
+    }
+    if (setupNewPwd !== setupConfirmPwd) {
+      setPurgeError(
+        lang === 'bn'
+          ? 'উভয় পাসওয়ার্ড একরকম হতে হবে।'
+          : 'Passwords do not match.'
+      );
+      return;
+    }
+
+    setPurgeBusy(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Session expired.');
+      const resp = await fetch('/api/admin/finance-password/setup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ newPassword: setupNewPwd.trim() }),
+      });
+      const resJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!resp.ok || !resJson.ok) {
+        throw new Error(resJson.error || 'Failed to configure password.');
+      }
+      setPurgePwdStatus({ loading: false, configured: true, source: 'stored' });
+      setPurgePassword(setupNewPwd.trim());
+      setSetupNewPwd('');
+      setSetupConfirmPwd('');
+    } catch (err) {
+      setPurgeError(err instanceof Error ? err.message : 'Setup failed.');
+    } finally {
+      setPurgeBusy(false);
+    }
+  };
+
+  const handleConfirmPurgeAll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !purgePassword.trim()) return;
+    setPurgeError(null);
+    setPurgeBusy(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Session expired.');
+
+      const verifyResp = await fetch('/api/admin/finance-password/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ password: purgePassword.trim() }),
+      });
+      const verifyData = (await verifyResp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        verified?: boolean;
+        error?: string;
+      };
+      if (!verifyResp.ok || !verifyData.verified) {
+        setPurgeError(
+          verifyData.error ||
+            (lang === 'bn' ? 'পাসওয়ার্ড সঠিক নয়।' : 'Incorrect Super Admin finance password.')
+        );
+        setPurgeBusy(false);
+        return;
+      }
+
+      const targets: { col: 'student_fees' | 'finance_ledger'; id: string }[] = [
+        ...fees.map((f) => ({ col: 'student_fees' as const, id: f.id })),
+        ...ledger.map((l) => ({ col: 'finance_ledger' as const, id: l.id })),
+      ];
+
+      for (let i = 0; i < targets.length; i += 350) {
+        const chunk = targets.slice(i, i + 350);
+        const batch = writeBatch(db);
+        chunk.forEach((tItem) => {
+          batch.delete(doc(db, tItem.col, tItem.id));
+        });
+        await batch.commit();
+      }
+
+      const logBatch = writeBatch(db);
+      logBatch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'CLEAR_ALL_FINANCE_ACCOUNTS',
+        module: 'finance_ledger',
+        targetId: 'all_accounts',
+        summary: `Super Admin purged all ${fees.length} student fee records and ${ledger.length} cashbook entries`.slice(
+          0,
+          500
+        ),
+        actorUid: auth.currentUser?.uid || user.uid,
+        actorEmail: (user.email || '').slice(0, 200),
+        actorRole: user.role,
+        createdAt: serverTimestamp(),
+      });
+      await logBatch.commit();
+
+      setPurgeModalOpen(false);
+      setActiveReceipt(null);
+      setPurgePassword('');
+      setFeedback({
+        type: 'ok',
+        text:
+          lang === 'bn'
+            ? `সকল হিসাব (${fees.length}টি ফি ও ${ledger.length}টি ক্যাশবুক এন্ট্রি) সফলভাবে মুছে ফেলা হয়েছে।`
+            : `Cleared all ${fees.length} fee records and ${ledger.length} cashbook entries.`,
+      });
+    } catch (err) {
+      setPurgeError(err instanceof Error ? err.message : 'Failed to clear accounts.');
+    } finally {
+      setPurgeBusy(false);
     }
   };
 
@@ -333,8 +743,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             </h1>
             <p className="text-sm text-slate-500 dark:text-slate-400">
               {lang === 'bn'
-                ? 'শিক্ষার্থী ফি সংগ্রহ, আংশিক পেমেন্ট, PDF রসিদ ডাউনলোড, প্রিন্ট ও দৈনিক ক্যাশবুক'
-                : 'Student fee collection, PDF receipt download & print, and school cashbook.'}
+                ? 'শ্রেণিভিত্তিক শিক্ষার্থী ফি সংগ্রহ, আংশিক পেমেন্ট, PDF রসিদ ডাউনলোড, প্রিন্ট ও দৈনিক ক্যাশবুক সম্পাদনা'
+                : 'Class-wise fee collection, partial due payment, PDF receipt download & print, and cashbook editing.'}
             </p>
           </div>
 
@@ -342,7 +752,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             <button
               type="button"
               onClick={exportFinanceCsv}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium min-h-[40px]"
             >
               <Download className="w-3.5 h-3.5" />
               {t('exportCsv')}
@@ -350,11 +760,21 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium min-h-[40px]"
             >
               <Printer className="w-3.5 h-3.5" />
               {t('print')}
             </button>
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => void openPurgeModal()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/70 text-xs font-semibold min-h-[40px]"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>{lang === 'bn' ? 'সকল হিসাব মুছুন' : 'Clear All Accounts'}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -432,7 +852,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                 : 'text-slate-600 dark:text-slate-400'
             }`}
           >
-            {t('addExpense')}
+            {lang === 'bn' ? 'দৈনিক ক্যাশবুক ও আয়-ব্যয়' : t('addExpense')}
           </button>
         </div>
 
@@ -440,7 +860,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           <div className="space-y-6">
             <form
               onSubmit={handleCollectFee}
-              className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs no-print"
+              className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs no-print"
             >
               <div>
                 <label className="block mb-1 font-medium">
@@ -579,7 +999,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                 <button
                   type="submit"
                   disabled={saving || !studentId}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50 min-h-[38px]"
                 >
                   <Plus className="w-4 h-4" />
                   {saving ? '...' : t('collectFee')}
@@ -587,75 +1007,177 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               </div>
             </form>
 
+            {/* Class-wise Fee Filter & Summary Strip */}
+            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs no-print">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="font-semibold text-slate-800 dark:text-slate-200">
+                  {lang === 'bn' ? 'শ্রেণি অনুযায়ী ফি তালিকা দেখুন:' : 'Filter Fee Records by Class:'}
+                </label>
+                <select
+                  value={tableClassFilter}
+                  onChange={(e) => setTableClassFilter(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium"
+                >
+                  <option value="All">{t('allClasses')}</option>
+                  {effectiveClasses.map((cls) => (
+                    <option key={cls} value={cls}>
+                      {cls}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 sm:gap-6 font-mono tabular-nums">
+                <div>
+                  <span className="text-slate-500">{lang === 'bn' ? 'রেকর্ড:' : 'Records:'}</span>{' '}
+                  <strong>{filteredFees.length}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">{lang === 'bn' ? 'মোট প্রদেয়:' : 'Net Due:'}</span>{' '}
+                  <strong>৳{classFeeDueTotal.toLocaleString()}</strong>
+                </div>
+                <div className="text-emerald-700 dark:text-emerald-400">
+                  <span>{lang === 'bn' ? 'আদায়:' : 'Paid:'}</span>{' '}
+                  <strong>৳{classFeePaidTotal.toLocaleString()}</strong>
+                </div>
+                <div className="text-amber-700 dark:text-amber-400">
+                  <span>{lang === 'bn' ? 'বকেয়া:' : 'Balance:'}</span>{' '}
+                  <strong>৳{classFeeBalanceTotal.toLocaleString()}</strong>
+                </div>
+              </div>
+            </div>
+
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto print-card">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[780px] text-left text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                   <tr>
                     <th className="py-3 px-4 font-medium">Receipt</th>
                     <th className="py-3 px-4 font-medium">Student</th>
-                    <th className="py-3 px-4 font-medium">Fee & Period</th>
+                    <th className="py-3 px-4 font-medium">Fee &amp; Period</th>
                     <th className="py-3 px-4 font-medium text-right">Due</th>
                     <th className="py-3 px-4 font-medium text-right">Paid</th>
                     <th className="py-3 px-4 font-medium">Status</th>
                     <th className="py-3 px-4 font-medium text-right no-print">
-                      {lang === 'bn' ? 'রসিদ (PDF / প্রিন্ট)' : 'Receipt'}
+                      {lang === 'bn' ? 'রসিদ (PDF / প্রিন্ট)' : 'Receipt & Actions'}
                     </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {fees.map((f) => (
-                    <tr key={f.id}>
-                      <td className="py-3 px-4 font-mono">{f.receiptNo || '-'}</td>
-                      <td className="py-3 px-4">
-                        <p className="font-semibold">
-                          {lang === 'bn' ? f.studentNameBn : f.studentNameEn}
-                        </p>
-                        <p className="font-mono text-slate-500">
-                          {f.studentCode} · {f.className}
-                        </p>
-                      </td>
-                      <td className="py-3 px-4">
-                        {f.feeType} · {f.monthLabel}
-                        {f.subject ? ` · ${f.subject}` : ''}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums">৳{f.amountDue}</td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
-                        ৳{f.amountPaid}
-                      </td>
-                      <td className="py-3 px-4 font-semibold text-emerald-700 dark:text-emerald-400">
-                        {f.status}
-                      </td>
-                      <td className="py-3 px-4 text-right no-print">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void handleDownloadPdf(f)}
-                            disabled={downloadingPdfId === f.id}
-                            title={lang === 'bn' ? 'PDF রসিদ ডাউনলোড' : 'Download PDF Receipt'}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 text-[11px] font-medium disabled:opacity-50"
-                          >
-                            <Download className="w-3 h-3" />
-                            <span>{downloadingPdfId === f.id ? '...' : 'PDF'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setActiveReceipt(f)}
-                            title={lang === 'bn' ? 'রসিদ দেখুন ও প্রিন্ট করুন' : 'View & Print Receipt'}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
-                          >
-                            <FileText className="w-3 h-3" />
-                            <span>{lang === 'bn' ? 'প্রিন্ট' : 'Receipt'}</span>
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                  {fees.length === 0 && (
+                  {filteredFees.map((f) => {
+                    const balance = Math.max(0, (f.amountDue || 0) - (f.discount || 0) - (f.amountPaid || 0));
+                    const canEditFee = isAdmin || f.status !== 'Paid';
+                    return (
+                      <tr key={f.id}>
+                        <td className="py-3 px-4 font-mono">{f.receiptNo || '-'}</td>
+                        <td className="py-3 px-4">
+                          <p className="font-semibold">
+                            {lang === 'bn' ? f.studentNameBn : f.studentNameEn}
+                          </p>
+                          <p className="font-mono text-slate-500">
+                            {f.studentCode} · {f.className}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          {f.feeType} · {f.monthLabel}
+                          {f.subject ? ` · ${f.subject}` : ''}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">
+                          <p>৳{f.amountDue}</p>
+                          {balance > 0 && (
+                            <p className="text-[10px] text-amber-700 dark:text-amber-400">
+                              {lang === 'bn' ? `বকেয়া ৳${balance}` : `Bal ৳${balance}`}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
+                          ৳{f.amountPaid}
+                        </td>
+                        <td
+                          className={`py-3 px-4 font-semibold ${
+                            f.status === 'Paid'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : f.status === 'Partial'
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-rose-700 dark:text-rose-400'
+                          }`}
+                        >
+                          {f.status}
+                        </td>
+                        <td className="py-3 px-4 text-right no-print">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadPdf(f)}
+                              disabled={downloadingPdfId === f.id}
+                              title={lang === 'bn' ? 'PDF রসিদ ডাউনলোড' : 'Download PDF Receipt'}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 text-[11px] font-medium disabled:opacity-50"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>{downloadingPdfId === f.id ? '...' : 'PDF'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setActiveReceipt(f)}
+                              title={lang === 'bn' ? 'রসিদ দেখুন ও প্রিন্ট করুন' : 'View & Print Receipt'}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
+                            >
+                              <FileText className="w-3 h-3" />
+                              <span>{lang === 'bn' ? 'প্রিন্ট' : 'Receipt'}</span>
+                            </button>
+                            {canEditFee && (
+                              <button
+                                type="button"
+                                onClick={() => openEditFee(f)}
+                                title={lang === 'bn' ? 'বকেয়া জমা / সম্পাদনা' : 'Collect Due / Edit'}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                <span>{balance > 0 ? (lang === 'bn' ? 'বকেয়া' : 'Pay') : t('edit')}</span>
+                              </button>
+                            )}
+                            {isAdmin && (
+                              confirmDeleteFeeId === f.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => void handleDeleteFee(f)}
+                                    className="px-2 py-1 rounded-md bg-rose-700 text-white text-[11px]"
+                                  >
+                                    {lang === 'bn' ? 'হ্যাঁ' : 'Yes'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteFeeId(null)}
+                                    className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px]"
+                                  >
+                                    {t('cancel')}
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteFeeId(f.id)}
+                                  title={t('delete')}
+                                  className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredFees.length === 0 && (
                     <tr>
                       <td colSpan={7} className="py-10 text-center text-slate-500">
                         {lang === 'bn'
-                          ? 'এখনও কোনো ফি রেকর্ড যুক্ত হয়নি। উপরের ফর্ম থেকে ফি সংগ্রহ করুন।'
-                          : 'No fee records yet. Collect a fee using the form above.'}
+                          ? tableClassFilter === 'All'
+                            ? 'এখনও কোনো ফি রেকর্ড যুক্ত হয়নি। উপরের ফর্ম থেকে ফি সংগ্রহ করুন।'
+                            : `${tableClassFilter} শ্রেণির কোনো ফি রেকর্ড পাওয়া যায়নি।`
+                          : 'No fee records match the selected class filter.'}
                       </td>
                     </tr>
                   )}
@@ -667,7 +1189,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           <div className="space-y-6">
             <form
               onSubmit={handleAddLedger}
-              className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs no-print"
+              className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs no-print"
             >
               <div>
                 <label className="block mb-1 font-medium">Type</label>
@@ -728,14 +1250,17 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             </form>
 
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto print-card">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[700px] text-left text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                   <tr>
                     <th className="py-3 px-4 font-medium">Date</th>
                     <th className="py-3 px-4 font-medium">Type</th>
-                    <th className="py-3 px-4 font-medium">Category & Details</th>
+                    <th className="py-3 px-4 font-medium">Category &amp; Details</th>
                     <th className="py-3 px-4 font-medium">Account</th>
                     <th className="py-3 px-4 font-medium text-right">Amount</th>
+                    <th className="py-3 px-4 font-medium text-right no-print">
+                      {lang === 'bn' ? 'ইডিট / ডিলিট' : 'Action'}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -759,14 +1284,403 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
                         ৳{l.amount.toLocaleString()}
                       </td>
+                      <td className="py-3 px-4 text-right no-print whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditLedger(l)}
+                            title={t('edit')}
+                            className="p-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          {confirmDeleteLedgerId === l.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => void handleDeleteLedger(l)}
+                                className="px-2 py-1 rounded-md bg-rose-700 text-white text-[11px]"
+                              >
+                                {lang === 'bn' ? 'নিশ্চিত' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteLedgerId(null)}
+                                className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px]"
+                              >
+                                {t('cancel')}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteLedgerId(l.id)}
+                              title={t('delete')}
+                              className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   ))}
+                  {ledger.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-10 text-center text-slate-500">
+                        {lang === 'bn' ? 'দৈনিক ক্যাশবুকে কোনো এন্ট্রি নেই।' : 'No cashbook entries recorded yet.'}
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
           </div>
         )}
       </div>
+
+      {/* Collect Partial Payment / Edit Student Fee Modal */}
+      {editingFee && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 no-print">
+          <form
+            onSubmit={handleSaveEditFee}
+            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-950 dark:text-white">
+                  {lang === 'bn' ? 'আংশিক পেমেন্ট / ফি সম্পাদনা' : 'Collect Due / Edit Fee'}
+                </h3>
+                <p className="text-slate-500 font-mono">
+                  {editingFee.studentNameBn} · {editingFee.receiptNo || editingFee.studentCode}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingFee(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex justify-between font-mono">
+              <span>{lang === 'bn' ? 'পূর্বের পরিশোধ:' : 'Already Paid:'}</span>
+              <strong>৳{editingFee.amountPaid}</strong>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {isAdmin && (
+                <div>
+                  <label className="block mb-1 font-medium">
+                    {lang === 'bn' ? 'নির্ধারিত ফি (৳)' : 'Amount Due (৳)'}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editFeeDue}
+                    onChange={(e) => setEditFeeDue(Number(e.target.value))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'ছাড় (৳)' : 'Discount (৳)'}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editFeeDiscount}
+                  onChange={(e) => setEditFeeDiscount(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'নতুন জমা (৳)' : 'Additional Payment Now (৳)'}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editFeeAddPaid}
+                  onChange={(e) => setEditFeeAddPaid(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'পেমেন্ট মাধ্যম' : 'Payment Method'}
+                </label>
+                <select
+                  value={editFeeMethod}
+                  onChange={(e) => setEditFeeMethod(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="Cash">Cash</option>
+                  <option value="Bank">Bank / Mobile Banking</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingFee(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-medium"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+              >
+                {saving ? '...' : t('save')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Daily Cashbook Entry Modal */}
+      {editingLedger && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 no-print">
+          <form
+            onSubmit={handleSaveEditLedger}
+            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-950 dark:text-white">
+                {lang === 'bn' ? 'ক্যাশবুক এন্ট্রি ইডিট করুন' : 'Edit Cashbook Entry'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingLedger(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block mb-1 font-medium">Type</label>
+                <select
+                  value={editLedgerType}
+                  onChange={(e) => setEditLedgerType(e.target.value as 'Income' | 'Expense')}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="Income">Income</option>
+                  <option value="Expense">Expense</option>
+                </select>
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">Account</label>
+                <select
+                  value={editLedgerAccount}
+                  onChange={(e) => setEditLedgerAccount(e.target.value as 'Cash' | 'Bank')}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="Cash">Cash</option>
+                  <option value="Bank">Bank</option>
+                </select>
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">Date</label>
+                <input
+                  type="date"
+                  required
+                  value={editLedgerDate}
+                  onChange={(e) => setEditLedgerDate(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">Amount (৳)</label>
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={editLedgerAmount}
+                  onChange={(e) => setEditLedgerAmount(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block mb-1 font-medium">Category</label>
+                <input
+                  required
+                  value={editLedgerCategory}
+                  onChange={(e) => setEditLedgerCategory(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block mb-1 font-medium">Description</label>
+                <input
+                  required
+                  value={editLedgerDescription}
+                  onChange={(e) => setEditLedgerDescription(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block mb-1 font-medium">Reference No</label>
+                <input
+                  value={editLedgerRef}
+                  onChange={(e) => setEditLedgerRef(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingLedger(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-medium"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+              >
+                {saving ? '...' : t('save')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Super Admin Password-Protected Clear All Accounts Modal */}
+      {purgeModalOpen && isSuperAdmin && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4 no-print">
+          <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900 p-6 space-y-4 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-rose-700 dark:text-rose-400">
+                <ShieldAlert className="w-5 h-5" />
+                <h3 className="text-sm font-bold">
+                  {lang === 'bn'
+                    ? 'Super Admin — সকল হিসাব মুছুন'
+                    : 'Super Admin — Clear All Accounts'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPurgeModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-200 leading-relaxed">
+              {lang === 'bn'
+                ? `সতর্কতা: এটি ${fees.length}টি শিক্ষার্থী ফি রেকর্ড এবং ${ledger.length}টি দৈনিক ক্যাশবুক এন্ট্রি স্থায়ীভাবে মুছে ফেলবে।`
+                : `Warning: This will permanently delete all ${fees.length} student fee records and ${ledger.length} daily cashbook entries.`}
+            </div>
+
+            {purgePwdStatus.loading ? (
+              <p className="py-4 text-center text-slate-500">Checking security status...</p>
+            ) : !purgePwdStatus.configured ? (
+              <form onSubmit={handleSetupPurgePassword} className="space-y-3">
+                <p className="text-slate-600 dark:text-slate-300 flex items-center gap-1.5 font-medium">
+                  <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>
+                    {lang === 'bn'
+                      ? 'প্রথমবার ব্যবহারের জন্য Super Admin হিসাব মোছার পাসওয়ার্ড নির্ধারণ করুন:'
+                      : 'Set your Super Admin finance purge password for the first time:'}
+                  </span>
+                </p>
+                <div>
+                  <label className="block mb-1 font-medium">
+                    {lang === 'bn' ? 'নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)' : 'New Password (min 6 chars)'}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={setupNewPwd}
+                    onChange={(e) => setSetupNewPwd(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">
+                    {lang === 'bn' ? 'পাসওয়ার্ড নিশ্চিত করুন' : 'Confirm Password'}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={setupConfirmPwd}
+                    onChange={(e) => setSetupConfirmPwd(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                </div>
+                {purgeError && <p className="text-rose-600 font-medium">{purgeError}</p>}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setPurgeModalOpen(false)}
+                    className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700"
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={purgeBusy}
+                    className="px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    {purgeBusy ? '...' : lang === 'bn' ? 'পাসওয়ার্ড সংরক্ষণ করুন' : 'Save Password'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleConfirmPurgeAll} className="space-y-3">
+                <div>
+                  <label className="block mb-1 font-medium">
+                    {lang === 'bn'
+                      ? 'Super Admin হিসাব মোছার পাসওয়ার্ড দিন'
+                      : 'Enter Super Admin Finance Password'}
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={purgePassword}
+                    onChange={(e) => setPurgePassword(e.target.value)}
+                    placeholder="••••••"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                </div>
+                {purgeError && <p className="text-rose-600 font-medium">{purgeError}</p>}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setPurgeModalOpen(false)}
+                    className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700"
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={purgeBusy}
+                    className="px-4 py-2 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-600 disabled:opacity-50"
+                  >
+                    {purgeBusy
+                      ? '...'
+                      : lang === 'bn'
+                        ? 'সকল হিসাব মুছে ফেলুন'
+                        : 'Confirm Clear All Accounts'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Printable & Downloadable Official Fee Receipt Modal */}
       {activeReceipt && (

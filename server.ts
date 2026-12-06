@@ -17,6 +17,7 @@ const RUNTIME_DIR = path.resolve(__dirname, '.runtime-data');
 const LIBRARY_PDF_DIR = path.join(RUNTIME_DIR, 'library-pdfs');
 const INTEGRATIONS_FILE = path.join(RUNTIME_DIR, 'integrations.enc');
 const PORTAL_CREDS_FILE = path.join(RUNTIME_DIR, 'portal-credentials.enc');
+const SUPER_ADMIN_FINANCE_FILE = path.join(RUNTIME_DIR, 'super-admin-finance.enc');
 const PORTAL_SNAPSHOT_FILE = path.join(RUNTIME_DIR, 'portal-snapshot.json');
 const PORTAL_PENDING_FILE = path.join(RUNTIME_DIR, 'portal-pending.json');
 const FIREBASE_OVERRIDE_FILE = path.join(RUNTIME_DIR, 'firebase-config.json');
@@ -161,6 +162,23 @@ function maskSecret(val?: string): string {
   if (!val) return '';
   if (val.length <= 4) return '••••';
   return `••••${val.slice(-4)}`;
+}
+
+function normalizeWhatsappDigits(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let digits = raw.replace(/[^0-9]/g, '');
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith('01')) {
+    digits = `880${digits.slice(1)}`;
+  } else if (digits.length === 10 && digits.startsWith('1')) {
+    digits = `880${digits}`;
+  }
+  if (digits.length < 8 || digits.length > 15) {
+    return '';
+  }
+  return digits;
 }
 
 async function verifyAuthenticatedUser(req: Request): Promise<{
@@ -402,6 +420,49 @@ async function verifyPortalPassword(
   } catch {
     return false;
   }
+}
+
+interface FinancePasswordRecord {
+  salt: string;
+  passwordHash: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+function readSuperAdminFinanceRecord(): FinancePasswordRecord | null {
+  try {
+    if (!fs.existsSync(SUPER_ADMIN_FINANCE_FILE)) return null;
+    const raw = fs.readFileSync(SUPER_ADMIN_FINANCE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { iv: string; tag: string; data: string };
+    const key = getCachedEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(parsed.data, 'hex')),
+      decipher.final(),
+    ]).toString('utf8');
+    const record = JSON.parse(decrypted) as FinancePasswordRecord;
+    return record?.salt && record?.passwordHash ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSuperAdminFinanceRecord(rec: FinancePasswordRecord): void {
+  const key = getCachedEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(rec), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  atomicWriteFileSync(
+    SUPER_ADMIN_FINANCE_FILE,
+    JSON.stringify({
+      iv: iv.toString('hex'),
+      tag: tag.toString('hex'),
+      data: encrypted.toString('hex'),
+    }),
+    0o600
+  );
 }
 
 function signPortalSession(payload: Omit<PortalSessionPayload, 'exp'>): string {
@@ -726,14 +787,14 @@ async function startServer(): Promise<void> {
     const eff = getEffectiveIntegrations();
     const token = eff.whatsappCloudToken;
     const phoneNumberId = eff.whatsappPhoneNumberId;
-    const rawTo = typeof req.body?.to === 'string' ? req.body.to.replace(/[^0-9]/g, '') : '';
+    const normalizedTo = normalizeWhatsappDigits(req.body?.to);
     const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1000) : '';
 
-    if (!rawTo || rawTo.length < 8 || rawTo.length > 15 || !message) {
+    if (!normalizedTo || !message) {
       res.status(400).json({
         dispatched: false,
         status: 'Failed',
-        errorReason: 'Invalid phone number or empty message.',
+        errorReason: 'Invalid phone number (use full mobile number e.g. +88017XXXXXXXX) or empty message.',
       });
       return;
     }
@@ -742,6 +803,7 @@ async function startServer(): Promise<void> {
       res.json({
         dispatched: false,
         status: 'Pending',
+        normalizedTo,
         errorReason:
           'Meta WhatsApp Cloud API credentials not configured; queued in delivery log.',
       });
@@ -759,7 +821,7 @@ async function startServer(): Promise<void> {
           },
           body: JSON.stringify({
             messaging_product: 'whatsapp',
-            to: rawTo,
+            to: normalizedTo,
             type: 'text',
             text: { body: message },
           }),
@@ -775,6 +837,7 @@ async function startServer(): Promise<void> {
         res.json({
           dispatched: false,
           status: 'Failed',
+          normalizedTo,
           errorReason: data.error?.message || `WhatsApp API HTTP ${response.status}`,
         });
         return;
@@ -783,15 +846,132 @@ async function startServer(): Promise<void> {
       res.json({
         dispatched: true,
         status: 'Sent',
+        normalizedTo,
         messageId: data.messages?.[0]?.id || '',
       });
     } catch (err) {
       res.json({
         dispatched: false,
         status: 'Failed',
+        normalizedTo,
         errorReason: err instanceof Error ? err.message : 'Network failure contacting WhatsApp API',
       });
     }
+  });
+
+  // Super Admin: Finance Account Purge Password Status / Setup / Verification
+  app.get('/api/admin/finance-password/status', async (req: Request, res: Response) => {
+    const admin = await verifySuperAdmin(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Super Admin authorization required.' });
+      return;
+    }
+    const envPass = process.env.SUPER_ADMIN_FINANCE_PASSWORD?.trim();
+    if (envPass) {
+      res.json({ configured: true, source: 'env' });
+      return;
+    }
+    const stored = readSuperAdminFinanceRecord();
+    if (stored) {
+      res.json({ configured: true, source: 'stored', updatedAt: stored.updatedAt });
+      return;
+    }
+    res.json({ configured: false, source: 'unset' });
+  });
+
+  app.post('/api/admin/finance-password/setup', async (req: Request, res: Response) => {
+    const admin = await verifySuperAdmin(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Super Admin authorization required.' });
+      return;
+    }
+    if (process.env.SUPER_ADMIN_FINANCE_PASSWORD?.trim()) {
+      res.status(400).json({ error: 'Finance password is managed by server environment variable.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword.trim() : '';
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword.trim() : '';
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+
+    const existing = readSuperAdminFinanceRecord();
+    const rateKey = `finsetup:${admin.uid}:${req.ip || 'local'}`;
+    if (existing) {
+      if (isLoginRateLimited(rateKey)) {
+        res.status(429).json({ error: 'Too many attempts. Please wait 10 minutes.' });
+        return;
+      }
+      if (!currentPassword || !(await verifyPortalPassword(currentPassword, existing.salt, existing.passwordHash))) {
+        recordFailedLoginAttempt(rateKey);
+        res.status(401).json({ error: 'Current finance password is incorrect.' });
+        return;
+      }
+      clearFailedLoginAttempts(rateKey);
+    }
+
+    const { salt, hash } = await hashPortalPassword(newPassword);
+    writeSuperAdminFinanceRecord({
+      salt,
+      passwordHash: hash,
+      updatedAt: new Date().toISOString(),
+      updatedBy: admin.email,
+    });
+    res.json({ ok: true, configured: true, source: 'stored' });
+  });
+
+  app.post('/api/admin/finance-password/verify', async (req: Request, res: Response) => {
+    const admin = await verifySuperAdmin(req);
+    if (!admin) {
+      res.status(403).json({ error: 'Super Admin authorization required.' });
+      return;
+    }
+    const rateKey = `finverify:${admin.uid}:${req.ip || 'local'}`;
+    if (isLoginRateLimited(rateKey)) {
+      res.status(429).json({ error: 'Too many failed password attempts. Please wait 10 minutes.' });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (!password) {
+      res.status(400).json({ error: 'Password is required.' });
+      return;
+    }
+
+    const envPass = process.env.SUPER_ADMIN_FINANCE_PASSWORD?.trim();
+    if (envPass) {
+      const a = crypto.createHash('sha256').update(password).digest();
+      const b = crypto.createHash('sha256').update(envPass).digest();
+      if (!crypto.timingSafeEqual(a, b)) {
+        recordFailedLoginAttempt(rateKey);
+        res.status(401).json({ error: 'Incorrect Super Admin finance password.' });
+        return;
+      }
+      clearFailedLoginAttempts(rateKey);
+      res.json({ ok: true, verified: true });
+      return;
+    }
+
+    const stored = readSuperAdminFinanceRecord();
+    if (!stored) {
+      res.status(400).json({
+        error: 'Super Admin finance password is not configured yet.',
+        code: 'UNCONFIGURED',
+      });
+      return;
+    }
+
+    const valid = await verifyPortalPassword(password, stored.salt, stored.passwordHash);
+    if (!valid) {
+      recordFailedLoginAttempt(rateKey);
+      res.status(401).json({ error: 'Incorrect Super Admin finance password.' });
+      return;
+    }
+    clearFailedLoginAttempts(rateKey);
+    res.json({ ok: true, verified: true });
   });
 
   // Staff/Admin: Manage Student/Teacher/Staff Portal Login Credentials (salted scrypt hashed on server)
@@ -1237,8 +1417,8 @@ async function startServer(): Promise<void> {
     let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
     if (sendWhatsapp && recipientPhone) {
       const eff = getEffectiveIntegrations();
-      const digits = recipientPhone.replace(/[^0-9]/g, '');
-      if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits.length >= 8) {
+      const digits = normalizeWhatsappDigits(recipientPhone);
+      if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits) {
         try {
           const waResp = await fetch(
             `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,

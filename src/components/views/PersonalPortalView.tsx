@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
-  Printer,
   ClipboardCheck,
   Send,
   Mail,
@@ -13,6 +12,7 @@ import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
+import { StandardIdCard } from '../StandardIdCard';
 import type {
   AttendanceEvent,
   DailyEvaluation,
@@ -257,51 +257,38 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Left Column: Teacher/Staff QR ID Card */}
-            <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 print-card">
-              <div className="flex items-center justify-between no-print">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-400">
-                  <QrCode className="w-4 h-4" />
-                  {t('teacherQrCard')}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700"
-                >
-                  <Printer className="w-4 h-4" />
-                </button>
+            {/* Left Column: Teacher/Staff CR80 QR ID Card */}
+            <div className="lg:col-span-1 p-4 sm:p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 print:border-0 print:p-0 print:col-span-3">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-400 no-print">
+                <QrCode className="w-4 h-4" />
+                <span>{t('teacherQrCard')}</span>
               </div>
-
-              <div className="space-y-1">
-                <h2 className="text-base font-bold text-slate-950 dark:text-white">
-                  {lang === 'bn' ? primaryTeacher.nameBn : primaryTeacher.nameEn}
-                </h2>
-                <p className="text-xs text-emerald-800 dark:text-emerald-400 font-medium">
-                  {lang === 'bn' ? primaryTeacher.designationBn : primaryTeacher.designationEn}
-                </p>
-                <p className="text-xs font-mono text-slate-500">
-                  {primaryTeacher.teacherCode} · {primaryTeacher.subject}
-                </p>
-              </div>
-
-              {qrDataUrl ? (
-                <div className="pt-2 flex flex-col items-center">
-                  <img src={qrDataUrl} alt="Staff QR ID" className="w-48 h-48 rounded-xl border border-slate-200 p-2 bg-white" />
-                  <p className="text-[11px] font-mono text-slate-500 mt-2">{token?.token}</p>
-                  <p className="text-[11px] text-slate-500">{settings.nameEn}</p>
-                </div>
-              ) : (
-                <p className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-200 dark:border-slate-700 rounded-lg">
-                  {lang === 'bn'
-                    ? 'QR কার্ড এখনও ইস্যু হয়নি।'
-                    : 'QR ID token pending issuance.'}
-                </p>
-              )}
+              <StandardIdCard
+                lang={lang}
+                settings={settings}
+                compact
+                person={{
+                  category: primaryTeacher.roleType === 'staff' ? 'staff' : 'teacher',
+                  code: primaryTeacher.teacherCode,
+                  nameBn: primaryTeacher.nameBn,
+                  nameEn: primaryTeacher.nameEn,
+                  photoUrl: primaryTeacher.photoUrl,
+                  subtitleBn: primaryTeacher.designationBn || primaryTeacher.designationEn,
+                  subtitleEn: primaryTeacher.designationEn || primaryTeacher.designationBn,
+                  detailLine: primaryTeacher.subject,
+                  bloodGroup: primaryTeacher.bloodGroup,
+                  dob: primaryTeacher.dob,
+                  joiningOrAdmissionDate: primaryTeacher.joiningDate,
+                  phone: primaryTeacher.phone,
+                  address: primaryTeacher.address,
+                  qrToken: token?.token,
+                }}
+                qrDataUrl={qrDataUrl}
+              />
             </div>
 
             {/* Right 2 Columns: Biodata + Daily Eval History + Messaging */}
-            <div className="lg:col-span-2 space-y-6">
+            <div className="lg:col-span-2 space-y-6 no-print-during-cr80">
               <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
                 <h3 className="text-sm font-semibold flex items-center gap-2">
                   <UserCheck className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
@@ -374,29 +361,36 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 print-card">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold">{lang === 'bn' ? primaryStudent.nameBn : primaryStudent.nameEn}</h2>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 no-print"
-              >
-                <Printer className="w-4 h-4" />
-              </button>
+          <div className="p-4 sm:p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 print:border-0 print:p-0 print:col-span-3">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-400 no-print">
+              <QrCode className="w-4 h-4" />
+              <span>{t('idCard')}</span>
             </div>
-            <p className="text-xs font-mono text-slate-500">
-              {primaryStudent.studentCode} · {primaryStudent.className}-{primaryStudent.section} · Roll {primaryStudent.roll}
-            </p>
-            {qrDataUrl && (
-              <div className="pt-2 flex flex-col items-center">
-                <img src={qrDataUrl} alt="QR ID" className="w-48 h-48 rounded-xl border border-slate-200 p-2 bg-white" />
-                <p className="text-[11px] text-slate-500 mt-1">{settings.nameEn}</p>
-              </div>
-            )}
+            <StandardIdCard
+              lang={lang}
+              settings={settings}
+              compact
+              person={{
+                category: 'student',
+                code: primaryStudent.studentCode,
+                nameBn: primaryStudent.nameBn,
+                nameEn: primaryStudent.nameEn,
+                photoUrl: primaryStudent.photoUrl,
+                subtitleBn: `${primaryStudent.className}-${primaryStudent.section} · রোল ${primaryStudent.roll}`,
+                subtitleEn: `${primaryStudent.className}-${primaryStudent.section} · Roll ${primaryStudent.roll}`,
+                bloodGroup: primaryStudent.bloodGroup,
+                dob: primaryStudent.dob,
+                joiningOrAdmissionDate: primaryStudent.admissionDate,
+                phone: primaryStudent.guardianPhone || primaryStudent.guardianWhatsapp,
+                address: primaryStudent.address,
+                academicYear: primaryStudent.academicYear,
+                qrToken: token?.token,
+              }}
+              qrDataUrl={qrDataUrl}
+            />
           </div>
 
-          <div className="lg:col-span-2 space-y-6">
+          <div className="lg:col-span-2 space-y-6 no-print-during-cr80">
             <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
               <h3 className="text-sm font-semibold">
                 {lang === 'bn' ? 'দৈনিক বিষয়ভিত্তিক মূল্যায়ন' : 'Daily Subject Evaluations'}
@@ -557,7 +551,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
       </div>
 
       {/* Notices */}
-      <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+      <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs no-print-during-cr80">
         <h3 className="text-sm font-semibold">{lang === 'bn' ? 'সর্বশেষ নোটিশ' : 'Notices'}</h3>
         {notices.slice(0, 5).map((n) => (
           <div key={n.id} className="py-2 border-b border-slate-100 dark:border-slate-800 last:border-0">

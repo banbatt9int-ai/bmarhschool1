@@ -4,10 +4,8 @@ import {
   Search,
   Download,
   QrCode,
-  Printer,
   Edit3,
   Trash2,
-  RefreshCw,
   X,
   Eye,
 } from 'lucide-react';
@@ -17,6 +15,9 @@ import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebas
 import { useT } from '../../i18n/translations';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
+import { StandardIdCard } from '../StandardIdCard';
+import { downloadIdCardA4SheetPdf } from '../../lib/idCardPdf';
+import { isValidWhatsappPhone, pickValidPhone } from '../../lib/phone';
 import type {
   AttendanceEvent,
   DailyEvaluation,
@@ -63,6 +64,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const [profileTab, setProfileTab] = useState<'info' | 'attendance' | 'eval' | 'marks' | 'fees' | 'idcard'>('info');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [saving, setSaving] = useState(false);
+  const [exportingBatchCards, setExportingBatchCards] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const [form, setForm] = useState({
@@ -139,8 +141,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       address: '',
       guardianName: '',
       guardianRelation: 'Father',
-      guardianPhone: '+8801',
-      guardianWhatsapp: '+8801',
+      guardianPhone: '',
+      guardianWhatsapp: '',
       guardianOptIn: true,
       birthRegNo: '',
       portalUserId: code,
@@ -155,6 +157,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const openEdit = (stu: StudentPrivateRecord) => {
     setEditing(stu);
     setFormError(null);
+    const cleanPhone = stu.guardianPhone === '+8801' ? '' : stu.guardianPhone;
+    const cleanWhatsapp = pickValidPhone(stu.guardianWhatsapp) || (stu.guardianWhatsapp === '+8801' ? '' : stu.guardianWhatsapp || '');
     setForm({
       studentCode: stu.studentCode,
       admissionNo: stu.admissionNo,
@@ -170,8 +174,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       address: stu.address || '',
       guardianName: stu.guardianName,
       guardianRelation: stu.guardianRelation || 'Father',
-      guardianPhone: stu.guardianPhone,
-      guardianWhatsapp: stu.guardianWhatsapp || stu.guardianPhone,
+      guardianPhone: cleanPhone,
+      guardianWhatsapp: cleanWhatsapp,
       guardianOptIn: stu.guardianOptIn,
       birthRegNo: stu.birthRegNo || '',
       portalUserId: stu.portalUserId || stu.studentCode,
@@ -189,6 +193,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
     const trimmedPortalUserId = (form.portalUserId.trim() || form.studentCode.trim()).slice(0, 80);
     const trimmedPassword = form.portalPassword.trim();
+    if (!isValidWhatsappPhone(form.guardianPhone)) {
+      setFormError(
+        lang === 'bn'
+          ? 'সঠিক অভিভাবকের মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX বা +88017XXXXXXXX)।'
+          : 'Please enter a valid full guardian mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX).'
+      );
+      return;
+    }
     if (!editing && (!trimmedPortalUserId || trimmedPassword.length < 6)) {
       setFormError(
         lang === 'bn'
@@ -266,8 +278,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         academicYear: form.academicYear.trim().slice(0, 20),
         guardianName: form.guardianName.trim().slice(0, 160),
         guardianRelation: form.guardianRelation.trim().slice(0, 60),
-        guardianPhone: form.guardianPhone.trim().slice(0, 40),
-        guardianWhatsapp: (form.guardianWhatsapp || form.guardianPhone).trim().slice(0, 40),
+        guardianPhone: (pickValidPhone(form.guardianPhone) || form.guardianPhone.trim()).slice(0, 40),
+        guardianWhatsapp: pickValidPhone(form.guardianWhatsapp, form.guardianPhone).slice(0, 40),
         guardianOptIn: form.guardianOptIn,
         birthRegNo: form.birthRegNo.trim().slice(0, 80),
         portalUserId: trimmedPortalUserId,
@@ -424,6 +436,41 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleBatchIdCardsPdf = async () => {
+    if (filtered.length === 0) return;
+    setExportingBatchCards(true);
+    try {
+      const list = filtered.map((stu) => {
+        const tok = qrTokens.find((q) => q.studentId === stu.id && q.active);
+        return {
+          category: 'student' as const,
+          code: stu.studentCode,
+          nameBn: stu.nameBn,
+          nameEn: stu.nameEn,
+          photoUrl: stu.photoUrl,
+          subtitleBn: `${stu.className}-${stu.section} · রোল ${stu.roll}`,
+          subtitleEn: `${stu.className}-${stu.section} · Roll ${stu.roll}`,
+          bloodGroup: stu.bloodGroup,
+          dob: stu.dob,
+          joiningOrAdmissionDate: stu.admissionDate,
+          phone: stu.guardianPhone || stu.guardianWhatsapp,
+          address: stu.address,
+          academicYear: stu.academicYear,
+          qrToken: tok?.token,
+        };
+      });
+      await downloadIdCardA4SheetPdf(
+        list,
+        settings,
+        lang,
+        'portrait',
+        `Student_ID_Cards_CR80_${classFilter === 'All' ? 'All' : classFilter}`
+      );
+    } finally {
+      setExportingBatchCards(false);
+    }
+  };
+
   const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
 
   return (
@@ -442,6 +489,19 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleBatchIdCardsPdf}
+            disabled={exportingBatchCards || filtered.length === 0}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 text-xs font-medium hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-50 whitespace-nowrap"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            {exportingBatchCards
+              ? '...'
+              : lang === 'bn'
+                ? 'আইডি কার্ড PDF শিট (CR80)'
+                : 'ID Card Sheet PDF (CR80)'}
+          </button>
           <button
             type="button"
             onClick={exportCsv}
@@ -709,11 +769,27 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block mb-1 font-medium">Guardian Phone / WhatsApp</label>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'অভিভাবকের মোবাইল' : 'Guardian Phone'}
+                </label>
                 <input
                   required
+                  type="tel"
                   value={form.guardianPhone}
                   onChange={(e) => setForm({ ...form, guardianPhone: e.target.value })}
+                  placeholder="+88017XXXXXXXX"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'WhatsApp নম্বর (ঐচ্ছিক)' : 'WhatsApp Number (Optional)'}
+                </label>
+                <input
+                  type="tel"
+                  value={form.guardianWhatsapp}
+                  onChange={(e) => setForm({ ...form, guardianWhatsapp: e.target.value })}
+                  placeholder={form.guardianPhone || '+88017XXXXXXXX'}
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>
@@ -816,8 +892,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       {/* Detailed Student Profile & Printable QR ID Card / Exam Marksheet Modal */}
       {selectedStudent && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="max-w-4xl w-full max-h-[92vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 print:static print:bg-transparent print:p-0 print:block">
+          <div className="max-w-4xl w-full max-h-[92vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5 print:max-w-none print:max-h-none print:overflow-visible print:border-0 print:p-0 print:bg-white">
             <div className="flex items-start justify-between gap-4 no-print">
               <div>
                 <h2 className="text-lg font-bold text-slate-950 dark:text-white">
@@ -864,86 +940,29 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             </div>
 
             {profileTab === 'idcard' && (
-              <div className="space-y-4">
-                <div className="max-w-md mx-auto rounded-2xl border border-slate-300 dark:border-slate-700 bg-white text-slate-900 p-6 space-y-4 print-card">
-                  <div className="flex items-center gap-3 border-b border-slate-200 pb-3">
-                    {settings.logoUrl && (
-                      <img
-                        src={settings.logoUrl}
-                        alt={settings.nameEn}
-                        referrerPolicy="no-referrer"
-                        className="w-10 h-10 rounded-lg object-cover"
-                      />
-                    )}
-                    <div>
-                      <p className="text-xs font-bold text-emerald-950">{settings.nameBn}</p>
-                      <p className="text-[11px] text-slate-500">{settings.nameEn}</p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-4">
-                    <div className="w-20 h-24 rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center font-bold text-emerald-900">
-                      {selectedStudent.photoUrl ? (
-                        <img
-                          src={selectedStudent.photoUrl}
-                          alt={selectedStudent.nameEn}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        selectedStudent.nameEn.slice(0, 2)
-                      )}
-                    </div>
-                    <div className="text-xs space-y-1">
-                      <p className="text-sm font-bold text-slate-950">{selectedStudent.nameBn}</p>
-                      <p className="text-slate-700 font-medium">{selectedStudent.nameEn}</p>
-                      <p className="font-mono text-slate-600">{selectedStudent.studentCode}</p>
-                      <p className="text-slate-700">
-                        {selectedStudent.className}-{selectedStudent.section} · Roll {selectedStudent.roll}
-                      </p>
-                      {selectedStudent.bloodGroup && (
-                        <p className="text-rose-700 font-semibold">Blood: {selectedStudent.bloodGroup}</p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="pt-4 border-t border-slate-200 flex flex-col items-center text-center gap-3">
-                    {qrDataUrl && (
-                      <div className="p-2.5 rounded-xl border border-slate-200 bg-white">
-                        <img src={qrDataUrl} alt="Student QR Code" className="w-44 h-44" />
-                      </div>
-                    )}
-                    <div className="text-[11px] text-slate-500 space-y-0.5">
-                      <p className="font-semibold text-slate-700">
-                        Academic Year: {selectedStudent.academicYear}
-                      </p>
-                      <p className="font-mono text-[10px]">
-                        Token: {activeToken?.token || 'Pending'}
-                      </p>
-                      <p className="text-[10px]">No PII encoded inside QR</p>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex justify-center gap-3 no-print">
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800"
-                  >
-                    <Printer className="w-4 h-4" />
-                    {t('print')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleRegenerateQr(selectedStudent)}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                    {t('regenerateQr')}
-                  </button>
-                </div>
-              </div>
+              <StandardIdCard
+                lang={lang}
+                settings={settings}
+                person={{
+                  category: 'student',
+                  code: selectedStudent.studentCode,
+                  nameBn: selectedStudent.nameBn,
+                  nameEn: selectedStudent.nameEn,
+                  photoUrl: selectedStudent.photoUrl,
+                  subtitleBn: `${selectedStudent.className}-${selectedStudent.section} · রোল ${selectedStudent.roll}`,
+                  subtitleEn: `${selectedStudent.className}-${selectedStudent.section} · Roll ${selectedStudent.roll}`,
+                  bloodGroup: selectedStudent.bloodGroup,
+                  dob: selectedStudent.dob,
+                  joiningOrAdmissionDate: selectedStudent.admissionDate,
+                  phone: selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp,
+                  address: selectedStudent.address,
+                  academicYear: selectedStudent.academicYear,
+                  qrToken: activeToken?.token,
+                }}
+                qrDataUrl={qrDataUrl}
+                onRegenerateQr={() => handleRegenerateQr(selectedStudent)}
+                qrActionLabel={t('regenerateQr')}
+              />
             )}
 
             {profileTab === 'info' && (

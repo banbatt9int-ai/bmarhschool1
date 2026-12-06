@@ -3,6 +3,7 @@ import { CheckCircle2, Clock, Save, AlertTriangle } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
+import { pickValidPhone } from '../../lib/phone';
 import { useT } from '../../i18n/translations';
 import type {
   DailyEvaluation,
@@ -276,12 +277,13 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           const notifRef = doc(db, 'notification_queue', eventId);
           const notifSnap = await getDoc(notifRef).catch(() => null);
           if (!notifSnap || !notifSnap.exists()) {
+            const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
             const messageBn = `আপনার সন্তান ${stu.nameBn}, ${date}-এ ${subject} বিষয়ের বাড়ির কাজ সম্পন্ন করেনি। শিক্ষক: ${user.displayName}। বিস্তারিত দেখতে অ্যাপ খুলুন।`;
             const messageEn = `Your child ${stu.nameEn} did not complete ${subject} homework on ${date}. Teacher: ${user.displayName}.`;
             batch.set(notifRef, {
               eventId,
               recipientName: stu.guardianName || 'Guardian',
-              recipientPhone: stu.guardianWhatsapp || stu.guardianPhone || '',
+              recipientPhone: targetPhone,
               studentId: stu.id,
               channel: 'WhatsApp',
               templateType: 'Daily_Evaluation',
@@ -317,7 +319,8 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         if (idToken) {
           for (const stu of classStudents) {
             const row = getRow(stu.id);
-            if (stu.guardianOptIn && row.homeworkStatus === 'Incomplete') {
+            const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
+            if (stu.guardianOptIn && row.homeworkStatus === 'Incomplete' && targetPhone) {
               const messageBn = `আপনার সন্তান ${stu.nameBn}, ${date}-এ ${subject} বিষয়ের বাড়ির কাজ সম্পন্ন করেনি। শিক্ষক: ${user.displayName}।`;
               void fetch('/api/whatsapp/dispatch', {
                 method: 'POST',
@@ -326,7 +329,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                   Authorization: `Bearer ${idToken}`,
                 },
                 body: JSON.stringify({
-                  to: stu.guardianWhatsapp || stu.guardianPhone,
+                  to: targetPhone,
                   message: messageBn,
                 }),
               });

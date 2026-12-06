@@ -62,6 +62,8 @@ export interface SchoolSettings {
   cloudinaryCloudName?: string;
   cloudinaryUploadPreset?: string;
   whatsappEnabled: boolean;
+  headTeacherPhone?: string;
+  staffAlertPhones?: string;
   updatedBy?: string;
   updatedAt?: unknown;
 }

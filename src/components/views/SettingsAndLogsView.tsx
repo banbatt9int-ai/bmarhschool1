@@ -11,6 +11,10 @@ import {
   RotateCcw,
   Trash2,
   Link2,
+  MessageCircle,
+  ExternalLink,
+  Send,
+  X,
 } from 'lucide-react';
 import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
@@ -25,6 +29,11 @@ import {
 } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
+import {
+  formatWhatsappNumber,
+  isValidWhatsappPhone,
+  normalizeWhatsappDigits,
+} from '../../lib/phone';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
   type AuditLog,
@@ -73,6 +82,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   const isAdmin = isSuperAdmin || user.role === 'school_admin';
   const [confirmClearWhatsapp, setConfirmClearWhatsapp] = useState(false);
   const [confirmClearAudit, setConfirmClearAudit] = useState(false);
+  const [confirmDeleteUserUid, setConfirmDeleteUserUid] = useState<string | null>(null);
+  const [waComposeItem, setWaComposeItem] = useState<NotificationQueueItem | null>(null);
+  const [waComposePhone, setWaComposePhone] = useState('');
+  const [waComposeMsg, setWaComposeMsg] = useState('');
+  const [waSending, setWaSending] = useState(false);
+  const [waFeedback, setWaFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [subTab, setSubTab] = useState<
     'general' | 'integrations' | 'firebase' | 'whatsapp' | 'roles' | 'audit'
@@ -201,6 +216,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         cloudinaryCloudName: (form.cloudinaryCloudName || '').trim(),
         cloudinaryUploadPreset: (form.cloudinaryUploadPreset || '').trim(),
         whatsappEnabled: Boolean(form.whatsappEnabled),
+        headTeacherPhone: (form.headTeacherPhone || '').trim().slice(0, 40),
+        staffAlertPhones: (form.staffAlertPhones || '').trim().slice(0, 300),
         updatedBy: user.uid,
         updatedAt: now,
       });
@@ -297,6 +314,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         cloudinaryCloudName: publicCloudName,
         cloudinaryUploadPreset: integForm.cloudinaryUploadPreset.trim(),
         whatsappEnabled: Boolean(form.whatsappEnabled),
+        headTeacherPhone: (form.headTeacherPhone || '').trim().slice(0, 40),
+        staffAlertPhones: (form.staffAlertPhones || '').trim().slice(0, 300),
         updatedBy: user.uid,
         updatedAt: now,
       });
@@ -635,6 +654,71 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
   };
 
+  const handleDeleteUser = async (targetUser: UserAccount) => {
+    if (!isAdmin) return;
+    if (targetUser.email === BOOTSTRAP_ADMIN_EMAIL || targetUser.uid === user.uid) return;
+    if (targetUser.role === 'super_admin' && !isSuperAdmin) return;
+
+    setSaving(true);
+    try {
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+
+      students.forEach((stu) => {
+        if (
+          stu.id === targetUser.linkedStudentId ||
+          stu.ownerUid === targetUser.uid ||
+          stu.parentUid === targetUser.uid
+        ) {
+          const patch: Record<string, unknown> = { updatedAt: now };
+          if (stu.ownerUid === targetUser.uid) patch.ownerUid = '';
+          if (stu.parentUid === targetUser.uid) patch.parentUid = '';
+          batch.update(doc(db, 'students', stu.id), patch);
+        }
+      });
+
+      teachers.forEach((tch) => {
+        if (tch.id === targetUser.linkedTeacherId || tch.ownerUid === targetUser.uid) {
+          batch.update(doc(db, 'teachers', tch.id), { ownerUid: '', updatedAt: now });
+        }
+      });
+
+      if (isSuperAdmin) {
+        const adminSnap = await getDoc(doc(db, 'admins', targetUser.uid)).catch(() => null);
+        if (adminSnap?.exists()) {
+          batch.delete(doc(db, 'admins', targetUser.uid));
+        }
+      }
+
+      batch.delete(doc(db, 'users', targetUser.uid));
+
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'DELETE_USER',
+        module: 'users',
+        targetId: targetUser.uid,
+        summary: `Deleted user ${targetUser.email} (${targetUser.role})`.slice(0, 500),
+        actorUid: user.uid,
+        actorEmail: user.email,
+        actorRole: user.role,
+        createdAt: now,
+      });
+
+      await batch.commit();
+      setConfirmDeleteUserUid(null);
+      setStatusMessage({
+        ok: true,
+        text:
+          lang === 'bn'
+            ? `${targetUser.displayName} (${targetUser.email}) ব্যবহারকারী মুছে ফেলা হয়েছে।`
+            : `Deleted user ${targetUser.displayName} (${targetUser.email}).`,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `users/${targetUser.uid}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleDeleteNotification = async (item: NotificationQueueItem) => {
     if (!isAdmin) return;
     try {
@@ -699,9 +783,102 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
   };
 
-  const handleRetryNotification = async (item: NotificationQueueItem) => {
-    if (!item.recipientPhone) return;
+  const openWaCompose = (item: NotificationQueueItem) => {
+    setWaComposeItem(item);
+    setWaComposePhone(formatWhatsappNumber(item.recipientPhone) || item.recipientPhone || '');
+    setWaComposeMsg(lang === 'bn' ? item.messageBn : item.messageEn);
+    setWaFeedback(null);
+  };
+
+  const handleSendWaModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!waComposeItem) return;
+    if (!isValidWhatsappPhone(waComposePhone)) {
+      setWaFeedback({
+        ok: false,
+        text:
+          lang === 'bn'
+            ? 'সঠিক পূর্ণাঙ্গ মোবাইল নম্বর দিন (যেমন: +88017XXXXXXXX বা 017XXXXXXXX)।'
+            : 'Please enter a valid full phone number (e.g. +88017XXXXXXXX or 017XXXXXXXX).',
+      });
+      return;
+    }
+
+    const formattedPhone = formatWhatsappNumber(waComposePhone);
+    const cleanMsg = waComposeMsg.trim().slice(0, 1000);
+    if (!cleanMsg) return;
+
+    setWaSending(true);
+    setWaFeedback(null);
     try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      let nextStatus: NotificationQueueItem['status'] = 'Pending';
+      let errorReason = '';
+
+      if (idToken) {
+        const resp = await fetch('/api/whatsapp/dispatch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            to: formattedPhone,
+            message: cleanMsg,
+          }),
+        });
+        const result = (await resp.json().catch(() => ({}))) as {
+          status?: NotificationQueueItem['status'];
+          errorReason?: string;
+        };
+        nextStatus = result.status || 'Pending';
+        errorReason = result.errorReason || '';
+      }
+
+      const batch = writeBatch(db);
+      const patch: Record<string, unknown> = {
+        recipientPhone: formattedPhone.slice(0, 40),
+        status: nextStatus,
+        errorReason: errorReason.slice(0, 300),
+        updatedAt: serverTimestamp(),
+      };
+      if (lang === 'bn') {
+        patch.messageBn = cleanMsg;
+      } else {
+        patch.messageEn = cleanMsg;
+      }
+      batch.update(doc(db, 'notification_queue', waComposeItem.id), patch);
+      await batch.commit();
+
+      setWaFeedback({
+        ok: nextStatus === 'Sent',
+        text:
+          nextStatus === 'Sent'
+            ? lang === 'bn'
+              ? 'WhatsApp Cloud API দিয়ে মেসেজ পাঠানো হয়েছে।'
+              : 'Message dispatched via WhatsApp Cloud API.'
+            : errorReason ||
+              (lang === 'bn'
+                ? 'নম্বর সংরক্ষণ হয়েছে; নিচের "WhatsApp অ্যাপে পাঠান" বাটন দিয়েও সরাসরি পাঠাতে পারবেন।'
+                : 'Number updated; you can also send directly using the Open WhatsApp link below.'),
+      });
+    } catch (err) {
+      setWaFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to send WhatsApp message.',
+      });
+    } finally {
+      setWaSending(false);
+    }
+  };
+
+  const handleRetryNotification = async (item: NotificationQueueItem) => {
+    if (!isValidWhatsappPhone(item.recipientPhone)) {
+      openWaCompose(item);
+      return;
+    }
+    try {
+      const formattedPhone = formatWhatsappNumber(item.recipientPhone);
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       if (!idToken) return;
       const resp = await fetch('/api/whatsapp/dispatch', {
@@ -711,7 +888,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
-          to: item.recipientPhone,
+          to: formattedPhone,
           message: lang === 'bn' ? item.messageBn : item.messageEn,
         }),
       });
@@ -721,8 +898,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       };
       const batch = writeBatch(db);
       batch.update(doc(db, 'notification_queue', item.id), {
+        recipientPhone: formattedPhone.slice(0, 40),
         status: result.status || 'Pending',
-        errorReason: result.errorReason || '',
+        errorReason: (result.errorReason || '').slice(0, 300),
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
@@ -744,7 +922,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </p>
       </div>
 
-      <div className="flex flex-wrap gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 w-fit">
+      <div className="flex flex-wrap gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 w-full sm:w-fit">
         {(
           [
             ['general', lang === 'bn' ? 'স্কুল প্রোফাইল' : 'School Profile', true],
@@ -947,6 +1125,33 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 value={form.headTeacherNameEn || ''}
                 onChange={(e) => setForm({ ...form, headTeacherNameEn: e.target.value })}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+              />
+            </div>
+            <div>
+              <label className="block mb-1 font-medium">
+                {lang === 'bn'
+                  ? 'প্রধান শিক্ষকের মোবাইল / WhatsApp (QR স্ক্যান এলার্ট)'
+                  : 'Head Teacher Phone / WhatsApp (QR Scan Alerts)'}
+              </label>
+              <input
+                type="tel"
+                value={form.headTeacherPhone || ''}
+                onChange={(e) => setForm({ ...form, headTeacherPhone: e.target.value })}
+                placeholder="+88017XXXXXXXX"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+              />
+            </div>
+            <div>
+              <label className="block mb-1 font-medium">
+                {lang === 'bn'
+                  ? 'শিক্ষক ও কর্মচারী QR এলার্টের নির্ধারিত নম্বরসমূহ (কমা দিয়ে)'
+                  : 'Designated Staff QR Alert Numbers (comma-separated)'}
+              </label>
+              <input
+                value={form.staffAlertPhones || ''}
+                onChange={(e) => setForm({ ...form, staffAlertPhones: e.target.value })}
+                placeholder="+88017XXXXXXXX, +88018XXXXXXXX"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
               />
             </div>
             <div>
@@ -1494,53 +1699,96 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </div>
             )}
           </div>
-          <table className="w-full text-left">
+          <table className="w-full min-w-[740px] text-left">
             <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
               <tr>
                 <th className="py-3 px-4 font-medium">Recipient</th>
                 <th className="py-3 px-4 font-medium">Template</th>
                 <th className="py-3 px-4 font-medium">Message</th>
-                <th className="py-3 px-4 font-medium">Status</th>
+                <th className="py-3 px-4 font-medium">Status &amp; WhatsApp</th>
                 <th className="py-3 px-4 font-medium text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {notifications.map((n) => (
-                <tr key={n.id}>
-                  <td className="py-3 px-4">
-                    <p className="font-semibold">{n.recipientName}</p>
-                    <p className="font-mono text-slate-500">{n.recipientPhone || '-'}</p>
-                  </td>
-                  <td className="py-3 px-4 font-mono">{n.templateType}</td>
-                  <td className="py-3 px-4 max-w-md">
-                    {lang === 'bn' ? n.messageBn : n.messageEn}
-                  </td>
-                  <td className="py-3 px-4 font-semibold">{n.status}</td>
-                  <td className="py-3 px-4 text-right">
-                    <div className="inline-flex items-center gap-1.5">
-                      {n.recipientPhone && n.status !== 'Delivered' && (
+              {notifications.map((n) => {
+                const phoneValid = isValidWhatsappPhone(n.recipientPhone);
+                return (
+                  <tr key={n.id}>
+                    <td className="py-3 px-4">
+                      <p className="font-semibold">{n.recipientName}</p>
+                      <p
+                        className={`font-mono ${
+                          phoneValid
+                            ? 'text-slate-500'
+                            : 'text-rose-600 dark:text-rose-400 font-semibold'
+                        }`}
+                      >
+                        {n.recipientPhone || '-'}
+                        {!phoneValid && (
+                          <span className="ml-1.5 text-[10px]">
+                            ({lang === 'bn' ? 'অসম্পূর্ণ নম্বর' : 'Incomplete'})
+                          </span>
+                        )}
+                      </p>
+                    </td>
+                    <td className="py-3 px-4 font-mono">{n.templateType}</td>
+                    <td className="py-3 px-4 max-w-md">
+                      {lang === 'bn' ? n.messageBn : n.messageEn}
+                      {n.errorReason && (
+                        <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+                          {n.errorReason}
+                        </p>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="inline-flex flex-wrap items-center gap-2">
+                        <span
+                          className={`font-semibold ${
+                            n.status === 'Sent' || n.status === 'Delivered'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : n.status === 'Failed'
+                                ? 'text-rose-700 dark:text-rose-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {n.status}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => handleRetryNotification(n)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700"
+                          onClick={() => openWaCompose(n)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-700 text-white hover:bg-emerald-600 text-[11px] font-medium whitespace-nowrap"
                         >
-                          <RefreshCw className="w-3 h-3" /> Retry
+                          <MessageCircle className="w-3 h-3" />
+                          <span>WhatsApp</span>
                         </button>
-                      )}
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteNotification(n)}
-                          title={t('delete')}
-                          className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        {n.status !== 'Delivered' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRetryNotification(n)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700"
+                          >
+                            <RefreshCw className="w-3 h-3" /> Retry
+                          </button>
+                        )}
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteNotification(n)}
+                            title={t('delete')}
+                            className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {notifications.length === 0 && (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-slate-500">
@@ -1556,14 +1804,14 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       {subTab === 'roles' && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
           <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 text-slate-600 dark:text-slate-400">
-            <Link2 className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
+            <Link2 className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
             <span>
               {lang === 'bn'
                 ? 'Assigned Role নির্ধারণ করুন এবং শিক্ষক, কর্মচারী বা শিক্ষার্থীর প্রোফাইলের সাথে কানেক্ট করুন।'
                 : 'Assign user roles and connect accounts directly to Teacher, Staff, or Student profiles.'}
             </span>
           </div>
-          <table className="w-full text-left">
+          <table className="w-full min-w-[780px] text-left">
             <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
               <tr>
                 <th className="py-3 px-4 font-medium">User</th>
@@ -1572,11 +1820,19 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 <th className="py-3 px-4 font-medium">
                   {lang === 'bn' ? 'প্রোফাইল কানেক্ট (শিক্ষক/কর্মচারী/শিক্ষার্থী)' : 'Connect Profile'}
                 </th>
+                <th className="py-3 px-4 font-medium text-right">
+                  {lang === 'bn' ? 'মুছুন' : 'Delete'}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {usersList.map((u) => {
                 const isBootstrap = u.email === BOOTSTRAP_ADMIN_EMAIL;
+                const canDeleteUser =
+                  isAdmin &&
+                  !isBootstrap &&
+                  u.uid !== user.uid &&
+                  (u.role !== 'super_admin' || isSuperAdmin);
                 const currentLink = u.linkedTeacherId
                   ? `tch:${u.linkedTeacherId}`
                   : u.linkedStudentId
@@ -1642,6 +1898,41 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                         )}
                       </select>
                     </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      {canDeleteUser ? (
+                        confirmDeleteUserUid === u.uid ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => void handleDeleteUser(u)}
+                              className="px-2.5 py-1 rounded-md bg-rose-700 text-white font-medium hover:bg-rose-600 disabled:opacity-50"
+                            >
+                              {lang === 'bn' ? 'নিশ্চিত' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUserUid(null)}
+                              className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700"
+                            >
+                              {t('cancel')}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteUserUid(u.uid)}
+                            title={t('delete')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>{t('delete')}</span>
+                          </button>
+                        )
+                      ) : (
+                        <span className="text-slate-400">-</span>
+                      )}
+                    </td>
                   </tr>
                 );
               })}
@@ -1692,7 +1983,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </div>
             )}
           </div>
-          <table className="w-full text-left">
+          <table className="w-full min-w-[680px] text-left">
             <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
               <tr>
                 <th className="py-3 px-4 font-medium">Action</th>
@@ -1734,6 +2025,117 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* WhatsApp Direct Send & Number Correction Modal */}
+      {waComposeItem && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSendWaModal}
+            className="max-w-lg w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <MessageCircle className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                <h3 className="text-sm font-bold text-slate-950 dark:text-white">
+                  {lang === 'bn'
+                    ? `WhatsApp মেসেজ পাঠান — ${waComposeItem.recipientName}`
+                    : `Send WhatsApp — ${waComposeItem.recipientName}`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWaComposeItem(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block mb-1 font-medium">
+                {lang === 'bn'
+                  ? 'প্রাপকের WhatsApp / মোবাইল নম্বর (যেমন: +88017XXXXXXXX)'
+                  : 'Recipient WhatsApp / Phone (e.g. +88017XXXXXXXX)'}
+              </label>
+              <input
+                required
+                type="tel"
+                value={waComposePhone}
+                onChange={(e) => setWaComposePhone(e.target.value)}
+                placeholder="+88017XXXXXXXX"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block mb-1 font-medium">
+                {lang === 'bn' ? 'বার্তা (Message)' : 'Message'}
+              </label>
+              <textarea
+                required
+                rows={4}
+                value={waComposeMsg}
+                onChange={(e) => setWaComposeMsg(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+              />
+            </div>
+
+            {waFeedback && (
+              <div
+                className={`p-3 rounded-lg border ${
+                  waFeedback.ok
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                    : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                }`}
+              >
+                {waFeedback.text}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              {normalizeWhatsappDigits(waComposePhone) ? (
+                <a
+                  href={`https://wa.me/${normalizeWhatsappDigits(waComposePhone)}?text=${encodeURIComponent(waComposeMsg)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-600 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{lang === 'bn' ? 'WhatsApp অ্যাপে পাঠান' : 'Open in WhatsApp'}</span>
+                </a>
+              ) : (
+                <span className="text-slate-400">
+                  {lang === 'bn' ? 'বৈধ নম্বর দিলে সরাসরি লিংক চালু হবে' : 'Enter valid digits for direct link'}
+                </span>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWaComposeItem(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-medium"
+                >
+                  {t('cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={waSending}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {waSending
+                      ? '...'
+                      : lang === 'bn'
+                        ? 'সংরক্ষণ ও API দিয়ে পাঠান'
+                        : 'Save & Dispatch'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
       )}
     </div>
