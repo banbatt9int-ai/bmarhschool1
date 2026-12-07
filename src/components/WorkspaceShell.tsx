@@ -235,6 +235,25 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
         )}
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">{children}</main>
+
+        <footer className="mt-auto border-t border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-950/80 px-4 sm:px-6 lg:px-8 py-3.5 no-print">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              {lang === 'bn' ? settings.nameBn : settings.nameEn} · EIIN {settings.eiin}
+            </span>
+            <span>
+              Developed by{' '}
+              <a
+                href="https://www.facebook.com/sajiba.molla.115143"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-emerald-800 dark:text-emerald-400 hover:underline"
+              >
+                Sajib Mulla
+              </a>
+            </span>
+          </div>
+        </footer>
       </div>
     </div>
   );

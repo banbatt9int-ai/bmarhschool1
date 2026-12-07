@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   Download,
@@ -10,9 +10,12 @@ import {
   Edit3,
   Trash2,
   ShieldAlert,
-  KeyRound,
+  LogIn,
+  Eye,
+  Search,
 } from 'lucide-react';
-import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { GoogleAuthProvider, reauthenticateWithPopup, signInWithPopup } from 'firebase/auth';
+import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { downloadFeeReceiptPdf } from '../../lib/pdfReceipt';
 import { useT } from '../../i18n/translations';
@@ -58,6 +61,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
   const [selectedClass, setSelectedClass] = useState<string>('All');
   const [tableClassFilter, setTableClassFilter] = useState<string>('All');
+  const [feeTableSearch, setFeeTableSearch] = useState<string>('');
+  const [inspectFeeStudentId, setInspectFeeStudentId] = useState<string | null>(null);
   const [subject, setSubject] = useState('সকল বিষয় / General');
   const classStudents =
     selectedClass === 'All'
@@ -103,14 +108,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
   // Super Admin Purge All Accounts Modal state
   const [purgeModalOpen, setPurgeModalOpen] = useState(false);
-  const [purgePwdStatus, setPurgePwdStatus] = useState<{
-    loading: boolean;
-    configured: boolean;
-    source: 'env' | 'stored' | 'unset';
-  }>({ loading: false, configured: false, source: 'unset' });
-  const [purgePassword, setPurgePassword] = useState('');
-  const [setupNewPwd, setSetupNewPwd] = useState('');
-  const [setupConfirmPwd, setSetupConfirmPwd] = useState('');
   const [purgeError, setPurgeError] = useState<string | null>(null);
   const [purgeBusy, setPurgeBusy] = useState(false);
 
@@ -146,17 +143,190 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     setStudentId(pool[0]?.id || '');
   };
 
-  const filteredFees =
-    tableClassFilter === 'All'
-      ? fees
-      : fees.filter((f) => f.className === tableClassFilter);
+  const filteredFees = useMemo(
+    () =>
+      tableClassFilter === 'All'
+        ? fees
+        : fees.filter((f) => f.className === tableClassFilter),
+    [fees, tableClassFilter]
+  );
 
   const classFeeDueTotal = filteredFees.reduce(
-    (sum, f) => sum + Math.max(0, (f.amountDue || 0) - (f.discount || 0)),
+    (sum, f) => sum + Math.max(0, (f.amountDue || 0) - (f.discount || 0) + (f.fine || 0)),
     0
   );
   const classFeePaidTotal = filteredFees.reduce((sum, f) => sum + (f.amountPaid || 0), 0);
   const classFeeBalanceTotal = Math.max(0, classFeeDueTotal - classFeePaidTotal);
+
+  interface ConsolidatedStudentFeeAccount {
+    studentId: string;
+    studentNameBn: string;
+    studentNameEn: string;
+    studentCode: string;
+    className: string;
+    section: string;
+    roll?: string;
+    fees: StudentFee[];
+    totalDue: number;
+    totalPaid: number;
+    totalBalance: number;
+    overallStatus: 'Paid' | 'Partial' | 'Unpaid' | 'None';
+    latestFee?: StudentFee;
+  }
+
+  const consolidatedStudentFees = useMemo<ConsolidatedStudentFeeAccount[]>(() => {
+    const feesByStudent = new Map<string, StudentFee[]>();
+    for (const f of filteredFees) {
+      const list = feesByStudent.get(f.studentId) || [];
+      list.push(f);
+      feesByStudent.set(f.studentId, list);
+    }
+
+    const studentLookup = new Map<string, StudentPrivateRecord>();
+    for (const s of students) {
+      studentLookup.set(s.id, s);
+    }
+
+    const accountMap = new Map<string, ConsolidatedStudentFeeAccount>();
+
+    const buildAccount = (
+      sid: string,
+      stu: StudentPrivateRecord | undefined,
+      stuFees: StudentFee[]
+    ): ConsolidatedStudentFeeAccount => {
+      const sortedFees = [...stuFees].sort((a, b) => {
+        const dA = a.paidDate || a.monthLabel || '';
+        const dB = b.paidDate || b.monthLabel || '';
+        if (dA !== dB) return dB.localeCompare(dA);
+        return (b.id || '').localeCompare(a.id || '');
+      });
+
+      const totalDue = sortedFees.reduce(
+        (sum, f) => sum + Math.max(0, (f.amountDue || 0) - (f.discount || 0) + (f.fine || 0)),
+        0
+      );
+      const totalPaid = sortedFees.reduce((sum, f) => sum + (f.amountPaid || 0), 0);
+      const totalBalance = sortedFees.reduce(
+        (sum, f) =>
+          sum +
+          Math.max(
+            0,
+            (f.amountDue || 0) - (f.discount || 0) + (f.fine || 0) - (f.amountPaid || 0)
+          ),
+        0
+      );
+
+      let overallStatus: ConsolidatedStudentFeeAccount['overallStatus'] = 'None';
+      if (sortedFees.length > 0) {
+        if (totalBalance <= 0) overallStatus = 'Paid';
+        else if (totalPaid > 0) overallStatus = 'Partial';
+        else overallStatus = 'Unpaid';
+      }
+
+      const fallback = sortedFees[0];
+      return {
+        studentId: sid,
+        studentNameBn: stu?.nameBn || fallback?.studentNameBn || '',
+        studentNameEn: stu?.nameEn || fallback?.studentNameEn || '',
+        studentCode: stu?.studentCode || fallback?.studentCode || '',
+        className: stu?.className || fallback?.className || '',
+        section: stu?.section || '',
+        roll: stu?.roll,
+        fees: sortedFees,
+        totalDue,
+        totalPaid,
+        totalBalance,
+        overallStatus,
+        latestFee: sortedFees[0],
+      };
+    };
+
+    if (tableClassFilter !== 'All') {
+      const classStudents = students.filter((s) => s.className === tableClassFilter);
+      for (const stu of classStudents) {
+        accountMap.set(stu.id, buildAccount(stu.id, stu, feesByStudent.get(stu.id) || []));
+      }
+    }
+
+    for (const [sid, stuFees] of feesByStudent.entries()) {
+      if (!accountMap.has(sid)) {
+        accountMap.set(sid, buildAccount(sid, studentLookup.get(sid), stuFees));
+      }
+    }
+
+    const q = feeTableSearch.trim().toLowerCase();
+    const list = Array.from(accountMap.values()).filter((acct) => {
+      if (!q) return true;
+      return (
+        acct.studentNameBn.toLowerCase().includes(q) ||
+        acct.studentNameEn.toLowerCase().includes(q) ||
+        acct.studentCode.toLowerCase().includes(q) ||
+        (acct.roll !== undefined && String(acct.roll).toLowerCase().includes(q)) ||
+        acct.fees.some((f) => (f.receiptNo || '').toLowerCase().includes(q))
+      );
+    });
+
+    list.sort((a, b) => {
+      const clsCmp = a.className.localeCompare(b.className);
+      if (clsCmp !== 0) return clsCmp;
+      if (a.roll && b.roll) {
+        const rollDiff = Number(a.roll) - Number(b.roll);
+        if (!Number.isNaN(rollDiff) && rollDiff !== 0) return rollDiff;
+      }
+      return (a.studentNameEn || a.studentNameBn).localeCompare(
+        b.studentNameEn || b.studentNameBn
+      );
+    });
+
+    return list;
+  }, [filteredFees, students, tableClassFilter, feeTableSearch]);
+
+  const inspectedStudentFeeAccount = useMemo(() => {
+    if (!inspectFeeStudentId) return null;
+    const found = consolidatedStudentFees.find((a) => a.studentId === inspectFeeStudentId);
+    if (found) return found;
+    const stu = students.find((s) => s.id === inspectFeeStudentId);
+    const stuFees = fees
+      .filter((f) => f.studentId === inspectFeeStudentId)
+      .sort((a, b) => (b.paidDate || b.monthLabel || '').localeCompare(a.paidDate || a.monthLabel || ''));
+    if (!stu && stuFees.length === 0) return null;
+    const totalDue = stuFees.reduce(
+      (sum, f) => sum + Math.max(0, (f.amountDue || 0) - (f.discount || 0) + (f.fine || 0)),
+      0
+    );
+    const totalPaid = stuFees.reduce((sum, f) => sum + (f.amountPaid || 0), 0);
+    const totalBalance = stuFees.reduce(
+      (sum, f) =>
+        sum +
+        Math.max(
+          0,
+          (f.amountDue || 0) - (f.discount || 0) + (f.fine || 0) - (f.amountPaid || 0)
+        ),
+      0
+    );
+    return {
+      studentId: inspectFeeStudentId,
+      studentNameBn: stu?.nameBn || stuFees[0]?.studentNameBn || '',
+      studentNameEn: stu?.nameEn || stuFees[0]?.studentNameEn || '',
+      studentCode: stu?.studentCode || stuFees[0]?.studentCode || '',
+      className: stu?.className || stuFees[0]?.className || '',
+      section: stu?.section || '',
+      roll: stu?.roll,
+      fees: stuFees,
+      totalDue,
+      totalPaid,
+      totalBalance,
+      overallStatus:
+        stuFees.length === 0
+          ? ('None' as const)
+          : totalBalance <= 0
+            ? ('Paid' as const)
+            : totalPaid > 0
+              ? ('Partial' as const)
+              : ('Unpaid' as const),
+      latestFee: stuFees[0],
+    };
+  }, [inspectFeeStudentId, consolidatedStudentFees, students, fees]);
 
   const totalIncome = ledger
     .filter((l) => l.type === 'Income')
@@ -534,119 +704,75 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     }
   };
 
-  const openPurgeModal = async () => {
+  const openPurgeModal = () => {
     if (!isSuperAdmin) return;
     setPurgeModalOpen(true);
-    setPurgePassword('');
-    setSetupNewPwd('');
-    setSetupConfirmPwd('');
     setPurgeError(null);
-    setPurgePwdStatus({ loading: true, configured: false, source: 'unset' });
-    try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) {
-        setPurgePwdStatus({ loading: false, configured: false, source: 'unset' });
-        setPurgeError('Authentication session missing.');
-        return;
-      }
-      const resp = await fetch('/api/admin/finance-password/status', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      const data = (await resp.json().catch(() => ({}))) as {
-        configured?: boolean;
-        source?: 'env' | 'stored' | 'unset';
-        error?: string;
-      };
-      setPurgePwdStatus({
-        loading: false,
-        configured: Boolean(data.configured),
-        source: data.source || 'unset',
-      });
-      if (!resp.ok && data.error) {
-        setPurgeError(data.error);
-      }
-    } catch (err) {
-      setPurgePwdStatus({ loading: false, configured: false, source: 'unset' });
-      setPurgeError(err instanceof Error ? err.message : 'Unable to check password status.');
-    }
   };
 
-  const handleSetupPurgePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPurgeError(null);
-    if (setupNewPwd.trim().length < 6) {
+  const handleGoogleVerifiedPurgeAll = async () => {
+    if (!isSuperAdmin) return;
+    if (!navigator.onLine) {
       setPurgeError(
         lang === 'bn'
-          ? 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'
-          : 'Password must be at least 6 characters.'
-      );
-      return;
-    }
-    if (setupNewPwd !== setupConfirmPwd) {
-      setPurgeError(
-        lang === 'bn'
-          ? 'উভয় পাসওয়ার্ড একরকম হতে হবে।'
-          : 'Passwords do not match.'
+          ? 'ইন্টারনেট সংযোগ নেই। Google Sign-In যাচাই করতে অনলাইনে থাকুন।'
+          : 'No internet connection. Go online to verify with Google Sign-In.'
       );
       return;
     }
 
-    setPurgeBusy(true);
-    try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) throw new Error('Session expired.');
-      const resp = await fetch('/api/admin/finance-password/setup', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ newPassword: setupNewPwd.trim() }),
-      });
-      const resJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-      if (!resp.ok || !resJson.ok) {
-        throw new Error(resJson.error || 'Failed to configure password.');
-      }
-      setPurgePwdStatus({ loading: false, configured: true, source: 'stored' });
-      setPurgePassword(setupNewPwd.trim());
-      setSetupNewPwd('');
-      setSetupConfirmPwd('');
-    } catch (err) {
-      setPurgeError(err instanceof Error ? err.message : 'Setup failed.');
-    } finally {
-      setPurgeBusy(false);
-    }
-  };
-
-  const handleConfirmPurgeAll = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isSuperAdmin || !purgePassword.trim()) return;
     setPurgeError(null);
     setPurgeBusy(true);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) throw new Error('Session expired.');
-
-      const verifyResp = await fetch('/api/admin/finance-password/verify', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ password: purgePassword.trim() }),
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({
+        prompt: 'select_account',
+        ...(user.email ? { login_hint: user.email } : {}),
       });
-      const verifyData = (await verifyResp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        verified?: boolean;
-        error?: string;
-      };
-      if (!verifyResp.ok || !verifyData.verified) {
-        setPurgeError(
-          verifyData.error ||
-            (lang === 'bn' ? 'পাসওয়ার্ড সঠিক নয়।' : 'Incorrect Super Admin finance password.')
-        );
-        setPurgeBusy(false);
-        return;
+
+      const current = auth.currentUser;
+      const hasGoogleProvider = Boolean(
+        current?.providerData?.some((p) => p.providerId === 'google.com')
+      );
+
+      let verifiedUid = '';
+      let verifiedEmail = '';
+
+      if (current && hasGoogleProvider) {
+        const cred = await reauthenticateWithPopup(current, provider);
+        if (!cred.user.emailVerified) {
+          throw new Error(
+            lang === 'bn'
+              ? 'Google অ্যাকাউন্টের ইমেইল যাচাইকৃত নয়।'
+              : 'Google account email is not verified.'
+          );
+        }
+        verifiedUid = cred.user.uid;
+        verifiedEmail = (cred.user.email || '').toLowerCase();
+      } else {
+        const cred = await signInWithPopup(auth, provider);
+        if (!cred.user.emailVerified) {
+          throw new Error(
+            lang === 'bn'
+              ? 'Google অ্যাকাউন্টের ইমেইল যাচাইকৃত নয়।'
+              : 'Google account email is not verified.'
+          );
+        }
+        verifiedUid = cred.user.uid;
+        verifiedEmail = (cred.user.email || '').toLowerCase();
+
+        // Confirm the Google-signed-in user actually holds super_admin privilege
+        if (verifiedEmail !== 'banbatt9int@gmail.com') {
+          const userSnap = await getDoc(doc(db, 'users', verifiedUid));
+          const role = userSnap.exists() ? (userSnap.data() as { role?: string }).role : '';
+          if (role !== 'super_admin') {
+            throw new Error(
+              lang === 'bn'
+                ? 'এই Google অ্যাকাউন্টটি Super Admin হিসেবে অনুমোদিত নয়।'
+                : 'This Google account does not have Super Admin permission.'
+            );
+          }
+        }
       }
 
       const targets: { col: 'student_fees' | 'finance_ledger'; id: string }[] = [
@@ -668,29 +794,43 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         action: 'CLEAR_ALL_FINANCE_ACCOUNTS',
         module: 'finance_ledger',
         targetId: 'all_accounts',
-        summary: `Super Admin purged all ${fees.length} student fee records and ${ledger.length} cashbook entries`.slice(
+        summary: `Super Admin (${verifiedEmail}) purged all ${fees.length} student fee records and ${ledger.length} cashbook entries via Google Sign-In verification`.slice(
           0,
           500
         ),
-        actorUid: auth.currentUser?.uid || user.uid,
-        actorEmail: (user.email || '').slice(0, 200),
-        actorRole: user.role,
+        actorUid: verifiedUid,
+        actorEmail: verifiedEmail.slice(0, 200),
+        actorRole: 'super_admin',
         createdAt: serverTimestamp(),
       });
       await logBatch.commit();
 
       setPurgeModalOpen(false);
       setActiveReceipt(null);
-      setPurgePassword('');
       setFeedback({
         type: 'ok',
         text:
           lang === 'bn'
-            ? `সকল হিসাব (${fees.length}টি ফি ও ${ledger.length}টি ক্যাশবুক এন্ট্রি) সফলভাবে মুছে ফেলা হয়েছে।`
-            : `Cleared all ${fees.length} fee records and ${ledger.length} cashbook entries.`,
+            ? `Super Admin Google যাচাইকরণের মাধ্যমে সকল হিসাব (${fees.length}টি ফি ও ${ledger.length}টি ক্যাশবুক এন্ট্রি) স্থায়ীভাবে মুছে ফেলা হয়েছে।`
+            : `Verified via Google Sign-In and permanently cleared ${fees.length} fee records and ${ledger.length} cashbook entries.`,
       });
     } catch (err) {
-      setPurgeError(err instanceof Error ? err.message : 'Failed to clear accounts.');
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/user-mismatch') {
+        setPurgeError(
+          lang === 'bn'
+            ? 'অনুগ্রহ করে বর্তমান Super Admin Google অ্যাকাউন্টটিই নির্বাচন করুন।'
+            : 'Please select the currently signed-in Super Admin Google account.'
+        );
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setPurgeError(
+          lang === 'bn'
+            ? 'Google Sign-In পপআপটি বাতিল করা হয়েছে।'
+            : 'Google Sign-In verification was cancelled.'
+        );
+      } else {
+        setPurgeError(err instanceof Error ? err.message : 'Failed to clear accounts.');
+      }
     } finally {
       setPurgeBusy(false);
     }
@@ -1007,183 +1147,376 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               </div>
             </form>
 
-            {/* Class-wise Fee Filter & Summary Strip */}
-            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs no-print">
-              <div className="flex flex-wrap items-center gap-3">
-                <label className="font-semibold text-slate-800 dark:text-slate-200">
-                  {lang === 'bn' ? 'শ্রেণি অনুযায়ী ফি তালিকা দেখুন:' : 'Filter Fee Records by Class:'}
-                </label>
-                <select
-                  value={tableClassFilter}
-                  onChange={(e) => setTableClassFilter(e.target.value)}
-                  className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium"
-                >
-                  <option value="All">{t('allClasses')}</option>
-                  {effectiveClasses.map((cls) => (
-                    <option key={cls} value={cls}>
-                      {cls}
-                    </option>
-                  ))}
-                </select>
+            {/* Class-wise Consolidated Fee Filter & Summary Strip */}
+            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 text-xs no-print">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    {lang === 'bn'
+                      ? 'সংরক্ষিত ফি তালিকা (শ্রেণি ও শিক্ষার্থীভিত্তিক একক হিসাব)'
+                      : 'Saved Fee Records (Class-Wise · One Account Per Student)'}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {lang === 'bn'
+                      ? 'ড্রপডাউন থেকে শ্রেণি নির্বাচন করে ওই শ্রেণির সকল শিক্ষার্থীর একক ফি হিসাব দেখুন; ভেতরে প্রবেশ করলে ওই শিক্ষার্থীর সকল ফি ও রসিদ দেখা যাবে।'
+                      : 'Select a class to view one consolidated fee account per student, with full receipt & fee history inside.'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={tableClassFilter}
+                    onChange={(e) => setTableClassFilter(e.target.value)}
+                    aria-label={lang === 'bn' ? 'শ্রেণি নির্বাচন' : 'Filter by Class'}
+                    className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium"
+                  >
+                    <option value="All">{t('allClasses')}</option>
+                    {effectiveClasses.map((cls) => (
+                      <option key={cls} value={cls}>
+                        {cls}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="relative min-w-[180px]">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={feeTableSearch}
+                      onChange={(e) => setFeeTableSearch(e.target.value)}
+                      placeholder={lang === 'bn' ? 'নাম / রোল / রসিদ...' : 'Name / Roll / Receipt...'}
+                      className="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                  </div>
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-4 sm:gap-6 font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-4 sm:gap-6 font-mono tabular-nums pt-1 border-t border-slate-100 dark:border-slate-800">
                 <div>
-                  <span className="text-slate-500">{lang === 'bn' ? 'রেকর্ড:' : 'Records:'}</span>{' '}
-                  <strong>{filteredFees.length}</strong>
+                  <span className="text-slate-500">{lang === 'bn' ? 'শিক্ষার্থী:' : 'Students:'}</span>{' '}
+                  <strong>{consolidatedStudentFees.length}</strong>{' '}
+                  <span className="text-slate-400">({filteredFees.length} {lang === 'bn' ? 'টি ফি' : 'entries'})</span>
                 </div>
                 <div>
                   <span className="text-slate-500">{lang === 'bn' ? 'মোট প্রদেয়:' : 'Net Due:'}</span>{' '}
                   <strong>৳{classFeeDueTotal.toLocaleString()}</strong>
                 </div>
                 <div className="text-emerald-700 dark:text-emerald-400">
-                  <span>{lang === 'bn' ? 'আদায়:' : 'Paid:'}</span>{' '}
+                  <span>{lang === 'bn' ? 'মোট আদায়:' : 'Paid:'}</span>{' '}
                   <strong>৳{classFeePaidTotal.toLocaleString()}</strong>
                 </div>
                 <div className="text-amber-700 dark:text-amber-400">
-                  <span>{lang === 'bn' ? 'বকেয়া:' : 'Balance:'}</span>{' '}
+                  <span>{lang === 'bn' ? 'মোট বকেয়া:' : 'Balance:'}</span>{' '}
                   <strong>৳{classFeeBalanceTotal.toLocaleString()}</strong>
                 </div>
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto print-card">
+            <div
+              className={`rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto ${
+                inspectedStudentFeeAccount || activeReceipt ? 'no-print' : 'print-card'
+              }`}
+            >
               <table className="w-full min-w-[780px] text-left text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                   <tr>
-                    <th className="py-3 px-4 font-medium">Receipt</th>
-                    <th className="py-3 px-4 font-medium">Student</th>
-                    <th className="py-3 px-4 font-medium">Fee &amp; Period</th>
-                    <th className="py-3 px-4 font-medium text-right">Due</th>
-                    <th className="py-3 px-4 font-medium text-right">Paid</th>
-                    <th className="py-3 px-4 font-medium">Status</th>
+                    <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'শিক্ষার্থী ও রোল' : 'Student & Roll'}</th>
+                    <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'হিসাব সংখ্যা ও রসিদ' : 'Fee Entries & Receipts'}</th>
+                    <th className="py-3 px-4 font-medium text-right">{lang === 'bn' ? 'মোট প্রদেয়' : 'Net Payable'}</th>
+                    <th className="py-3 px-4 font-medium text-right">{lang === 'bn' ? 'মোট পরিশোধ' : 'Total Paid'}</th>
+                    <th className="py-3 px-4 font-medium text-right">{lang === 'bn' ? 'মোট বকেয়া' : 'Balance Due'}</th>
+                    <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'অবস্থা' : 'Status'}</th>
                     <th className="py-3 px-4 font-medium text-right no-print">
-                      {lang === 'bn' ? 'রসিদ (PDF / প্রিন্ট)' : 'Receipt & Actions'}
+                      {lang === 'bn' ? 'সকল হিসাব ও রসিদ' : 'All Fees & Receipts'}
                     </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredFees.map((f) => {
-                    const balance = Math.max(0, (f.amountDue || 0) - (f.discount || 0) - (f.amountPaid || 0));
-                    const canEditFee = isAdmin || f.status !== 'Paid';
-                    return (
-                      <tr key={f.id}>
-                        <td className="py-3 px-4 font-mono">{f.receiptNo || '-'}</td>
-                        <td className="py-3 px-4">
-                          <p className="font-semibold">
-                            {lang === 'bn' ? f.studentNameBn : f.studentNameEn}
-                          </p>
-                          <p className="font-mono text-slate-500">
-                            {f.studentCode} · {f.className}
-                          </p>
-                        </td>
-                        <td className="py-3 px-4">
-                          {f.feeType} · {f.monthLabel}
-                          {f.subject ? ` · ${f.subject}` : ''}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums">
-                          <p>৳{f.amountDue}</p>
-                          {balance > 0 && (
-                            <p className="text-[10px] text-amber-700 dark:text-amber-400">
-                              {lang === 'bn' ? `বকেয়া ৳${balance}` : `Bal ৳${balance}`}
+                  {consolidatedStudentFees.map((acct) => (
+                    <tr key={acct.studentId} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="py-3 px-4">
+                        <p className="font-semibold text-slate-900 dark:text-white">
+                          {lang === 'bn' ? acct.studentNameBn : acct.studentNameEn}
+                        </p>
+                        <p className="font-mono text-[11px] text-slate-500">
+                          {acct.studentCode} · {acct.className}
+                          {acct.section ? `-${acct.section}` : ''}
+                          {acct.roll ? ` · Roll ${acct.roll}` : ''}
+                        </p>
+                      </td>
+                      <td className="py-3 px-4">
+                        {acct.fees.length === 0 ? (
+                          <span className="text-slate-400">
+                            {lang === 'bn' ? 'কোনো ফি এন্ট্রি নেই' : 'No fee entries'}
+                          </span>
+                        ) : (
+                          <div>
+                            <p className="font-medium text-slate-800 dark:text-slate-200">
+                              {lang === 'bn'
+                                ? `${acct.fees.length}টি ফি হিসাব`
+                                : `${acct.fees.length} fee entry(s)`}
                             </p>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
-                          ৳{f.amountPaid}
-                        </td>
-                        <td
-                          className={`py-3 px-4 font-semibold ${
-                            f.status === 'Paid'
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : f.status === 'Partial'
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-rose-700 dark:text-rose-400'
-                          }`}
-                        >
-                          {f.status}
-                        </td>
-                        <td className="py-3 px-4 text-right no-print">
-                          <div className="inline-flex items-center gap-1.5">
+                            <p className="font-mono text-[11px] text-slate-500 truncate max-w-[220px]">
+                              {acct.fees
+                                .slice(0, 3)
+                                .map((f) => f.receiptNo || f.monthLabel)
+                                .join(', ')}
+                            </p>
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">
+                        {acct.fees.length > 0 ? `৳${acct.totalDue.toLocaleString()}` : '-'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                        {acct.fees.length > 0 ? `৳${acct.totalPaid.toLocaleString()}` : '-'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-amber-700 dark:text-amber-400">
+                        {acct.fees.length > 0 ? `৳${acct.totalBalance.toLocaleString()}` : '-'}
+                      </td>
+                      <td className="py-3 px-4 font-semibold">
+                        {acct.overallStatus === 'None' ? (
+                          <span className="text-slate-400 font-normal">-</span>
+                        ) : acct.overallStatus === 'Paid' ? (
+                          <span className="text-emerald-700 dark:text-emerald-400">Paid</span>
+                        ) : acct.overallStatus === 'Partial' ? (
+                          <span className="text-amber-700 dark:text-amber-400">Partial</span>
+                        ) : (
+                          <span className="text-rose-700 dark:text-rose-400">Unpaid</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right no-print">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setInspectFeeStudentId(acct.studentId)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 text-[11px] font-medium whitespace-nowrap"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>
+                              {lang === 'bn'
+                                ? `সকল হিসাব (${acct.fees.length})`
+                                : `View All (${acct.fees.length})`}
+                            </span>
+                          </button>
+                          {acct.latestFee && (
                             <button
                               type="button"
-                              onClick={() => void handleDownloadPdf(f)}
-                              disabled={downloadingPdfId === f.id}
-                              title={lang === 'bn' ? 'PDF রসিদ ডাউনলোড' : 'Download PDF Receipt'}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 text-[11px] font-medium disabled:opacity-50"
+                              onClick={() => void handleDownloadPdf(acct.latestFee!)}
+                              disabled={downloadingPdfId === acct.latestFee.id}
+                              title={lang === 'bn' ? 'সর্বশেষ PDF রসিদ' : 'Latest PDF Receipt'}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium disabled:opacity-50"
                             >
                               <Download className="w-3 h-3" />
-                              <span>{downloadingPdfId === f.id ? '...' : 'PDF'}</span>
+                              <span>{downloadingPdfId === acct.latestFee.id ? '...' : 'PDF'}</span>
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setActiveReceipt(f)}
-                              title={lang === 'bn' ? 'রসিদ দেখুন ও প্রিন্ট করুন' : 'View & Print Receipt'}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
-                            >
-                              <FileText className="w-3 h-3" />
-                              <span>{lang === 'bn' ? 'প্রিন্ট' : 'Receipt'}</span>
-                            </button>
-                            {canEditFee && (
-                              <button
-                                type="button"
-                                onClick={() => openEditFee(f)}
-                                title={lang === 'bn' ? 'বকেয়া জমা / সম্পাদনা' : 'Collect Due / Edit'}
-                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
-                              >
-                                <Edit3 className="w-3 h-3" />
-                                <span>{balance > 0 ? (lang === 'bn' ? 'বকেয়া' : 'Pay') : t('edit')}</span>
-                              </button>
-                            )}
-                            {isAdmin && (
-                              confirmDeleteFeeId === f.id ? (
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    disabled={saving}
-                                    onClick={() => void handleDeleteFee(f)}
-                                    className="px-2 py-1 rounded-md bg-rose-700 text-white text-[11px]"
-                                  >
-                                    {lang === 'bn' ? 'হ্যাঁ' : 'Yes'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteFeeId(null)}
-                                    className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px]"
-                                  >
-                                    {t('cancel')}
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteFeeId(f.id)}
-                                  title={t('delete')}
-                                  className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {filteredFees.length === 0 && (
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {consolidatedStudentFees.length === 0 && (
                     <tr>
                       <td colSpan={7} className="py-10 text-center text-slate-500">
                         {lang === 'bn'
                           ? tableClassFilter === 'All'
                             ? 'এখনও কোনো ফি রেকর্ড যুক্ত হয়নি। উপরের ফর্ম থেকে ফি সংগ্রহ করুন।'
-                            : `${tableClassFilter} শ্রেণির কোনো ফি রেকর্ড পাওয়া যায়নি।`
-                          : 'No fee records match the selected class filter.'}
+                            : `${tableClassFilter} শ্রেণির কোনো শিক্ষার্থী বা ফি রেকর্ড পাওয়া যায়নি।`
+                          : 'No student fee records match the selected class filter.'}
                       </td>
                     </tr>
                   )}
                 </tbody>
               </table>
             </div>
+
+            {/* Consolidated Single-Student Fee Account Modal (All Fees, Receipts, Partial Pay, Edit, Delete) */}
+            {inspectedStudentFeeAccount && (
+              <div className="fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 no-print">
+                <div className="max-w-4xl w-full max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5 text-xs">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <h2 className="text-base sm:text-lg font-bold text-slate-950 dark:text-white">
+                        {lang === 'bn'
+                          ? inspectedStudentFeeAccount.studentNameBn
+                          : inspectedStudentFeeAccount.studentNameEn}
+                      </h2>
+                      <p className="font-mono text-slate-500">
+                        {inspectedStudentFeeAccount.studentCode} · {inspectedStudentFeeAccount.className}
+                        {inspectedStudentFeeAccount.section ? `-${inspectedStudentFeeAccount.section}` : ''}
+                        {inspectedStudentFeeAccount.roll ? ` · Roll ${inspectedStudentFeeAccount.roll}` : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setInspectFeeStudentId(null)}
+                      className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] text-slate-500">
+                        {lang === 'bn' ? 'মোট হিসাব' : 'Total Entries'}
+                      </p>
+                      <p className="text-sm font-bold font-mono">{inspectedStudentFeeAccount.fees.length}</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] text-slate-500">
+                        {lang === 'bn' ? 'মোট প্রদেয়' : 'Net Payable'}
+                      </p>
+                      <p className="text-sm font-bold font-mono">
+                        ৳{inspectedStudentFeeAccount.totalDue.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] text-slate-500">
+                        {lang === 'bn' ? 'মোট পরিশোধিত' : 'Total Paid'}
+                      </p>
+                      <p className="text-sm font-bold font-mono text-emerald-700 dark:text-emerald-400">
+                        ৳{inspectedStudentFeeAccount.totalPaid.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] text-slate-500">
+                        {lang === 'bn' ? 'মোট বকেয়া' : 'Balance Due'}
+                      </p>
+                      <p className="text-sm font-bold font-mono text-amber-700 dark:text-amber-400">
+                        ৳{inspectedStudentFeeAccount.totalBalance.toLocaleString()}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                    <table className="w-full min-w-[680px] text-left text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <tr>
+                          <th className="py-2.5 px-3 font-medium">Receipt</th>
+                          <th className="py-2.5 px-3 font-medium">Fee &amp; Period</th>
+                          <th className="py-2.5 px-3 font-medium text-right">Due</th>
+                          <th className="py-2.5 px-3 font-medium text-right">Paid</th>
+                          <th className="py-2.5 px-3 font-medium">Status</th>
+                          <th className="py-2.5 px-3 font-medium text-right">
+                            {lang === 'bn' ? 'রসিদ (PDF / প্রিন্ট)' : 'Receipt & Actions'}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {inspectedStudentFeeAccount.fees.map((f) => {
+                          const balance = Math.max(
+                            0,
+                            (f.amountDue || 0) - (f.discount || 0) + (f.fine || 0) - (f.amountPaid || 0)
+                          );
+                          const canEditFee = isAdmin || f.status !== 'Paid';
+                          return (
+                            <tr key={f.id}>
+                              <td className="py-2.5 px-3 font-mono">{f.receiptNo || '-'}</td>
+                              <td className="py-2.5 px-3">
+                                {f.feeType} · {f.monthLabel}
+                                {f.subject ? ` · ${f.subject}` : ''}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                                <p>৳{f.amountDue}</p>
+                                {balance > 0 && (
+                                  <p className="text-[10px] text-amber-700 dark:text-amber-400">
+                                    {lang === 'bn' ? `বকেয়া ৳${balance}` : `Bal ৳${balance}`}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">
+                                ৳{f.amountPaid}
+                              </td>
+                              <td
+                                className={`py-2.5 px-3 font-semibold ${
+                                  f.status === 'Paid'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : f.status === 'Partial'
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : 'text-rose-700 dark:text-rose-400'
+                                }`}
+                              >
+                                {f.status}
+                              </td>
+                              <td className="py-2.5 px-3 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDownloadPdf(f)}
+                                    disabled={downloadingPdfId === f.id}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 text-[11px] font-medium disabled:opacity-50"
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    <span>{downloadingPdfId === f.id ? '...' : 'PDF'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveReceipt(f)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    <span>{lang === 'bn' ? 'প্রিন্ট' : 'Receipt'}</span>
+                                  </button>
+                                  {canEditFee && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditFee(f)}
+                                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
+                                    >
+                                      <Edit3 className="w-3 h-3" />
+                                      <span>{balance > 0 ? (lang === 'bn' ? 'বকেয়া' : 'Pay') : t('edit')}</span>
+                                    </button>
+                                  )}
+                                  {isAdmin &&
+                                    (confirmDeleteFeeId === f.id ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={saving}
+                                          onClick={() => void handleDeleteFee(f)}
+                                          className="px-2 py-1 rounded-md bg-rose-700 text-white text-[11px]"
+                                        >
+                                          {lang === 'bn' ? 'হ্যাঁ' : 'Yes'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteFeeId(null)}
+                                          className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px]"
+                                        >
+                                          {t('cancel')}
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteFeeId(f.id)}
+                                        title={t('delete')}
+                                        className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    ))}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {inspectedStudentFeeAccount.fees.length === 0 && (
+                          <tr>
+                            <td colSpan={6} className="py-8 text-center text-slate-500">
+                              {lang === 'bn'
+                                ? 'এই শিক্ষার্থীর কোনো ফি রেকর্ড এখনও যুক্ত হয়নি।'
+                                : 'No fee records found for this student.'}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="space-y-6">
@@ -1556,7 +1889,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         </div>
       )}
 
-      {/* Super Admin Password-Protected Clear All Accounts Modal */}
+      {/* Super Admin Google Sign-In Protected Clear All Accounts Modal */}
       {purgeModalOpen && isSuperAdmin && (
         <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4 no-print">
           <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900 p-6 space-y-4 text-xs">
@@ -1584,100 +1917,51 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                 : `Warning: This will permanently delete all ${fees.length} student fee records and ${ledger.length} daily cashbook entries.`}
             </div>
 
-            {purgePwdStatus.loading ? (
-              <p className="py-4 text-center text-slate-500">Checking security status...</p>
-            ) : !purgePwdStatus.configured ? (
-              <form onSubmit={handleSetupPurgePassword} className="space-y-3">
-                <p className="text-slate-600 dark:text-slate-300 flex items-center gap-1.5 font-medium">
-                  <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>
-                    {lang === 'bn'
-                      ? 'প্রথমবার ব্যবহারের জন্য Super Admin হিসাব মোছার পাসওয়ার্ড নির্ধারণ করুন:'
-                      : 'Set your Super Admin finance purge password for the first time:'}
-                  </span>
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 space-y-1.5 text-slate-700 dark:text-slate-300 leading-relaxed">
+              <p className="font-semibold text-slate-900 dark:text-white">
+                {lang === 'bn'
+                  ? 'Google Sign-In যাচাইকরণ আবশ্যক'
+                  : 'Super Admin Google Sign-In Verification'}
+              </p>
+              <p>
+                {lang === 'bn'
+                  ? 'নিরাপত্তার জন্য পোর্টালের Super Admin Google অ্যাকাউন্ট দিয়ে পুনরায় সাইন-ইন করে সকল হিসাব স্থায়ীভাবে মুছে ফেলা নিশ্চিত করুন।'
+                  : 'Re-authenticate with your Super Admin Google account via Google Sign-In to authorize permanent deletion of all financial records.'}
+              </p>
+              {user.email && (
+                <p className="font-mono text-[11px] text-emerald-800 dark:text-emerald-400 pt-1">
+                  Super Admin: {user.email}
                 </p>
-                <div>
-                  <label className="block mb-1 font-medium">
-                    {lang === 'bn' ? 'নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)' : 'New Password (min 6 chars)'}
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={setupNewPwd}
-                    onChange={(e) => setSetupNewPwd(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-medium">
-                    {lang === 'bn' ? 'পাসওয়ার্ড নিশ্চিত করুন' : 'Confirm Password'}
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={setupConfirmPwd}
-                    onChange={(e) => setSetupConfirmPwd(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-                {purgeError && <p className="text-rose-600 font-medium">{purgeError}</p>}
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setPurgeModalOpen(false)}
-                    className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700"
-                  >
-                    {t('cancel')}
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={purgeBusy}
-                    className="px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-                  >
-                    {purgeBusy ? '...' : lang === 'bn' ? 'পাসওয়ার্ড সংরক্ষণ করুন' : 'Save Password'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <form onSubmit={handleConfirmPurgeAll} className="space-y-3">
-                <div>
-                  <label className="block mb-1 font-medium">
-                    {lang === 'bn'
-                      ? 'Super Admin হিসাব মোছার পাসওয়ার্ড দিন'
-                      : 'Enter Super Admin Finance Password'}
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={purgePassword}
-                    onChange={(e) => setPurgePassword(e.target.value)}
-                    placeholder="••••••"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-                {purgeError && <p className="text-rose-600 font-medium">{purgeError}</p>}
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setPurgeModalOpen(false)}
-                    className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700"
-                  >
-                    {t('cancel')}
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={purgeBusy}
-                    className="px-4 py-2 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-600 disabled:opacity-50"
-                  >
-                    {purgeBusy
-                      ? '...'
-                      : lang === 'bn'
-                        ? 'সকল হিসাব মুছে ফেলুন'
-                        : 'Confirm Clear All Accounts'}
-                  </button>
-                </div>
-              </form>
-            )}
+              )}
+            </div>
+
+            {purgeError && <p className="text-rose-600 font-medium">{purgeError}</p>}
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPurgeModalOpen(false)}
+                disabled={purgeBusy}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-50"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={handleGoogleVerifiedPurgeAll}
+                disabled={purgeBusy}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-600 disabled:opacity-50"
+              >
+                <LogIn className="w-4 h-4" />
+                {purgeBusy
+                  ? lang === 'bn'
+                    ? 'Google যাচাই ও মুছে ফেলা হচ্ছে...'
+                    : 'Verifying & Clearing...'
+                  : lang === 'bn'
+                    ? 'Google Sign-In দিয়ে সকল হিসাব মুছুন'
+                    : 'Verify with Google Sign-In & Clear All'}
+              </button>
+            </div>
           </div>
         </div>
       )}

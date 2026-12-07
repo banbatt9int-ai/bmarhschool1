@@ -1,8 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Plus, Printer, CheckCircle2 } from 'lucide-react';
-import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import {
+  Plus,
+  Printer,
+  CheckCircle2,
+  Eye,
+  Edit3,
+  Trash2,
+  X,
+  Award,
+  Search,
+} from 'lucide-react';
+import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import type {
   ExamMark,
   Language,
@@ -53,6 +64,16 @@ function computeGrade(marks: number, full: number, pass = 33): { grade: string; 
   if (pct >= 40) return { grade: 'C', gpa: 2.0 };
   if (pct >= 33) return { grade: 'D', gpa: 1.0 };
   return { grade: 'F', gpa: 0.0 };
+}
+
+function gpaToLetterGrade(gpa: number): string {
+  if (gpa >= 5.0) return 'A+';
+  if (gpa >= 4.0) return 'A';
+  if (gpa >= 3.5) return 'A-';
+  if (gpa >= 3.0) return 'B';
+  if (gpa >= 2.0) return 'C';
+  if (gpa >= 1.0) return 'D';
+  return 'F';
 }
 
 const STANDARD_SUBJECTS = [
@@ -150,7 +171,13 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [tableClassFilter, setTableClassFilter] = useState<string>('All');
   const [filterExamEn, setFilterExamEn] = useState('All');
+  const [tableSearch, setTableSearch] = useState('');
+  const [inspectStudentId, setInspectStudentId] = useState<string | null>(null);
+  const [inspectTab, setInspectTab] = useState<'subjects' | 'marksheet'>('subjects');
+  const [confirmDeleteMarkId, setConfirmDeleteMarkId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
 
   const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
   const canPublish =
@@ -158,6 +185,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
 
   const handleClassChange = (nextClass: string) => {
     setSelectedClass(nextClass);
+    setTableClassFilter(nextClass);
     const firstInClass = students.find((s) => s.className === nextClass);
     setSelectedStudentId(firstInClass?.id || '');
   };
@@ -325,9 +353,283 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     }
   };
 
+  const handleEditMarkFromStudent = (mark: ExamMark) => {
+    setSelectedClass(mark.className);
+    setSelectedStudentId(mark.studentId);
+    setExamNameBn(mark.examNameBn);
+    setExamNameEn(mark.examNameEn);
+    const presetMatched = examPresets.some((p) => p.en === mark.examNameEn || p.bn === mark.examNameBn);
+    setCustomExamMode(!presetMatched);
+    setSubject(mark.subject);
+    const subjMatched = subjectOptions.some((s) => s.value === mark.subject);
+    setCustomSubjectMode(!subjMatched);
+    setMarksObtained(mark.marksObtained);
+    setFullMarks(mark.fullMarks);
+    setPassMarks(mark.passMarks);
+    setPublished(mark.published);
+    setInspectStudentId(null);
+    setSavedNotice(null);
+    setSaveError(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handlePublishStudentDrafts = async (marksToPublish: ExamMark[]) => {
+    if (!canPublish) return;
+    const drafts = marksToPublish.filter((m) => !m.published);
+    if (drafts.length === 0) return;
+    setBusyAction(true);
+    try {
+      const now = serverTimestamp();
+      const actorUid = auth.currentUser?.uid || user.uid;
+      for (let i = 0; i < drafts.length; i += 350) {
+        const chunk = drafts.slice(i, i + 350);
+        const batch = writeBatch(db);
+        chunk.forEach((m) => {
+          batch.update(doc(db, 'exam_marks', m.id), {
+            marksObtained: m.marksObtained,
+            grade: m.grade,
+            gpa: m.gpa,
+            published: true,
+            updatedAt: now,
+          });
+        });
+        await batch.commit();
+      }
+      const logBatch = writeBatch(db);
+      logBatch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'PUBLISH_STUDENT_MARKS',
+        module: 'exam_marks',
+        targetId: drafts[0].studentId,
+        summary: `Published ${drafts.length} draft mark(s) for ${drafts[0].studentCode}`.slice(0, 500),
+        actorUid,
+        actorEmail: (user.email || '').slice(0, 200),
+        actorRole: user.role,
+        createdAt: now,
+      });
+      await logBatch.commit();
+      setSavedNotice(
+        lang === 'bn'
+          ? `${drafts.length}টি ফলাফল অনুমোদন ও প্রকাশ করা হয়েছে।`
+          : `Published ${drafts.length} mark record(s).`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'exam_marks');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleDeleteMark = async (mark: ExamMark) => {
+    if (!isAdmin) return;
+    setBusyAction(true);
+    try {
+      await deleteDoc(doc(db, 'exam_marks', mark.id));
+      const actorUid = auth.currentUser?.uid || user.uid;
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'DELETE_EXAM_MARK',
+        module: 'exam_marks',
+        targetId: mark.id,
+        summary: `Deleted mark (${mark.subject}: ${mark.marksObtained}/${mark.fullMarks}) for ${mark.studentCode}`.slice(
+          0,
+          500
+        ),
+        actorUid,
+        actorEmail: (user.email || '').slice(0, 200),
+        actorRole: user.role,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setConfirmDeleteMarkId(null);
+      setSavedNotice(
+        lang === 'bn'
+          ? `${mark.subject}-এর নম্বর মুছে ফেলা হয়েছে।`
+          : `Deleted ${mark.subject} mark entry.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `exam_marks/${mark.id}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const distinctSavedExams = Array.from(new Set(examMarks.map((m) => m.examNameEn).filter(Boolean)));
-  const visibleMarks =
-    filterExamEn === 'All' ? examMarks : examMarks.filter((m) => m.examNameEn === filterExamEn);
+  const allResultClasses = Array.from(
+    new Set([
+      ...effectiveClasses,
+      ...examMarks.map((m) => m.className).filter(Boolean),
+    ])
+  );
+
+  interface ConsolidatedStudentResult {
+    studentId: string;
+    studentCode: string;
+    studentNameBn: string;
+    studentNameEn: string;
+    className: string;
+    section: string;
+    roll: string;
+    studentRecord?: StudentPrivateRecord;
+    marks: ExamMark[];
+    examLabels: string[];
+    totalObtained: number;
+    totalFull: number;
+    pct: number;
+    hasFail: boolean;
+    overallGpa: number;
+    overallGrade: string;
+    publishedCount: number;
+    draftCount: number;
+  }
+
+  const consolidatedStudentResults = useMemo<ConsolidatedStudentResult[]>(() => {
+    const classFilteredMarks = examMarks.filter((m) => {
+      if (tableClassFilter !== 'All' && m.className !== tableClassFilter) return false;
+      if (filterExamEn !== 'All' && m.examNameEn !== filterExamEn) return false;
+      return true;
+    });
+
+    const map = new Map<string, ConsolidatedStudentResult>();
+
+    // When a specific class is selected, include every student in that class so all class members appear
+    const seedStudents =
+      tableClassFilter === 'All'
+        ? students
+        : students.filter((s) => s.className === tableClassFilter);
+
+    for (const stu of seedStudents) {
+      map.set(stu.id, {
+        studentId: stu.id,
+        studentCode: stu.studentCode,
+        studentNameBn: stu.nameBn,
+        studentNameEn: stu.nameEn,
+        className: stu.className,
+        section: stu.section,
+        roll: stu.roll,
+        studentRecord: stu,
+        marks: [],
+        examLabels: [],
+        totalObtained: 0,
+        totalFull: 0,
+        pct: 0,
+        hasFail: false,
+        overallGpa: 0,
+        overallGrade: '-',
+        publishedCount: 0,
+        draftCount: 0,
+      });
+    }
+
+    for (const m of classFilteredMarks) {
+      let bucket = map.get(m.studentId);
+      if (!bucket) {
+        const matchedStu = students.find((s) => s.id === m.studentId);
+        bucket = {
+          studentId: m.studentId,
+          studentCode: m.studentCode,
+          studentNameBn: m.studentNameBn,
+          studentNameEn: m.studentNameEn,
+          className: m.className,
+          section: m.section,
+          roll: m.roll,
+          studentRecord: matchedStu,
+          marks: [],
+          examLabels: [],
+          totalObtained: 0,
+          totalFull: 0,
+          pct: 0,
+          hasFail: false,
+          overallGpa: 0,
+          overallGrade: '-',
+          publishedCount: 0,
+          draftCount: 0,
+        };
+        map.set(m.studentId, bucket);
+      }
+      bucket.marks.push(m);
+    }
+
+    const q = tableSearch.trim().toLowerCase();
+    const list: ConsolidatedStudentResult[] = [];
+
+    for (const entry of map.values()) {
+      // If All Classes is selected and no exam filter is active, hide students with 0 marks unless searching
+      if (tableClassFilter === 'All' && entry.marks.length === 0 && !q) {
+        continue;
+      }
+
+      if (q) {
+        const matchesQuery =
+          entry.studentNameBn.toLowerCase().includes(q) ||
+          entry.studentNameEn.toLowerCase().includes(q) ||
+          entry.studentCode.toLowerCase().includes(q) ||
+          entry.roll.toLowerCase().includes(q);
+        if (!matchesQuery) continue;
+      }
+
+      const examSet = new Set<string>();
+      let obt = 0;
+      let full = 0;
+      let gpaSum = 0;
+      let fail = false;
+      let pubCount = 0;
+      let drfCount = 0;
+
+      for (const m of entry.marks) {
+        examSet.add(lang === 'bn' ? m.examNameBn || m.examNameEn : m.examNameEn || m.examNameBn);
+        obt += Number(m.marksObtained || 0);
+        full += Number(m.fullMarks || 0);
+        gpaSum += Number(m.gpa || 0);
+        if (Number(m.marksObtained) < Number(m.passMarks) || m.grade === 'F') {
+          fail = true;
+        }
+        if (m.published) pubCount += 1;
+        else drfCount += 1;
+      }
+
+      const pct = full > 0 ? (obt / full) * 100 : 0;
+      const gpa = entry.marks.length === 0 || fail ? 0 : gpaSum / entry.marks.length;
+      const grade = entry.marks.length === 0 ? '-' : fail ? 'F' : gpaToLetterGrade(gpa);
+
+      list.push({
+        ...entry,
+        examLabels: Array.from(examSet),
+        totalObtained: obt,
+        totalFull: full,
+        pct,
+        hasFail: fail,
+        overallGpa: gpa,
+        overallGrade: grade,
+        publishedCount: pubCount,
+        draftCount: drfCount,
+      });
+    }
+
+    list.sort((a, b) => {
+      const clsCmp = a.className.localeCompare(b.className);
+      if (clsCmp !== 0) return clsCmp;
+      return a.roll.localeCompare(b.roll, undefined, { numeric: true });
+    });
+
+    return list;
+  }, [examMarks, students, tableClassFilter, filterExamEn, tableSearch, lang]);
+
+  const classWithMarks = consolidatedStudentResults.filter((r) => r.marks.length > 0);
+  const classPassedCount = classWithMarks.filter((r) => !r.hasFail).length;
+  const classFailedCount = classWithMarks.filter((r) => r.hasFail).length;
+  const classAvgPct =
+    classWithMarks.length > 0
+      ? classWithMarks.reduce((s, r) => s + r.pct, 0) / classWithMarks.length
+      : 0;
+
+  const inspectedStudentRow = inspectStudentId
+    ? consolidatedStudentResults.find((r) => r.studentId === inspectStudentId) || null
+    : null;
+
+  const inspectedAllStudentMarks = useMemo(() => {
+    if (!inspectStudentId) return [];
+    return examMarks.filter((m) => m.studentId === inspectStudentId);
+  }, [examMarks, inspectStudentId]);
 
   const selectedBnDropdown = customExamMode
     ? '__custom__'
@@ -574,79 +876,457 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
         </div>
       </form>
 
-      {/* Results Sheet Filter + Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto print-card">
-        {distinctSavedExams.length > 0 && (
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs no-print">
-            <span className="font-semibold text-slate-700 dark:text-slate-300">
-              {lang === 'bn' ? 'সংরক্ষিত ফলাফল তালিকা' : 'Recorded Marks Sheet'}
-            </span>
-            <select
-              value={filterExamEn}
-              onChange={(e) => setFilterExamEn(e.target.value)}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-            >
-              <option value="All">{lang === 'bn' ? 'সকল পরীক্ষা' : 'All Exams'}</option>
-              {distinctSavedExams.map((en) => (
-                <option key={en} value={en}>
-                  {en}
-                </option>
-              ))}
-            </select>
+      {/* Class-Wise Consolidated Saved Results Register (1 Unified Row Per Student) */}
+      <div
+        className={`rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden ${
+          inspectedStudentRow ? 'no-print' : 'print-card'
+        }`}
+      >
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3 text-xs no-print">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {lang === 'bn'
+                  ? 'সংরক্ষিত ফলাফল তালিকা (শ্রেণি ও শিক্ষার্থীভিত্তিক একক হিসাব)'
+                  : 'Saved Results Register (Class-Wise · One Record Per Student)'}
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                {lang === 'bn'
+                  ? 'ড্রপডাউন থেকে শ্রেণি নির্বাচন করে ওই শ্রেণির সকল শিক্ষার্থীর একক সমন্বিত ফলাফল ও ভেতরের সকল বিষয়ের নম্বর দেখুন।'
+                  : 'Select a class to inspect every student’s single consolidated result and drill into all subjects and marksheets.'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={tableClassFilter}
+                onChange={(e) => setTableClassFilter(e.target.value)}
+                aria-label={lang === 'bn' ? 'শ্রেণি নির্বাচন' : 'Filter by Class'}
+                className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium"
+              >
+                <option value="All">{t('allClasses')}</option>
+                {allResultClasses.map((cls) => (
+                  <option key={cls} value={cls}>
+                    {cls}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filterExamEn}
+                onChange={(e) => setFilterExamEn(e.target.value)}
+                aria-label={lang === 'bn' ? 'পরীক্ষা নির্বাচন' : 'Filter by Exam'}
+                className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="All">{lang === 'bn' ? 'সকল পরীক্ষা' : 'All Exams'}</option>
+                {distinctSavedExams.map((en) => (
+                  <option key={en} value={en}>
+                    {en}
+                  </option>
+                ))}
+              </select>
+
+              <div className="relative min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={tableSearch}
+                  onChange={(e) => setTableSearch(e.target.value)}
+                  placeholder={lang === 'bn' ? 'নাম / রোল / আইডি...' : 'Name / Roll / ID...'}
+                  className="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+              </div>
+            </div>
           </div>
-        )}
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-            <tr>
-              <th className="py-3 px-4 font-medium">Student</th>
-              <th className="py-3 px-4 font-medium">Exam</th>
-              <th className="py-3 px-4 font-medium">Subject</th>
-              <th className="py-3 px-4 font-medium text-right">Marks</th>
-              <th className="py-3 px-4 font-medium text-right">Grade / GPA</th>
-              <th className="py-3 px-4 font-medium">Status</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {visibleMarks.map((m) => (
-              <tr key={m.id}>
-                <td className="py-3 px-4">
-                  <p className="font-semibold text-slate-900 dark:text-white">
-                    {lang === 'bn' ? m.studentNameBn : m.studentNameEn}
-                  </p>
-                  <p className="font-mono text-slate-500">
-                    {m.studentCode} · {m.className}-{m.section}
-                  </p>
-                </td>
-                <td className="py-3 px-4">{lang === 'bn' ? m.examNameBn : m.examNameEn}</td>
-                <td className="py-3 px-4">{m.subject}</td>
-                <td className="py-3 px-4 text-right font-mono tabular-nums">
-                  {m.marksObtained} / {m.fullMarks}
-                </td>
-                <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
-                  {m.grade} ({m.gpa.toFixed(2)})
-                </td>
-                <td className="py-3 px-4">
-                  {m.published ? (
-                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Published
-                    </span>
-                  ) : (
-                    <span className="text-amber-700 dark:text-amber-400">Draft</span>
-                  )}
-                </td>
-              </tr>
-            ))}
-            {visibleMarks.length === 0 && (
+
+          {/* Class Summary Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <p className="text-[11px] text-slate-500">
+                {lang === 'bn' ? 'তালিকাভুক্ত শিক্ষার্থী' : 'Students Listed'}
+              </p>
+              <p className="text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {consolidatedStudentResults.length}{' '}
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({classWithMarks.length} {lang === 'bn' ? 'জনের নম্বর আছে' : 'with marks'})
+                </span>
+              </p>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <p className="text-[11px] text-slate-500">{lang === 'bn' ? 'উত্তীর্ণ' : 'Passed'}</p>
+              <p className="text-sm font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                {classPassedCount}
+              </p>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <p className="text-[11px] text-slate-500">{lang === 'bn' ? 'অকৃতকার্য' : 'Failed'}</p>
+              <p className="text-sm font-bold font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                {classFailedCount}
+              </p>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <p className="text-[11px] text-slate-500">{lang === 'bn' ? 'শ্রেণির গড় হার' : 'Class Average'}</p>
+              <p className="text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {classAvgPct.toFixed(1)}%
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[780px] text-left text-xs">
+            <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
               <tr>
-                <td colSpan={6} className="py-10 text-center text-slate-500">
-                  {lang === 'bn' ? 'এখনও কোনো পরীক্ষার নম্বর এন্ট্রি হয়নি।' : 'No exam marks recorded yet.'}
-                </td>
+                <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'শিক্ষার্থী ও রোল' : 'Student & Roll'}</th>
+                <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'পরীক্ষা ও বিষয়' : 'Exams & Subjects'}</th>
+                <th className="py-3 px-4 font-medium text-right">{lang === 'bn' ? 'মোট নম্বর' : 'Total Marks'}</th>
+                <th className="py-3 px-4 font-medium text-right">{lang === 'bn' ? 'সামগ্রিক গ্রেড / GPA' : 'Overall Grade / GPA'}</th>
+                <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'অবস্থা' : 'Status'}</th>
+                <th className="py-3 px-4 font-medium text-right no-print">{lang === 'bn' ? 'সকল হিসাব' : 'All Details'}</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {consolidatedStudentResults.map((row) => (
+                <tr
+                  key={row.studentId}
+                  className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                >
+                  <td className="py-3 px-4">
+                    <p className="font-semibold text-slate-900 dark:text-white">
+                      {lang === 'bn' ? row.studentNameBn : row.studentNameEn}
+                    </p>
+                    <p className="font-mono text-[11px] text-slate-500">
+                      {row.studentCode} · {row.className}-{row.section} · Roll {row.roll}
+                    </p>
+                  </td>
+                  <td className="py-3 px-4">
+                    {row.marks.length === 0 ? (
+                      <span className="text-slate-400">
+                        {lang === 'bn' ? 'নম্বর এন্ট্রি হয়নি' : 'No marks entered'}
+                      </span>
+                    ) : (
+                      <div className="space-y-0.5">
+                        <p className="font-medium text-slate-800 dark:text-slate-200">
+                          {lang === 'bn'
+                            ? `${row.examLabels.length}টি পরীক্ষা · ${row.marks.length}টি বিষয়`
+                            : `${row.examLabels.length} exam(s) · ${row.marks.length} subject(s)`}
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate max-w-[240px]">
+                          {row.examLabels.join(', ')}
+                        </p>
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums">
+                    {row.marks.length > 0 ? (
+                      <div>
+                        <p className="font-semibold text-slate-900 dark:text-white">
+                          {row.totalObtained} / {row.totalFull}
+                        </p>
+                        <p className="text-[11px] text-slate-500">{row.pct.toFixed(1)}%</p>
+                      </div>
+                    ) : (
+                      <span className="text-slate-400">-</span>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
+                    {row.marks.length > 0 ? (
+                      <span
+                        className={
+                          row.hasFail
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-800 dark:text-emerald-400'
+                        }
+                      >
+                        {row.overallGrade} ({row.overallGpa.toFixed(2)})
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">-</span>
+                    )}
+                  </td>
+                  <td className="py-3 px-4">
+                    {row.marks.length === 0 ? (
+                      <span className="text-slate-400">-</span>
+                    ) : row.draftCount === 0 ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {lang === 'bn' ? 'প্রকাশিত' : 'Published'}
+                      </span>
+                    ) : row.publishedCount > 0 ? (
+                      <span className="text-amber-700 dark:text-amber-400 font-medium">
+                        {lang === 'bn'
+                          ? `আংশিক (${row.publishedCount}/${row.marks.length})`
+                          : `Partial (${row.publishedCount}/${row.marks.length})`}
+                      </span>
+                    ) : (
+                      <span className="text-amber-700 dark:text-amber-400">
+                        {lang === 'bn' ? 'খসড়া (Draft)' : 'Draft'}
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 text-right no-print">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectStudentId(row.studentId);
+                        setInspectTab('subjects');
+                        setConfirmDeleteMarkId(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 text-white text-[11px] font-medium hover:bg-emerald-800 whitespace-nowrap"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      {lang === 'bn' ? 'সকল হিসাব দেখুন' : 'View All Results'}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {consolidatedStudentResults.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-slate-500">
+                    {lang === 'bn'
+                      ? tableClassFilter === 'All'
+                        ? 'এখনও কোনো পরীক্ষার নম্বর এন্ট্রি হয়নি।'
+                        : `${tableClassFilter} শ্রেণির কোনো শিক্ষার্থী বা ফলাফল পাওয়া যায়নি।`
+                      : 'No student exam records match the selected class filter.'}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
+
+      {/* Consolidated Student Exam Account & Marksheet Modal */}
+      {inspectedStudentRow && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 print:static print:bg-transparent print:p-0 print:block">
+          <div className="max-w-4xl w-full max-h-[92vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5 text-xs print:max-w-none print:max-h-none print:overflow-visible print:border-0 print:p-0">
+            <div className="flex items-start justify-between gap-4 no-print">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-950 dark:text-white">
+                  {lang === 'bn' ? inspectedStudentRow.studentNameBn : inspectedStudentRow.studentNameEn}
+                </h2>
+                <p className="font-mono text-slate-500">
+                  {inspectedStudentRow.studentCode} · {inspectedStudentRow.className}-
+                  {inspectedStudentRow.section} · Roll {inspectedStudentRow.roll}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectStudentId(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Summary KPI Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 no-print">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'মোট পরীক্ষা / বিষয়' : 'Exams / Subjects'}
+                </p>
+                <p className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+                  {inspectedStudentRow.examLabels.length} / {inspectedStudentRow.marks.length}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'মোট প্রাপ্ত নম্বর' : 'Total Obtained'}
+                </p>
+                <p className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+                  {inspectedStudentRow.totalObtained} / {inspectedStudentRow.totalFull}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'গ্রেড ও GPA' : 'Grade & GPA'}
+                </p>
+                <p
+                  className={`text-sm font-bold font-mono ${
+                    inspectedStudentRow.hasFail
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-emerald-800 dark:text-emerald-400'
+                  }`}
+                >
+                  {inspectedStudentRow.overallGrade} ({inspectedStudentRow.overallGpa.toFixed(2)})
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'শতকরা হার' : 'Percentage'}
+                </p>
+                <p className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+                  {inspectedStudentRow.pct.toFixed(1)}%
+                </p>
+              </div>
+            </div>
+
+            {/* Modal View Tabs + Quick Publish */}
+            <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+              <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setInspectTab('subjects')}
+                  className={`px-3 py-1.5 rounded-md font-medium ${
+                    inspectTab === 'subjects'
+                      ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {lang === 'bn' ? 'সকল বিষয়ের নম্বর ও সম্পাদনা' : 'All Subject Marks & Edit'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectTab('marksheet')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium ${
+                    inspectTab === 'marksheet'
+                      ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Award className="w-3.5 h-3.5" />
+                  {lang === 'bn' ? 'পরীক্ষাভিত্তিক অফিসিয়াল মার্কশিট' : 'Official Exam Marksheet'}
+                </button>
+              </div>
+
+              {canPublish && inspectedStudentRow.draftCount > 0 && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => handlePublishStudentDrafts(inspectedStudentRow.marks)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {busyAction
+                    ? '...'
+                    : lang === 'bn'
+                      ? `সকল খসড়া প্রকাশ করুন (${inspectedStudentRow.draftCount})`
+                      : `Publish All Drafts (${inspectedStudentRow.draftCount})`}
+                </button>
+              )}
+            </div>
+
+            {inspectTab === 'subjects' ? (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                <table className="w-full min-w-[640px] text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-3 font-medium">{lang === 'bn' ? 'পরীক্ষা' : 'Exam'}</th>
+                      <th className="py-2.5 px-3 font-medium">{lang === 'bn' ? 'বিষয়' : 'Subject'}</th>
+                      <th className="py-2.5 px-3 font-medium text-right">{lang === 'bn' ? 'নম্বর' : 'Marks'}</th>
+                      <th className="py-2.5 px-3 font-medium text-right">GPA / Grade</th>
+                      <th className="py-2.5 px-3 font-medium">{lang === 'bn' ? 'অবস্থা' : 'Status'}</th>
+                      <th className="py-2.5 px-3 font-medium text-right no-print">{lang === 'bn' ? 'কার্যক্রম' : 'Actions'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(filterExamEn === 'All' ? inspectedAllStudentMarks : inspectedStudentRow.marks).map((m) => (
+                      <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3">{lang === 'bn' ? m.examNameBn : m.examNameEn}</td>
+                        <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-white">{m.subject}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          {m.marksObtained} / {m.fullMarks}{' '}
+                          <span className="text-[10px] text-slate-400">(Pass {m.passMarks})</span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">
+                          {m.grade} ({Number(m.gpa).toFixed(2)})
+                        </td>
+                        <td className="py-2.5 px-3">
+                          {m.published ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              {lang === 'bn' ? 'প্রকাশিত' : 'Published'}
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 dark:text-amber-400">
+                              {lang === 'bn' ? 'খসড়া' : 'Draft'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right no-print">
+                          <div className="inline-flex items-center gap-1.5">
+                            {(canPublish || !m.published) && (
+                              <button
+                                type="button"
+                                onClick={() => handleEditMarkFromStudent(m)}
+                                title={lang === 'bn' ? 'সম্পাদনা' : 'Edit'}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                {lang === 'bn' ? 'সম্পাদনা' : 'Edit'}
+                              </button>
+                            )}
+                            {isAdmin &&
+                              (confirmDeleteMarkId === m.id ? (
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => handleDeleteMark(m)}
+                                  className="px-2 py-1 rounded bg-rose-700 text-white text-[11px] font-medium"
+                                >
+                                  {lang === 'bn' ? 'নিশ্চিত?' : 'Confirm?'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteMarkId(m.id)}
+                                  title={t('delete')}
+                                  className="p-1.5 rounded hover:bg-rose-50 text-rose-600"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {(filterExamEn === 'All' ? inspectedAllStudentMarks : inspectedStudentRow.marks).length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-8 text-center text-slate-500">
+                          {lang === 'bn'
+                            ? 'এই শিক্ষার্থীর কোনো বিষয়ের নম্বর এখনও যুক্ত হয়নি।'
+                            : 'No subject marks entered for this student yet.'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <ExamMarksheetSection
+                lang={lang}
+                settings={settings}
+                student={
+                  inspectedStudentRow.studentRecord || {
+                    id: inspectedStudentRow.studentId,
+                    studentCode: inspectedStudentRow.studentCode,
+                    admissionNo: inspectedStudentRow.studentCode,
+                    nameBn: inspectedStudentRow.studentNameBn,
+                    nameEn: inspectedStudentRow.studentNameEn,
+                    className: inspectedStudentRow.className,
+                    section: inspectedStudentRow.section,
+                    roll: inspectedStudentRow.roll,
+                    academicYear: settings.academicYear || '2026',
+                    gender: 'Other',
+                    dob: '',
+                    address: '',
+                    guardianName: '',
+                    guardianRelation: '',
+                    guardianPhone: '',
+                    guardianWhatsapp: '',
+                    guardianOptIn: true,
+                    admissionDate: '',
+                    status: 'Active',
+                  }
+                }
+                examMarks={inspectedAllStudentMarks}
+              />
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
+
 

@@ -800,33 +800,49 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
 
       {/* Quiet Institutional Footer */}
       <footer className="mt-auto border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-        <div className="max-w-7xl mx-auto px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <div className="flex items-center gap-3">
-            <span className="font-semibold text-slate-900 dark:text-white">{schoolName}</span>
-            <span aria-hidden="true">·</span>
-            <span>EIIN {settings.eiin}</span>
+        <div className="max-w-7xl mx-auto px-6 py-7 space-y-4 text-xs text-slate-500 dark:text-slate-400">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <span className="font-semibold text-slate-900 dark:text-white">{schoolName}</span>
+              <span aria-hidden="true">·</span>
+              <span>EIIN {settings.eiin}</span>
+            </div>
+            <div className="flex items-center gap-6">
+              <a href="#notices" className="hover:text-slate-900 dark:hover:text-white">
+                {t('notices')}
+              </a>
+              <a href="#directory" className="hover:text-slate-900 dark:hover:text-white">
+                {t('directory')}
+              </a>
+              <button
+                type="button"
+                onClick={
+                  user
+                    ? onOpenPortal
+                    : () => {
+                        setCredError(null);
+                        setLoginModalOpen(true);
+                      }
+                }
+                className="hover:text-slate-900 dark:hover:text-white font-medium"
+              >
+                {user ? t('openDashboard') : t('portalLogin')}
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-6">
-            <a href="#notices" className="hover:text-slate-900 dark:hover:text-white">
-              {t('notices')}
-            </a>
-            <a href="#directory" className="hover:text-slate-900 dark:hover:text-white">
-              {t('directory')}
-            </a>
-            <button
-              type="button"
-              onClick={
-                user
-                  ? onOpenPortal
-                  : () => {
-                      setCredError(null);
-                      setLoginModalOpen(true);
-                    }
-              }
-              className="hover:text-slate-900 dark:hover:text-white font-medium"
-            >
-              {user ? t('openDashboard') : t('portalLogin')}
-            </button>
+
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-900 text-center">
+            <span>
+              Developed by{' '}
+              <a
+                href="https://www.facebook.com/sajiba.molla.115143"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-emerald-800 dark:text-emerald-400 hover:underline"
+              >
+                Sajib Mulla
+              </a>
+            </span>
           </div>
         </div>
       </footer>

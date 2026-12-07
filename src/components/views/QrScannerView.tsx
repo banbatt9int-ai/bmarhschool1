@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import {
   Camera,
@@ -10,6 +10,9 @@ import {
   ShieldAlert,
   Volume2,
   VolumeX,
+  Eye,
+  Search,
+  X,
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
@@ -131,6 +134,13 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   const [newDeviceName, setNewDeviceName] = useState('');
   const [newDeviceLocation, setNewDeviceLocation] = useState('');
+  const [attendanceDate, setAttendanceDate] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [attendanceClassFilter, setAttendanceClassFilter] = useState<string>('All');
+  const [attendanceSearch, setAttendanceSearch] = useState<string>('');
+  const [inspectAttendanceId, setInspectAttendanceId] = useState<string | null>(null);
+
   const [soundPreset, setSoundPreset] = useState<SoundPreset>(() => {
     const saved = localStorage.getItem('provati_scanner_sound');
     return saved === 'bell' || saved === 'melody' || saved === 'click' || saved === 'mute'
@@ -149,6 +159,254 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   useEffect(() => {
     localStorage.setItem('provati_scanner_volume', String(soundVolume));
   }, [soundVolume]);
+
+  const classOptions = useMemo(() => {
+    const set = new Set<string>(['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10']);
+    students.forEach((s) => {
+      if (s.className) set.add(s.className);
+    });
+    return Array.from(set).sort();
+  }, [students]);
+
+  interface ConsolidatedDailyAttendanceRow {
+    personId: string;
+    personType: 'student' | 'teacher' | 'staff';
+    code: string;
+    nameBn: string;
+    nameEn: string;
+    className: string;
+    section: string;
+    roll?: string;
+    events: AttendanceEvent[];
+    entryEvents: AttendanceEvent[];
+    exitEvents: AttendanceEvent[];
+    firstEntry?: AttendanceEvent;
+    lastExit?: AttendanceEvent;
+    latestScan?: AttendanceEvent;
+    hasLate: boolean;
+    hasEarlyExit: boolean;
+    status: 'Present' | 'Late' | 'Exited' | 'Absent';
+  }
+
+  const consolidatedDailyAttendance = useMemo<ConsolidatedDailyAttendanceRow[]>(() => {
+    const dateEvents = attendance.filter((ev) => ev.date === attendanceDate);
+    const eventsByPerson = new Map<string, AttendanceEvent[]>();
+    for (const ev of dateEvents) {
+      const list = eventsByPerson.get(ev.studentId) || [];
+      list.push(ev);
+      eventsByPerson.set(ev.studentId, list);
+    }
+
+    const studentMap = new Map<string, StudentPrivateRecord>();
+    students.forEach((s) => studentMap.set(s.id, s));
+
+    const teacherMap = new Map<string, TeacherPrivateRecord>();
+    teachers.forEach((tch) => teacherMap.set(tch.id, tch));
+
+    const rowMap = new Map<string, ConsolidatedDailyAttendanceRow>();
+
+    const buildRow = (
+      personId: string,
+      personEvents: AttendanceEvent[],
+      stu?: StudentPrivateRecord,
+      tch?: TeacherPrivateRecord
+    ): ConsolidatedDailyAttendanceRow => {
+      const sortedAsc = [...personEvents].sort((a, b) => {
+        const tCmp = (a.timeLabel || '').localeCompare(b.timeLabel || '');
+        if (tCmp !== 0) return tCmp;
+        return (a.operationId || a.id).localeCompare(b.operationId || b.id);
+      });
+      const sortedDesc = [...sortedAsc].reverse();
+
+      const entryEvents = sortedAsc.filter(
+        (e) =>
+          e.eventType === 'Entry' ||
+          e.eventType === 'Manual_Present' ||
+          e.eventType === 'Manual_Late'
+      );
+      const exitEvents = sortedAsc.filter((e) => e.eventType === 'Exit');
+      const hasLate = sortedAsc.some((e) => Boolean(e.isLate) || e.eventType === 'Manual_Late');
+      const hasEarlyExit = sortedAsc.some((e) => Boolean(e.isEarlyExit));
+      const allManualAbsent =
+        sortedAsc.length > 0 && sortedAsc.every((e) => e.eventType === 'Manual_Absent');
+
+      let status: ConsolidatedDailyAttendanceRow['status'] = 'Absent';
+      if (sortedAsc.length > 0 && !allManualAbsent) {
+        if (exitEvents.length > 0) status = 'Exited';
+        else if (hasLate) status = 'Late';
+        else status = 'Present';
+      }
+
+      const sample = sortedDesc[0];
+      const personType: ConsolidatedDailyAttendanceRow['personType'] =
+        sample?.personType ||
+        (tch ? (tch.roleType === 'staff' ? 'staff' : 'teacher') : 'student');
+
+      return {
+        personId,
+        personType,
+        code: stu?.studentCode || tch?.teacherCode || sample?.studentCode || '',
+        nameBn: stu?.nameBn || tch?.nameBn || sample?.studentNameBn || '',
+        nameEn: stu?.nameEn || tch?.nameEn || sample?.studentNameEn || '',
+        className:
+          stu?.className ||
+          sample?.className ||
+          (tch ? (tch.roleType === 'staff' ? 'Staff' : 'Faculty') : ''),
+        section: stu?.section || sample?.section || tch?.designationBn || '',
+        roll: stu?.roll,
+        events: sortedDesc,
+        entryEvents,
+        exitEvents,
+        firstEntry: entryEvents[0],
+        lastExit: exitEvents[exitEvents.length - 1],
+        latestScan: sortedDesc[0],
+        hasLate,
+        hasEarlyExit,
+        status,
+      };
+    };
+
+    if (attendanceClassFilter === '__staff__') {
+      for (const tch of teachers) {
+        rowMap.set(
+          tch.id,
+          buildRow(tch.id, eventsByPerson.get(tch.id) || [], undefined, tch)
+        );
+      }
+      for (const [pid, evs] of eventsByPerson.entries()) {
+        if (!rowMap.has(pid) && evs.some((e) => e.personType && e.personType !== 'student')) {
+          rowMap.set(pid, buildRow(pid, evs, undefined, teacherMap.get(pid)));
+        }
+      }
+    } else if (attendanceClassFilter !== 'All') {
+      const classStudents = students.filter((s) => s.className === attendanceClassFilter);
+      for (const stu of classStudents) {
+        rowMap.set(
+          stu.id,
+          buildRow(stu.id, eventsByPerson.get(stu.id) || [], stu, undefined)
+        );
+      }
+      for (const [pid, evs] of eventsByPerson.entries()) {
+        if (
+          !rowMap.has(pid) &&
+          evs.some(
+            (e) =>
+              e.className === attendanceClassFilter &&
+              (!e.personType || e.personType === 'student')
+          )
+        ) {
+          rowMap.set(pid, buildRow(pid, evs, studentMap.get(pid), undefined));
+        }
+      }
+    } else {
+      for (const [pid, evs] of eventsByPerson.entries()) {
+        rowMap.set(pid, buildRow(pid, evs, studentMap.get(pid), teacherMap.get(pid)));
+      }
+    }
+
+    const q = attendanceSearch.trim().toLowerCase();
+    const list = Array.from(rowMap.values()).filter((r) => {
+      if (!q) return true;
+      return (
+        r.nameBn.toLowerCase().includes(q) ||
+        r.nameEn.toLowerCase().includes(q) ||
+        r.code.toLowerCase().includes(q) ||
+        r.className.toLowerCase().includes(q) ||
+        (r.roll ? String(r.roll).toLowerCase().includes(q) : false)
+      );
+    });
+
+    if (attendanceClassFilter === 'All') {
+      list.sort((a, b) => {
+        const tA = a.latestScan?.timeLabel || '';
+        const tB = b.latestScan?.timeLabel || '';
+        if (tA !== tB) return tB.localeCompare(tA);
+        return (a.nameEn || a.nameBn).localeCompare(b.nameEn || b.nameBn);
+      });
+    } else {
+      list.sort((a, b) => {
+        if (a.roll && b.roll) {
+          const diff = Number(a.roll) - Number(b.roll);
+          if (!Number.isNaN(diff) && diff !== 0) return diff;
+        }
+        return (a.nameEn || a.nameBn).localeCompare(b.nameEn || b.nameBn);
+      });
+    }
+
+    return list;
+  }, [attendance, attendanceDate, attendanceClassFilter, attendanceSearch, students, teachers]);
+
+  const dailyAttendanceSummary = useMemo(() => {
+    let present = 0;
+    let late = 0;
+    let exited = 0;
+    let absent = 0;
+    let totalScans = 0;
+    for (const r of consolidatedDailyAttendance) {
+      totalScans += r.events.length;
+      if (r.status === 'Absent') absent += 1;
+      else present += 1;
+      if (r.hasLate) late += 1;
+      if (r.exitEvents.length > 0) exited += 1;
+    }
+    return { present, late, exited, absent, totalScans };
+  }, [consolidatedDailyAttendance]);
+
+  const inspectedAttendanceRow = useMemo(() => {
+    if (!inspectAttendanceId) return null;
+    const found = consolidatedDailyAttendance.find((r) => r.personId === inspectAttendanceId);
+    if (found) return found;
+    const stu = students.find((s) => s.id === inspectAttendanceId);
+    const tch = teachers.find((tItem) => tItem.id === inspectAttendanceId);
+    const dateEvs = attendance
+      .filter((e) => e.studentId === inspectAttendanceId && e.date === attendanceDate)
+      .sort((a, b) => (b.timeLabel || '').localeCompare(a.timeLabel || ''));
+    if (!stu && !tch && dateEvs.length === 0) return null;
+    const entryEvents = [...dateEvs]
+      .reverse()
+      .filter(
+        (e) =>
+          e.eventType === 'Entry' ||
+          e.eventType === 'Manual_Present' ||
+          e.eventType === 'Manual_Late'
+      );
+    const exitEvents = [...dateEvs].reverse().filter((e) => e.eventType === 'Exit');
+    const hasLate = dateEvs.some((e) => Boolean(e.isLate) || e.eventType === 'Manual_Late');
+    const hasEarlyExit = dateEvs.some((e) => Boolean(e.isEarlyExit));
+    return {
+      personId: inspectAttendanceId,
+      personType: tch ? (tch.roleType === 'staff' ? ('staff' as const) : ('teacher' as const)) : ('student' as const),
+      code: stu?.studentCode || tch?.teacherCode || dateEvs[0]?.studentCode || '',
+      nameBn: stu?.nameBn || tch?.nameBn || dateEvs[0]?.studentNameBn || '',
+      nameEn: stu?.nameEn || tch?.nameEn || dateEvs[0]?.studentNameEn || '',
+      className: stu?.className || dateEvs[0]?.className || '',
+      section: stu?.section || dateEvs[0]?.section || '',
+      roll: stu?.roll,
+      events: dateEvs,
+      entryEvents,
+      exitEvents,
+      firstEntry: entryEvents[0],
+      lastExit: exitEvents[exitEvents.length - 1],
+      latestScan: dateEvs[0],
+      hasLate,
+      hasEarlyExit,
+      status:
+        dateEvs.length === 0
+          ? ('Absent' as const)
+          : exitEvents.length > 0
+            ? ('Exited' as const)
+            : hasLate
+              ? ('Late' as const)
+              : ('Present' as const),
+    };
+  }, [inspectAttendanceId, consolidatedDailyAttendance, students, teachers, attendance, attendanceDate]);
+
+  const inspectedPersonOtherDates = useMemo(() => {
+    if (!inspectAttendanceId) return [];
+    return attendance
+      .filter((e) => e.studentId === inspectAttendanceId && e.date !== attendanceDate)
+      .slice(0, 12);
+  }, [inspectAttendanceId, attendance, attendanceDate]);
 
   const activeDevice = scanners.find((s) => s.id === selectedDeviceId);
 
@@ -767,35 +1025,198 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           )}
         </div>
 
-        {/* Right Column: Recent Scans + Register Device */}
+        {/* Right Column: Consolidated Date & Class Attendance Log + Register Device */}
         <div className="lg:col-span-5 space-y-6">
-          <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-            <h2 className="text-base font-semibold text-slate-950 dark:text-white">
-              {lang === 'bn' ? 'সর্বশেষ উপস্থিতি লগ' : 'Recent Attendance Events'}
-            </h2>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto text-xs">
-              {attendance.slice(0, 12).map((ev) => (
-                <div key={ev.id} className="py-2.5 flex items-center justify-between gap-2">
-                  <div>
-                    <p className="font-medium text-slate-900 dark:text-white">
-                      {lang === 'bn' ? ev.studentNameBn : ev.studentNameEn}
+          <div className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-950 dark:text-white">
+                {lang === 'bn' ? 'সর্বশেষ উপস্থিতি লগ' : 'Recent Attendance Events'}
+              </h2>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                {attendanceDate}
+              </span>
+            </div>
+
+            {/* Date (default today), Class & Quick Search Filters */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label className="block mb-1 text-[11px] font-medium text-slate-500">
+                  {lang === 'bn' ? 'তারিখ' : 'Date'}
+                </label>
+                <input
+                  type="date"
+                  value={attendanceDate}
+                  onChange={(e) =>
+                    setAttendanceDate(e.target.value || new Date().toISOString().slice(0, 10))
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 text-[11px] font-medium text-slate-500">
+                  {lang === 'bn' ? 'শ্রেণি নির্বাচন' : 'Select Class'}
+                </label>
+                <select
+                  value={attendanceClassFilter}
+                  onChange={(e) => setAttendanceClassFilter(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="All">
+                    {lang === 'bn' ? 'সকল শ্রেণি ও স্টাফ' : 'All Classes & Staff'}
+                  </option>
+                  {classOptions.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                  <option value="__staff__">
+                    {lang === 'bn' ? 'শিক্ষক ও কর্মচারী' : 'Teachers & Staff'}
+                  </option>
+                </select>
+              </div>
+              <div className="sm:col-span-2 relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={attendanceSearch}
+                  onChange={(e) => setAttendanceSearch(e.target.value)}
+                  placeholder={
+                    lang === 'bn'
+                      ? 'নাম, আইডি বা রোল দিয়ে খুঁজুন...'
+                      : 'Search by name, code, or roll...'
+                  }
+                  className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent text-xs"
+                />
+              </div>
+            </div>
+
+            {/* Compact Summary Strip */}
+            <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+              <div className="p-2 rounded-lg bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900">
+                <p className="text-slate-500">{lang === 'bn' ? 'উপস্থিত' : 'Present'}</p>
+                <p className="font-bold font-mono text-emerald-800 dark:text-emerald-300">
+                  {dailyAttendanceSummary.present}
+                </p>
+              </div>
+              <div className="p-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-900">
+                <p className="text-slate-500">{lang === 'bn' ? 'বিলম্ব / প্রস্থান' : 'Late / Exit'}</p>
+                <p className="font-bold font-mono text-amber-800 dark:text-amber-300">
+                  {dailyAttendanceSummary.late} / {dailyAttendanceSummary.exited}
+                </p>
+              </div>
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-slate-500">
+                  {attendanceClassFilter !== 'All'
+                    ? lang === 'bn'
+                      ? 'অনুপস্থিত'
+                      : 'Absent'
+                    : lang === 'bn'
+                      ? 'মোট স্ক্যান'
+                      : 'Total Scans'}
+                </p>
+                <p className="font-bold font-mono text-slate-900 dark:text-white">
+                  {attendanceClassFilter !== 'All'
+                    ? dailyAttendanceSummary.absent
+                    : dailyAttendanceSummary.totalScans}
+                </p>
+              </div>
+            </div>
+
+            {/* Consolidated Single Row Per Person */}
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto text-xs">
+              {consolidatedDailyAttendance.map((row) => (
+                <div
+                  key={row.personId}
+                  className="py-2.5 flex items-center justify-between gap-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <p className="font-semibold text-slate-900 dark:text-white truncate">
+                        {lang === 'bn' ? row.nameBn : row.nameEn}
+                      </p>
+                      {row.hasLate && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-[10px] font-semibold">
+                          {lang === 'bn' ? 'বিলম্ব' : 'Late'}
+                        </span>
+                      )}
+                      {row.hasEarlyExit && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950 text-rose-800 dark:text-rose-300 text-[10px] font-semibold">
+                          {lang === 'bn' ? 'আগাম প্রস্থান' : 'Early Exit'}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-slate-500 font-mono text-[11px] truncate">
+                      {row.code} · {row.className}
+                      {row.roll ? ` · Roll ${row.roll}` : row.section ? ` · ${row.section}` : ''}
                     </p>
-                    <p className="text-slate-500 font-mono">
-                      {ev.studentCode} · {ev.date} {ev.timeLabel}
+                    <p className="text-[11px] font-mono text-slate-600 dark:text-slate-300 mt-0.5">
+                      {row.events.length === 0 ? (
+                        <span className="text-rose-600 dark:text-rose-400">
+                          {lang === 'bn' ? 'এই তারিখে কোনো স্ক্যান নেই' : 'No scans on this date'}
+                        </span>
+                      ) : (
+                        <>
+                          {row.firstEntry
+                            ? `${lang === 'bn' ? 'প্রবেশ' : 'In'}: ${row.firstEntry.timeLabel}`
+                            : ''}
+                          {row.firstEntry && row.lastExit ? ' · ' : ''}
+                          {row.lastExit
+                            ? `${lang === 'bn' ? 'প্রস্থান' : 'Out'}: ${row.lastExit.timeLabel}`
+                            : ''}
+                          {!row.firstEntry && !row.lastExit && row.latestScan
+                            ? `${row.latestScan.eventType} (${row.latestScan.timeLabel})`
+                            : ''}
+                        </>
+                      )}
                     </p>
                   </div>
-                  <span
-                    className={`font-semibold ${
-                      ev.eventType === 'Entry' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
-                    }`}
-                  >
-                    {ev.eventType}
-                  </span>
+
+                  <div className="shrink-0 flex items-center gap-1.5">
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                        row.status === 'Absent'
+                          ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
+                          : row.status === 'Exited'
+                            ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300'
+                            : row.status === 'Late'
+                              ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                              : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                      }`}
+                    >
+                      {row.status === 'Absent'
+                        ? lang === 'bn'
+                          ? 'অনুপস্থিত'
+                          : 'Absent'
+                        : row.status === 'Exited'
+                          ? lang === 'bn'
+                            ? 'প্রস্থান'
+                            : 'Exited'
+                          : row.status === 'Late'
+                            ? lang === 'bn'
+                              ? 'বিলম্ব'
+                              : 'Late'
+                            : lang === 'bn'
+                              ? 'উপস্থিত'
+                              : 'Present'}
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() => setInspectAttendanceId(row.personId)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-emerald-900 hover:text-white text-slate-700 dark:text-slate-200 text-[11px] font-medium transition-colors"
+                    >
+                      <Eye className="w-3 h-3" />
+                      <span>
+                        {lang === 'bn' ? `লগ (${row.events.length})` : `Logs (${row.events.length})`}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               ))}
-              {attendance.length === 0 && (
-                <p className="py-6 text-center text-slate-500">
-                  {lang === 'bn' ? 'কোনো স্ক্যান রেকর্ড নেই।' : 'No attendance events recorded yet.'}
+              {consolidatedDailyAttendance.length === 0 && (
+                <p className="py-8 text-center text-slate-500">
+                  {lang === 'bn'
+                    ? `${attendanceDate} তারিখে নির্ধারিত শ্রেণির কোনো উপস্থিতি লগ পাওয়া যায়নি।`
+                    : `No attendance records found on ${attendanceDate} for the selected filter.`}
                 </p>
               )}
             </div>
@@ -833,6 +1254,164 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Consolidated Single-Person Daily QR Scan Logs Modal */}
+      {inspectedAttendanceRow && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-2xl w-full max-h-[88vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5 text-xs">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-950 dark:text-white">
+                  {lang === 'bn' ? inspectedAttendanceRow.nameBn : inspectedAttendanceRow.nameEn}
+                </h2>
+                <p className="font-mono text-slate-500">
+                  {inspectedAttendanceRow.code} · {inspectedAttendanceRow.className}
+                  {inspectedAttendanceRow.roll
+                    ? ` · Roll ${inspectedAttendanceRow.roll}`
+                    : inspectedAttendanceRow.section
+                      ? ` · ${inspectedAttendanceRow.section}`
+                      : ''}{' '}
+                  · {attendanceDate}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectAttendanceId(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'মোট স্ক্যান' : 'Scans on Date'}
+                </p>
+                <p className="text-sm font-bold font-mono">{inspectedAttendanceRow.events.length}</p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'প্রথম প্রবেশ' : 'First Entry'}
+                </p>
+                <p className="text-sm font-bold font-mono text-emerald-700 dark:text-emerald-400">
+                  {inspectedAttendanceRow.firstEntry?.timeLabel || '-'}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'সর্বশেষ প্রস্থান' : 'Last Exit'}
+                </p>
+                <p className="text-sm font-bold font-mono text-amber-700 dark:text-amber-400">
+                  {inspectedAttendanceRow.lastExit?.timeLabel || '-'}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn' ? 'অবস্থা' : 'Status'}
+                </p>
+                <p className="text-sm font-bold">{inspectedAttendanceRow.status}</p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+                {lang === 'bn'
+                  ? `${attendanceDate} তারিখের সকল QR স্ক্যান ও উপস্থিতি লগ`
+                  : `All Attendance Scans on ${attendanceDate}`}
+              </h3>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                <table className="w-full min-w-[480px] text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-3 font-medium">#</th>
+                      <th className="py-2.5 px-3 font-medium">{lang === 'bn' ? 'সময়' : 'Time'}</th>
+                      <th className="py-2.5 px-3 font-medium">{lang === 'bn' ? 'ধরন' : 'Type'}</th>
+                      <th className="py-2.5 px-3 font-medium">{lang === 'bn' ? 'ডিভাইস / গেট' : 'Device'}</th>
+                      <th className="py-2.5 px-3 font-medium">{lang === 'bn' ? 'মন্তব্য' : 'Notes'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {inspectedAttendanceRow.events.map((ev, idx) => (
+                      <tr key={ev.id}>
+                        <td className="py-2.5 px-3 font-mono text-slate-500">{idx + 1}</td>
+                        <td className="py-2.5 px-3 font-mono font-semibold">{ev.timeLabel}</td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`font-semibold ${
+                              ev.eventType === 'Entry' || ev.eventType === 'Manual_Present'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : ev.eventType === 'Manual_Absent'
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {ev.eventType}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
+                          {ev.deviceName || ev.deviceId || '-'}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          {ev.isLate && (
+                            <span className="inline-block mr-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-[10px] font-semibold">
+                              {lang === 'bn' ? 'বিলম্ব' : 'Late'}
+                            </span>
+                          )}
+                          {ev.isEarlyExit && (
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950 text-rose-800 dark:text-rose-300 text-[10px] font-semibold">
+                              {lang === 'bn' ? 'আগাম প্রস্থান' : 'Early Exit'}
+                            </span>
+                          )}
+                          {!ev.isLate && !ev.isEarlyExit && <span className="text-slate-400">-</span>}
+                        </td>
+                      </tr>
+                    ))}
+                    {inspectedAttendanceRow.events.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-slate-500">
+                          {lang === 'bn'
+                            ? `${attendanceDate} তারিখে কোনো স্ক্যান লগ পাওয়া যায়নি।`
+                            : `No scan events logged on ${attendanceDate}.`}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {inspectedPersonOtherDates.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <h4 className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                  {lang === 'bn' ? 'অন্যান্য তারিখের সাম্প্রতিক লগ' : 'Recent History (Other Dates)'}
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {inspectedPersonOtherDates.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex items-center justify-between font-mono text-[11px]"
+                    >
+                      <span>
+                        {ev.date} · {ev.timeLabel}
+                      </span>
+                      <span
+                        className={`font-semibold ${
+                          ev.eventType === 'Entry' || ev.eventType === 'Manual_Present'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {ev.eventType}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
