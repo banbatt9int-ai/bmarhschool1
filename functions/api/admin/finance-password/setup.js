@@ -26,7 +26,7 @@ export async function onRequestPost(context) {
       .join("");
 
     // এখানে আপনার ডাটাবেস (D1 বা KV) সেভ করার কোড বসান
-    // await context.env.FINANCE_KV.put("admin_finance_password_hash", hashHex);
+    await context.env.SCHOOL_KV.put("admin_finance_password_hash", hashHex);
 
     return new Response(
       JSON.stringify({ success: true, message: "পাসওয়ার্ড সফলভাবে সংরক্ষণ করা হয়েছে।" }),
