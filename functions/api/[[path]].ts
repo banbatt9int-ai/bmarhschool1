@@ -1310,107 +1310,124 @@ if (method === 'POST' && route === '/portal/teacher-attendance') {
   return jsonResponse({ ok: true, count: savedCount });
 }
   // 13. Portal Messages
-  if (method === 'POST' && route === '/portal/messages') {
-    const session = await verifyPortalToken(request, env);
-    if (!session || session.role === 'student') {
-      return jsonResponse({ error: 'Teacher or staff portal session required.' }, 403);
-    }
-    if (!env.SCHOOL_KV) return kvMissingResponse();
+if (method === 'POST' && route === '/portal/messages') {
+  const session = await verifyPortalToken(request, env);
+  if (!session || session.role === 'student') {
+    return jsonResponse({ error: 'Teacher or staff portal session required.' }, 403);
+  }
+  if (!env.SCHOOL_KV) return kvMissingResponse();
 
-    const body = await parseJsonBody(request);
-    const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
-    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 1500) : '';
-    const recipientType =
-      body.recipientType === 'teacher' ||
-      body.recipientType === 'staff' ||
-      body.recipientType === 'student' ||
-      body.recipientType === 'all_staff'
-        ? body.recipientType
-        : 'teacher';
-    const recipientId =
-      typeof body.recipientId === 'string' ? body.recipientId.trim().slice(0, 128) : '';
-    const recipientName =
-      typeof body.recipientName === 'string' ? body.recipientName.trim().slice(0, 160) : '';
-    const recipientPhone =
-      typeof body.recipientPhone === 'string' ? body.recipientPhone.trim().slice(0, 40) : '';
-    const recipientUid =
-      typeof body.recipientUid === 'string' ? body.recipientUid.trim().slice(0, 128) : '';
-    const sendWhatsapp = Boolean(body.sendWhatsapp);
+  const body = await parseJsonBody(request);
+  const rawSubject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
+  const rawMessage =
+    typeof body.body === 'string'
+      ? body.body.trim().slice(0, 1500)
+      : typeof body.message === 'string'
+      ? body.message.trim().slice(0, 1500)
+      : '';
 
-    if (!subject || !messageBody || !recipientId || !recipientName) {
-      return jsonResponse(
-        { error: 'Recipient, subject, and message body are required.' },
-        400
-      );
-    }
+  const recipientType =
+    body.recipientType === 'teacher' ||
+    body.recipientType === 'staff' ||
+    body.recipientType === 'student' ||
+    body.recipientType === 'all_staff'
+      ? body.recipientType
+      : 'teacher';
 
-    let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
-    if (sendWhatsapp && recipientPhone) {
-      const eff = await getEffectiveIntegrations(env);
-      const digits = recipientPhone.replace(/[^0-9]/g, '');
-      if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits.length >= 8) {
-        try {
-          const waResp = await fetch(
-            `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${eff.whatsappCloudToken}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                messaging_product: 'whatsapp',
-                to: digits,
-                type: 'text',
-                text: { body: `[${subject}] ${messageBody} — ${session.displayName}` },
-              }),
-            }
-          );
-          whatsappStatus = waResp.ok ? 'Sent' : 'Failed';
-        } catch {
-          whatsappStatus = 'Failed';
-        }
-      }
-    }
+  const recipientId =
+    typeof body.recipientId === 'string' && body.recipientId.trim()
+      ? body.recipientId.trim().slice(0, 128)
+      : recipientType === 'all_staff'
+      ? 'all_staff'
+      : '';
 
-    const docId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const payload: Record<string, unknown> = {
-      senderUid: session.uid,
-      senderName: session.displayName,
-      senderRole: session.role,
-      recipientType,
-      recipientId,
-      recipientUid,
-      recipientName,
-      recipientPhone,
-      subject,
-      body: messageBody,
-      sendWhatsapp,
-      whatsappStatus,
-      read: false,
-    };
+  const recipientName =
+    typeof body.recipientName === 'string' && body.recipientName.trim()
+      ? body.recipientName.trim().slice(0, 160)
+      : recipientType === 'all_staff'
+      ? 'All Staff'
+      : '';
 
-    const pending = await readPortalPending(env);
-    pending.push({
-      id: `pmsg_${Date.now()}`,
-      kind: 'message',
-      docId,
-      payload,
-      createdAt: new Date().toISOString(),
-    });
-    await writePortalPending(env, pending);
+  const recipientPhone =
+    typeof body.recipientPhone === 'string' ? body.recipientPhone.trim().slice(0, 40) : '';
+  const recipientUid =
+    typeof body.recipientUid === 'string' ? body.recipientUid.trim().slice(0, 128) : '';
+  const sendWhatsapp = Boolean(body.sendWhatsapp);
 
-    const snap = await readPortalSnapshot(env);
-    await writePortalSnapshot(env, {
-      ...snap,
-      messages: [
-        { id: docId, ...payload, createdAt: new Date().toISOString() },
-        ...(snap.messages || []),
-      ],
-    });
+  const subject = rawSubject || (rawMessage ? 'নোটিশ' : '');
+  const messageBody = rawMessage;
 
-    return jsonResponse({ ok: true, id: docId, whatsappStatus });
+  if (!messageBody || !recipientId || !recipientName) {
+    return jsonResponse(
+      { error: 'Recipient, subject, and message body are required.' },
+      400
+    );
   }
 
-  return jsonResponse({ error: `API route not found: ${method} /api${route}` }, 404);
+  let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
+  if (sendWhatsapp && recipientPhone) {
+    const eff = await getEffectiveIntegrations(env);
+    const digits = recipientPhone.replace(/[^0-9]/g, '');
+    if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits.length >= 8) {
+      try {
+        const waResp = await fetch(
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${eff.whatsappCloudToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              messaging_product: 'whatsapp',
+              to: digits,
+              type: 'text',
+              text: { body: `[${subject}] ${messageBody} — ${session.displayName}` },
+            }),
+          }
+        );
+        whatsappStatus = waResp.ok ? 'Sent' : 'Failed';
+      } catch {
+        whatsappStatus = 'Failed';
+      }
+    }
+  }
+
+  const docId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const payload: Record<string, unknown> = {
+    senderUid: session.uid,
+    senderName: session.displayName,
+    senderRole: session.role,
+    recipientType,
+    recipientId,
+    recipientUid,
+    recipientName,
+    recipientPhone,
+    subject,
+    body: messageBody,
+    sendWhatsapp,
+    whatsappStatus,
+    read: false,
+  };
+
+  const pending = await readPortalPending(env);
+  pending.push({
+    id: `pmsg_${Date.now()}`,
+    kind: 'message',
+    docId,
+    payload,
+    createdAt: new Date().toISOString(),
+  });
+  await writePortalPending(env, pending);
+
+  const snap = await readPortalSnapshot(env);
+  await writePortalSnapshot(env, {
+    ...snap,
+    messages: [
+      { id: docId, ...payload, createdAt: new Date().toISOString() },
+      ...(snap.messages || []),
+    ],
+  });
+
+  return jsonResponse({ ok: true, id: docId, whatsappStatus });
 }
