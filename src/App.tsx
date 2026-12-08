@@ -11,6 +11,7 @@ import {
   getDoc,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -650,7 +651,7 @@ function SchoolAppContent() {
     if (isHead) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'messages'), limit(80)),
+          query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(150)),
           (s) => setMessages(s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
         )
@@ -1240,6 +1241,8 @@ function SchoolAppContent() {
           notices={notices}
           messages={messages}
           portalToken={portalSession?.token || null}
+          isOffline={isOffline}
+          onPendingChanged={() => void refreshPending()}
           onStartDailyEval={(subject, classSection, date) =>
             handleStartDailyEval(subject, classSection, date, true)
           }

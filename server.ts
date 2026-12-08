@@ -1353,7 +1353,7 @@ async function startServer(): Promise<void> {
   // Credential-authenticated Teacher submits daily evaluation
   app.post('/api/portal/teacher-eval', async (req: Request, res: Response) => {
     const session = verifyPortalToken(req);
-    if (!session || session.role !== 'teacher') {
+    if (!session || !['teacher', 'head_teacher', 'school_admin', 'super_admin'].includes(session.role)) {
       res.status(403).json({ error: 'Teacher portal session required.' });
       return;
     }
@@ -1474,7 +1474,7 @@ async function startServer(): Promise<void> {
   // Credential-authenticated Teacher confirms class attendance & triggers absent guardian alerts
   app.post('/api/portal/teacher-attendance', async (req: Request, res: Response) => {
     const session = verifyPortalToken(req);
-    if (!session || session.role !== 'teacher') {
+    if (!session || !['teacher', 'head_teacher', 'school_admin', 'super_admin'].includes(session.role)) {
       res.status(403).json({ error: 'Teacher portal session required.' });
       return;
     }
@@ -1704,15 +1704,16 @@ async function startServer(): Promise<void> {
     let targets: TargetRecipient[] = [];
     if (Array.isArray(body.recipients) && body.recipients.length > 0) {
       targets = (body.recipients as Record<string, unknown>[])
-        .slice(0, 150)
+        .slice(0, 400)
         .map((r) => ({
           recipientType: normalizeRecipientType(r.recipientType),
           recipientId: typeof r.recipientId === 'string' ? r.recipientId.trim().slice(0, 128) : '',
           recipientUid: typeof r.recipientUid === 'string' ? r.recipientUid.trim().slice(0, 128) : '',
-          recipientName: typeof r.recipientName === 'string' ? r.recipientName.trim().slice(0, 160) : '',
+          recipientName:
+            (typeof r.recipientName === 'string' ? r.recipientName.trim().slice(0, 160) : '') || 'Student',
           recipientPhone: typeof r.recipientPhone === 'string' ? r.recipientPhone.trim().slice(0, 40) : '',
         }))
-        .filter((r) => r.recipientId && r.recipientName);
+        .filter((r) => Boolean(r.recipientId));
     } else {
       const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim().slice(0, 128) : '';
       const recipientName = typeof body.recipientName === 'string' ? body.recipientName.trim().slice(0, 160) : '';
@@ -1745,8 +1746,9 @@ async function startServer(): Promise<void> {
       '[{subject}] {body} — {sender}';
     const schoolName = String(snap.settings?.nameBn || '');
 
-    for (const target of targets) {
-      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
+    for (let idx = 0; idx < targets.length; idx += 1) {
+      const target = targets[idx];
+      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp && target.recipientPhone ? 'Pending' : 'None';
       if (sendWhatsapp && target.recipientPhone) {
         const digits = normalizeWhatsappDigits(target.recipientPhone);
         if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits) {
@@ -1786,11 +1788,11 @@ async function startServer(): Promise<void> {
       }
       lastWhatsappStatus = whatsappStatus;
 
-      const docId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const docId = `msg_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
       const payload: Record<string, unknown> = {
         senderUid: session.uid,
-        senderName: session.displayName,
-        senderRole: session.role,
+        senderName: (session.displayName || 'Teacher').trim().slice(0, 160) || 'Teacher',
+        senderRole: (session.role || 'teacher').trim().slice(0, 60) || 'teacher',
         recipientType: target.recipientType,
         recipientId: target.recipientId,
         recipientUid: target.recipientUid,

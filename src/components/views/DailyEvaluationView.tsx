@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Clock, Save, AlertTriangle, Ban } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
 import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
@@ -96,6 +96,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   const [drafts, setDrafts] = useState<Record<string, DraftRow>>({});
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const subjectOptions = useMemo(() => {
     const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
@@ -287,6 +288,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     }
     setSaving(true);
     setFeedback(null);
+    setError(null);
 
     const clearCommentDrafts = () => {
       setDrafts((prev) => {
@@ -363,7 +365,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         return;
       }
 
-      if (isOffline) {
+      if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         for (const stu of presentStudents) {
           const row = getRow(stu.id);
           const existingLocal = evaluations.find(
@@ -408,167 +410,204 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         return;
       }
 
-      const batch = writeBatch(db);
-      const now = serverTimestamp();
-      const actorUid = auth.currentUser?.uid || user.uid;
+      if (!auth.currentUser) {
+        throw new Error(
+          lang === 'bn'
+            ? 'অনুগ্রহ করে পুনরায় সাইন ইন করে আবার চেষ্টা করুন।'
+            : 'Please sign in again to save evaluations.'
+        );
+      }
 
-      for (const stu of presentStudents) {
-        const row = getRow(stu.id);
+      const now = serverTimestamp();
+      const actorUid = auth.currentUser.uid;
+      const safeTeacherName = (user.displayName || 'Teacher').trim().slice(0, 160) || 'Teacher';
+
+      const targetRows = presentStudents.map((stu) => {
         const computedDocId = `${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
         const existingLocal = evaluations.find(
-          (ev) => ev.id === computedDocId || (ev.studentId === stu.id && ev.date === date && ev.subject === subject)
+          (ev) => ev.id === computedDocId || (ev.studentId === stu.id && ev.date === date && ev.subject === cleanSubject)
         );
         const docId = existingLocal?.id || computedDocId;
-        const evalRef = doc(db, 'daily_evaluations', docId);
-        const existingSnap = await getDoc(evalRef).catch(() => null);
-        const operationId = `eval_${docId}_${Date.now()}`;
+        return { stu, docId, existingLocal };
+      });
 
-        if (existingSnap && existingSnap.exists()) {
-          const existingComment = (existingSnap.data()?.comment as string) || '';
-          const typedComment = row.comment.trim().slice(0, 400);
-          batch.update(evalRef, {
-            homeworkStatus: row.homeworkStatus,
-            classworkStatus: row.classworkStatus,
-            participation: row.participation,
-            behavior: row.behavior,
-            comment: typedComment || existingComment,
-            operationId,
-            updatedAt: now,
-          });
-        } else {
-          batch.set(evalRef, {
-            date,
-            className: stu.className || 'Class 9',
-            section: stu.section || 'A',
-            subject: subject.trim(),
-            studentId: stu.id,
-            studentCode: stu.studentCode || stu.id,
-            studentNameBn: stu.nameBn || stu.nameEn || 'Student',
-            studentNameEn: stu.nameEn || stu.nameBn || 'Student',
-            homeworkStatus: row.homeworkStatus,
-            classworkStatus: row.classworkStatus,
-            participation: row.participation,
-            behavior: row.behavior,
-            comment: row.comment.trim().slice(0, 400),
-            teacherUid: actorUid,
-            teacherName: user.displayName || 'Teacher',
-            operationId,
-            ownerUid: stu.ownerUid || '',
-            parentUid: stu.parentUid || '',
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
+      const existingSnaps = await Promise.all(
+        targetRows.map(({ docId }) => getDoc(doc(db, 'daily_evaluations', docId)).catch(() => null))
+      );
 
-        // Immediate WhatsApp alert for incomplete homework if guardian opted in
-        if (
-          sendImmediateAlert &&
-          settings.whatsappEnabled &&
-          stu.guardianOptIn &&
-          row.homeworkStatus === 'Incomplete'
-        ) {
-          const eventId = `notif_hw_${docId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-          const notifRef = doc(db, 'notification_queue', eventId);
-          const notifSnap = await getDoc(notifRef).catch(() => null);
-          if (!notifSnap || !notifSnap.exists()) {
-            const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
-            const messageBn = formatWhatsappTemplate('homeworkIncompleteBn', settings, {
-              name: stu.nameBn || stu.nameEn,
+      // Step 1: Primary daily_evaluations batch commit (chunked below 500-op Firestore limit)
+      const CHUNK_SIZE = 350;
+      for (let start = 0; start < targetRows.length; start += CHUNK_SIZE) {
+        const evalBatch = writeBatch(db);
+        const slice = targetRows.slice(start, start + CHUNK_SIZE);
+        slice.forEach(({ stu, docId, existingLocal }, offset) => {
+          const idx = start + offset;
+          const row = getRow(stu.id);
+          const evalRef = doc(db, 'daily_evaluations', docId);
+          const existingSnap = existingSnaps[idx];
+          const operationId = `eval_${docId}_${Date.now()}`.slice(0, 128);
+          const existsAlready = Boolean(existingSnap?.exists() || existingLocal);
+
+          if (existsAlready) {
+            const existingComment = ((existingSnap?.data()?.comment as string) || existingLocal?.comment || '').slice(0, 400);
+            const typedComment = row.comment.trim().slice(0, 400);
+            evalBatch.update(evalRef, {
+              homeworkStatus: row.homeworkStatus,
+              classworkStatus: row.classworkStatus,
+              participation: row.participation,
+              behavior: row.behavior,
+              comment: typedComment || existingComment,
+              operationId,
+              updatedAt: now,
+            });
+          } else {
+            evalBatch.set(evalRef, {
               date,
-              subject: cleanSubject,
-              teacher: user.displayName,
-              className: stu.className,
-              section: stu.section,
-              roll: stu.roll,
-              studentCode: stu.studentCode,
-              school: settings.nameBn,
-            }).slice(0, 1000);
-            const messageEn = `Your child ${stu.nameEn} did not complete ${cleanSubject} homework on ${date}. Teacher: ${user.displayName}.`;
-            batch.set(notifRef, {
-              eventId,
-              recipientName: stu.guardianName || 'Guardian',
-              recipientPhone: targetPhone,
+              className: (stu.className || selectedClass || 'Class 9').slice(0, 40),
+              section: (stu.section || selectedSection || 'A').slice(0, 40),
+              subject: cleanSubject.slice(0, 100),
               studentId: stu.id,
-              channel: 'WhatsApp',
-              templateType: 'Daily_Evaluation',
-              messageBn,
-              messageEn,
-              status: 'Pending',
-              ownerUid: stu.ownerUid || '',
-              parentUid: stu.parentUid || '',
-              createdBy: actorUid,
+              studentCode: (stu.studentCode || stu.id).slice(0, 40),
+              studentNameBn: (stu.nameBn || stu.nameEn || 'Student').slice(0, 160),
+              studentNameEn: (stu.nameEn || stu.nameBn || 'Student').slice(0, 160),
+              homeworkStatus: row.homeworkStatus,
+              classworkStatus: row.classworkStatus,
+              participation: row.participation,
+              behavior: row.behavior,
+              comment: row.comment.trim().slice(0, 400),
+              teacherUid: actorUid,
+              teacherName: safeTeacherName,
+              operationId,
+              ownerUid: (stu.ownerUid || '').slice(0, 128),
+              parentUid: (stu.parentUid || '').slice(0, 128),
               createdAt: now,
               updatedAt: now,
             });
           }
-        }
+        });
+        await evalBatch.commit();
       }
 
-      // Head Teacher Alert: QR scanned Entry, Not Exited, and Absent in Class
+      // Step 2: Best-effort notifications, messages, and audit log (never rolls back saved evaluations)
       const htPendingWaDispatches: string[] = [];
-      for (let i = 0; i < headAbsentAlertsToSend.length; i += 1) {
-        const { stu, messageBn } = headAbsentAlertsToSend[i];
-        const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`
-          .replace(/[^a-zA-Z0-9_-]/g, '_')
-          .slice(0, 120);
-        const htNotifRef = doc(db, 'notification_queue', htNotifId);
-        const htNotifSnap = await getDoc(htNotifRef).catch(() => null);
-        if (!htNotifSnap || !htNotifSnap.exists()) {
-          batch.set(htNotifRef, {
-            eventId: htNotifId,
-            recipientName: htRecipientName.slice(0, 160),
-            recipientPhone: htPhone.slice(0, 40),
-            studentId: stu.id,
-            channel: 'WhatsApp',
-            templateType: 'Daily_Evaluation',
-            messageBn: messageBn.slice(0, 1000),
-            messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn} absent in class.`.slice(0, 1000),
-            status: 'Pending',
-            ownerUid: stu.ownerUid || '',
-            parentUid: stu.parentUid || '',
-            createdBy: actorUid,
-            createdAt: now,
-            updatedAt: now,
-          });
+      try {
+        const metaBatch = writeBatch(db);
+        let metaOps = 0;
 
-          const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
-            .replace(/[^a-zA-Z0-9_-]/g, '_')
-            .slice(0, 120);
-          batch.set(doc(db, 'messages', htMsgId), {
-            senderUid: actorUid,
-            senderName: user.displayName || 'Teacher',
-            senderRole: user.role,
-            recipientType: 'teacher',
-            recipientId: htRecipientId,
-            recipientUid: htRecipientUid,
-            recipientName: htRecipientName.slice(0, 160),
-            recipientPhone: htPhone.slice(0, 40),
-            subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
-            body: messageBn.slice(0, 1500),
-            sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
-            whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
-            read: false,
-            createdAt: now,
-          });
-
-          if (settings.whatsappEnabled && htPhone) {
-            htPendingWaDispatches.push(messageBn);
+        if (sendImmediateAlert && settings.whatsappEnabled) {
+          for (const { stu, docId } of targetRows) {
+            if (metaOps >= 350) break;
+            const row = getRow(stu.id);
+            if (!stu.guardianOptIn || row.homeworkStatus !== 'Incomplete') continue;
+            const eventId = `notif_hw_${docId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+            const notifRef = doc(db, 'notification_queue', eventId);
+            const notifSnap = await getDoc(notifRef).catch(() => null);
+            if (!notifSnap || !notifSnap.exists()) {
+              const targetPhone = (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40);
+              const messageBn = (
+                formatWhatsappTemplate('homeworkIncompleteBn', settings, {
+                  name: stu.nameBn || stu.nameEn,
+                  date,
+                  subject: cleanSubject,
+                  teacher: safeTeacherName,
+                  className: stu.className,
+                  section: stu.section,
+                  roll: stu.roll,
+                  studentCode: stu.studentCode,
+                  school: settings.nameBn,
+                }) || `${stu.nameBn || stu.nameEn} (${date}) ${cleanSubject} বিষয়ের বাড়ির কাজ অসম্পন্ন।`
+              ).slice(0, 1000);
+              const messageEn = `Your child ${stu.nameEn || stu.nameBn || 'Student'} did not complete ${cleanSubject} homework on ${date}. Teacher: ${safeTeacherName}.`.slice(0, 1000);
+              metaBatch.set(notifRef, {
+                eventId,
+                recipientName: (stu.guardianName || stu.nameBn || 'Guardian').trim().slice(0, 160) || 'Guardian',
+                recipientPhone: targetPhone,
+                studentId: stu.id,
+                channel: 'WhatsApp',
+                templateType: 'Daily_Evaluation',
+                messageBn,
+                messageEn,
+                status: 'Pending',
+                ownerUid: (stu.ownerUid || '').slice(0, 128),
+                parentUid: (stu.parentUid || '').slice(0, 128),
+                createdBy: actorUid,
+                createdAt: now,
+                updatedAt: now,
+              });
+              metaOps += 1;
+            }
           }
         }
+
+        for (let i = 0; i < headAbsentAlertsToSend.length; i += 1) {
+          if (metaOps >= 380) break;
+          const { stu, messageBn } = headAbsentAlertsToSend[i];
+          const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 120);
+          const htNotifRef = doc(db, 'notification_queue', htNotifId);
+          const htNotifSnap = await getDoc(htNotifRef).catch(() => null);
+          if (!htNotifSnap || !htNotifSnap.exists()) {
+            metaBatch.set(htNotifRef, {
+              eventId: htNotifId,
+              recipientName: htRecipientName.trim().slice(0, 160) || 'Head Teacher',
+              recipientPhone: htPhone.slice(0, 40),
+              studentId: stu.id,
+              channel: 'WhatsApp',
+              templateType: 'Daily_Evaluation',
+              messageBn: messageBn.slice(0, 1000),
+              messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn || stu.nameBn} absent in class.`.slice(0, 1000),
+              status: 'Pending',
+              ownerUid: (stu.ownerUid || '').slice(0, 128),
+              parentUid: (stu.parentUid || '').slice(0, 128),
+              createdBy: actorUid,
+              createdAt: now,
+              updatedAt: now,
+            });
+            metaOps += 1;
+
+            const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
+              .replace(/[^a-zA-Z0-9_-]/g, '_')
+              .slice(0, 120);
+            metaBatch.set(doc(db, 'messages', htMsgId), {
+              senderUid: actorUid,
+              senderName: safeTeacherName,
+              senderRole: user.role,
+              recipientType: 'teacher',
+              recipientId: htRecipientId,
+              recipientUid: htRecipientUid,
+              recipientName: htRecipientName.trim().slice(0, 160) || 'Head Teacher',
+              recipientPhone: htPhone.slice(0, 40),
+              subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
+              body: messageBn.slice(0, 1500),
+              sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+              whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
+              read: false,
+              createdAt: now,
+            });
+            metaOps += 1;
+
+            if (settings.whatsappEnabled && htPhone) {
+              htPendingWaDispatches.push(messageBn);
+            }
+          }
+        }
+
+        metaBatch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+          action: 'SUBMIT_DAILY_EVALUATION',
+          module: 'daily_evaluations',
+          targetId: `${selectedClass}_${selectedSection}_${date}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128),
+          summary: `Saved ${presentStudents.length} evaluations for ${selectedClass}-${selectedSection} (${cleanSubject})`.slice(0, 500),
+          actorUid,
+          actorEmail: (user.email || '').slice(0, 200),
+          actorRole: user.role,
+          createdAt: now,
+        });
+
+        await metaBatch.commit();
+      } catch (metaErr) {
+        console.warn('Secondary evaluation alert/log write skipped:', metaErr);
       }
-
-      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: 'SUBMIT_DAILY_EVALUATION',
-        module: 'daily_evaluations',
-        targetId: `${selectedClass}_${selectedSection}_${date}`.slice(0, 128),
-        summary: `Saved ${presentStudents.length} evaluations for ${selectedClass}-${selectedSection} (${cleanSubject})`.slice(0, 500),
-        actorUid,
-        actorEmail: (user.email || '').slice(0, 200),
-        actorRole: user.role,
-        createdAt: now,
-      });
-
-      await batch.commit();
 
       if (settings.whatsappEnabled) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
@@ -582,7 +621,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                   name: stu.nameBn || stu.nameEn,
                   date,
                   subject: cleanSubject,
-                  teacher: user.displayName,
+                  teacher: safeTeacherName,
                   className: stu.className,
                   section: stu.section,
                   roll: stu.roll,
@@ -630,7 +669,13 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           : `Saved daily evaluations for ${presentStudents.length} present students.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'daily_evaluations');
+      console.error('Failed to save daily evaluations:', err);
+      const detail = err instanceof Error ? err.message : String(err);
+      setError(
+        lang === 'bn'
+          ? `মূল্যায়ন সংরক্ষণ ব্যর্থ হয়েছে: ${detail}`
+          : `Failed to save evaluations: ${detail}`
+      );
     } finally {
       setSaving(false);
     }
@@ -803,6 +848,13 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
           {isOffline ? <Clock className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
           <span>{feedback}</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{error}</span>
         </div>
       )}
 
