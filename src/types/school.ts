@@ -59,13 +59,27 @@ export interface SchoolSettings {
   lateEntryTime?: string;
   earlyExitTime?: string;
   duplicateScanWindowSec: number;
+  weeklyHolidays?: number[];
+  holidayDates?: string[];
   cloudinaryCloudName?: string;
   cloudinaryUploadPreset?: string;
   whatsappEnabled: boolean;
   headTeacherPhone?: string;
   staffAlertPhones?: string;
+  whatsappTemplates?: WhatsAppTemplates;
   updatedBy?: string;
   updatedAt?: unknown;
+}
+
+export interface WhatsAppTemplates {
+  studentEntryBn?: string;
+  studentExitBn?: string;
+  staffScanBn?: string;
+  homeworkIncompleteBn?: string;
+  classAbsentGuardianBn?: string;
+  classAbsentHeadBn?: string;
+  noticeAlertBn?: string;
+  directMessageBn?: string;
 }
 
 export interface HomeBanner {
@@ -261,6 +275,7 @@ export interface AttendanceEvent {
   date: string;
   timeLabel: string;
   eventType: 'Entry' | 'Exit' | 'Manual_Present' | 'Manual_Absent' | 'Manual_Late';
+  subject?: string;
   deviceId?: string;
   deviceName?: string;
   qrToken?: string;
@@ -412,7 +427,7 @@ export interface SchoolMessage {
   createdAt?: unknown;
 }
 
-export type LibraryVisibility = 'All' | 'Students' | 'Teachers' | 'Specific_Class';
+export type LibraryVisibility = 'Public' | 'All' | 'Students' | 'Teachers' | 'Specific_Class';
 
 export type LibraryCategory =
   | 'Textbook'

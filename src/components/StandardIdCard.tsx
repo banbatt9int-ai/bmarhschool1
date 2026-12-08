@@ -329,39 +329,82 @@ export const StandardIdCard: React.FC<StandardIdCardProps> = ({
             </p>
           </div>
 
-          <div className="flex-1 px-3 py-2 flex flex-col justify-between gap-1.5 text-[9px]">
-            <div className="space-y-1">
-              <div className="px-2 py-1 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
-                <span className="text-slate-500">{lang === 'bn' ? 'আইডি:' : 'ID:'}</span>
-                <span className="font-mono font-bold text-slate-900 truncate">{person.code}</span>
+          <div className="flex-1 px-2.5 py-1.5 flex flex-col justify-between gap-1 text-[8.5px]">
+            {person.category === 'student' ? (
+              <div className="space-y-1">
+                <div className="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">
+                    {lang === 'bn' ? 'অভিভাবকের নাম:' : 'Guardian:'}
+                  </span>
+                  <span className="font-bold text-slate-900 truncate">
+                    {person.guardianName || '-'}
+                  </span>
+                </div>
+                <div className="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">
+                    {lang === 'bn' ? 'অভিভাবকের মোবাইল:' : 'Mobile:'}
+                  </span>
+                  <span className="font-mono font-bold text-slate-900 truncate">
+                    {person.guardianPhone || person.phone || '-'}
+                  </span>
+                </div>
+                <div className="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">
+                    {lang === 'bn' ? 'ঠিকানা:' : 'Address:'}
+                  </span>
+                  <span className="font-medium text-slate-800 truncate">
+                    {person.address || '-'}
+                  </span>
+                </div>
               </div>
-              <div className="px-2 py-1 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
-                <span className="text-slate-500">{lang === 'bn' ? 'জরুরি ফোন:' : 'Phone:'}</span>
-                <span className="font-mono font-bold text-slate-900 truncate">
-                  {person.phone || settings.phone || '-'}
-                </span>
+            ) : (
+              <div className="space-y-1">
+                <div className="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">{lang === 'bn' ? 'আইডি:' : 'ID:'}</span>
+                  <span className="font-mono font-bold text-slate-900 truncate">{person.code}</span>
+                </div>
+                <div className="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">
+                    {lang === 'bn' ? 'জরুরি ফোন:' : 'Phone:'}
+                  </span>
+                  <span className="font-mono font-bold text-slate-900 truncate">
+                    {person.phone || settings.phone || '-'}
+                  </span>
+                </div>
+                <div className="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">
+                    {lang === 'bn' ? 'ঠিকানা:' : 'Address:'}
+                  </span>
+                  <span className="font-medium text-slate-800 truncate">
+                    {person.address || '-'}
+                  </span>
+                </div>
               </div>
-              <div className="px-2 py-1 rounded bg-slate-50 border border-slate-200 flex justify-between gap-2">
-                <span className="text-slate-500">{lang === 'bn' ? 'ঠিকানা:' : 'Address:'}</span>
-                <span className="font-medium text-slate-800 truncate">
-                  {person.address || settings.addressBn || settings.addressEn || '-'}
-                </span>
-              </div>
-            </div>
+            )}
 
-            <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-[8.5px] leading-snug text-slate-700">
+            <div className="px-2 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[8px] leading-tight text-slate-700 space-y-0.5">
               <p className="font-bold text-emerald-900">
                 {lang === 'bn' ? 'কার্ড হারিয়ে গেলে জমা দিন:' : 'If found, please return to:'}
               </p>
-              <p className="line-clamp-2">
-                {settings.nameBn || settings.nameEn}
-                {settings.phone ? ` · ${settings.phone}` : ''}
+              <p className="font-semibold text-slate-900 truncate">
+                {lang === 'bn'
+                  ? settings.nameBn || settings.nameEn
+                  : settings.nameEn || settings.nameBn}
+              </p>
+              <p className="font-mono text-slate-700 truncate">
+                {lang === 'bn' ? 'মোবাইল:' : 'Mobile:'} {settings.phone || '-'}
+              </p>
+              <p className="text-slate-700 line-clamp-2">
+                {lang === 'bn' ? 'ঠিকানা:' : 'Address:'}{' '}
+                {lang === 'bn'
+                  ? settings.addressBn || settings.addressEn || '-'
+                  : settings.addressEn || settings.addressBn || '-'}
               </p>
             </div>
 
-            <div className="flex justify-end pt-2">
+            <div className="flex justify-end pt-1">
               <div className="text-center">
-                <div className="w-28 border-t border-slate-500 pt-0.5 text-[8px] font-semibold text-slate-700">
+                <div className="w-28 border-t border-slate-500 pt-0.5 text-[7.5px] font-semibold text-slate-700">
                   {lang === 'bn' ? 'প্রধান শিক্ষকের স্বাক্ষর' : 'Head Teacher Signature'}
                 </div>
               </div>

@@ -42,9 +42,29 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
   lateEntryTime: '08:15',
   earlyExitTime: '13:30',
   duplicateScanWindowSec: 120,
+  weeklyHolidays: [5],
+  holidayDates: [],
   cloudinaryCloudName: '',
   cloudinaryUploadPreset: '',
   whatsappEnabled: true,
+  whatsappTemplates: {
+    studentEntryBn:
+      'প্রিয় অভিভাবক, আপনার সন্তান {name} আজ {date} {time}-এ {school}-এ প্রবেশ করেছে।',
+    studentExitBn:
+      'প্রিয় অভিভাবক, আপনার সন্তান {name} আজ {time}-এ স্কুল ত্যাগ করেছে।{evaluationSummary}',
+    staffScanBn:
+      'স্কুল এলার্ট: {name} ({designation}) আজ {date} {time}-এ {school}-এ {action} স্ক্যান করেছেন।',
+    homeworkIncompleteBn:
+      'আপনার সন্তান {name}, {date}-এ {subject} বিষয়ের বাড়ির কাজ সম্পন্ন করেনি। শিক্ষক: {teacher}। বিস্তারিত দেখতে অ্যাপ খুলুন।',
+    classAbsentGuardianBn:
+      'আপনার সন্তান {name} {date} {subject} ক্লাশে অনুপস্থিত।',
+    classAbsentHeadBn:
+      '{className} {section} {studentCode} {roll} {name} ক্লাশে অনুপস্থিত।',
+    noticeAlertBn:
+      'নতুন নোটিশ: {title}। প্রকাশের তারিখ: {date}।',
+    directMessageBn:
+      '[{subject}] {body} — {sender}',
+  },
 };
 
 export const DEFAULT_DEMO_BANNERS: HomeBanner[] = [

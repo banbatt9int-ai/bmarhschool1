@@ -13,11 +13,15 @@ import {
   Eye,
   Search,
   X,
+  RefreshCw,
+  Usb,
+  Check,
 } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { parsePhoneList, pickValidPhone } from '../../lib/phone';
+import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
@@ -118,6 +122,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastScanRef = useRef<{ token: string; ts: number }>({ token: '', ts: 0 });
+  const recentAcceptedScanRef = useRef<Map<string, number>>(new Map());
+  const processQrTokenRef = useRef<(rawToken: string, source?: 'camera' | 'manual') => Promise<void>>(
+    async () => {}
+  );
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -134,6 +142,22 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   const [newDeviceName, setNewDeviceName] = useState('');
   const [newDeviceLocation, setNewDeviceLocation] = useState('');
+  const [selectedHardwareCode, setSelectedHardwareCode] = useState('');
+  const [selectedCameraDeviceId, setSelectedCameraDeviceId] = useState('');
+  const [scannerSearchOpen, setScannerSearchOpen] = useState(false);
+  const [scannerSearching, setScannerSearching] = useState(false);
+  const [scannerSearchNote, setScannerSearchNote] = useState<string | null>(null);
+  const [hidProbeValue, setHidProbeValue] = useState('');
+  const [detectedScanners, setDetectedScanners] = useState<
+    {
+      id: string;
+      kind: 'camera' | 'usb' | 'serial' | 'hid';
+      label: string;
+      detail: string;
+      code: string;
+      cameraDeviceId?: string;
+    }[]
+  >([]);
   const [attendanceDate, setAttendanceDate] = useState<string>(() =>
     new Date().toISOString().slice(0, 10)
   );
@@ -352,6 +376,12 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     return { present, late, exited, absent, totalScans };
   }, [consolidatedDailyAttendance]);
 
+  const totalSelectedClassCount = useMemo(() => {
+    if (attendanceClassFilter === '__staff__') return teachers.length;
+    if (attendanceClassFilter === 'All') return students.length;
+    return students.filter((s) => s.className === attendanceClassFilter).length;
+  }, [attendanceClassFilter, students, teachers]);
+
   const inspectedAttendanceRow = useMemo(() => {
     if (!inspectAttendanceId) return null;
     const found = consolidatedDailyAttendance.find((r) => r.personId === inspectAttendanceId);
@@ -410,13 +440,17 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   const activeDevice = scanners.find((s) => s.id === selectedDeviceId);
 
-  const processQrToken = async (rawToken: string) => {
+  const processQrToken = async (rawToken: string, source: 'camera' | 'manual' = 'camera') => {
     const cleanToken = rawToken.trim();
     if (!cleanToken) return;
 
     const nowMs = Date.now();
-    // Instant local debounce to prevent frame-by-frame double triggers
-    if (lastScanRef.current.token === cleanToken && nowMs - lastScanRef.current.ts < 3000) {
+    // Instant camera-frame debounce so 30fps loop does not buzz repeatedly while holding same card
+    if (
+      source === 'camera' &&
+      lastScanRef.current.token === cleanToken &&
+      nowMs - lastScanRef.current.ts < 3000
+    ) {
       return;
     }
     lastScanRef.current = { token: cleanToken, ts: nowMs };
@@ -434,27 +468,49 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const timeLabel = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-    const windowMs = (settings.duplicateScanWindowSec || 120) * 1000;
+    const windowSec = Math.max(5, Number(settings.duplicateScanWindowSec) || 120);
+    const windowMs = windowSec * 1000;
 
-    // Duplicate Scan Protection within Admin-configured window
-    const recentDup = attendance.find(
-      (ev) =>
-        ev.studentId === tokenRecord.studentId &&
-        ev.date === todayStr &&
-        ev.eventType === scanMode &&
-        Math.abs(nowMs - Number(ev.operationId.split('_').pop() || 0)) < windowMs
-    );
+    // Duplicate Scan Protection within Admin-configured window (checks synchronous ref + persisted events)
+    const cachedTokenTs = recentAcceptedScanRef.current.get(cleanToken) || 0;
+    const cachedPersonTs = recentAcceptedScanRef.current.get(tokenRecord.studentId) || 0;
+    const cachedRecentTs = Math.max(cachedTokenTs, cachedPersonTs);
+    let recentElapsedMs: number | null =
+      cachedRecentTs > 0 && nowMs - cachedRecentTs < windowMs ? nowMs - cachedRecentTs : null;
 
-    if (recentDup) {
+    if (recentElapsedMs === null) {
+      for (const ev of attendance) {
+        if (ev.date !== todayStr) continue;
+        if (ev.qrToken !== cleanToken && ev.studentId !== tokenRecord.studentId) continue;
+        const opSuffix = Number((ev.operationId || '').split('_').pop() || 0);
+        if (Number.isFinite(opSuffix) && opSuffix > 1_000_000_000_000) {
+          const diff = nowMs - opSuffix;
+          if (diff >= 0 && diff < windowMs) {
+            recentElapsedMs = diff;
+            break;
+          }
+        }
+      }
+    }
+
+    if (recentElapsedMs !== null) {
+      const remainingSec = Math.max(1, Math.ceil((windowMs - recentElapsedMs) / 1000));
       playTone('error', soundPreset, soundVolume);
       setLastResult({
         ok: false,
         title: lang === 'bn' ? 'ডুপ্লিকেট স্ক্যান বাতিল হয়েছে' : 'Duplicate Scan Blocked',
-        detail: `${tokenRecord.nameBn} (${tokenRecord.studentCode}) — already scanned ${scanMode} within ${settings.duplicateScanWindowSec}s window.`,
+        detail:
+          lang === 'bn'
+            ? `${tokenRecord.nameBn} (${tokenRecord.studentCode}) — নির্ধারিত ${windowSec} সেকেন্ড বিরতির মধ্যে স্ক্যান করা হয়েছে (অবশিষ্ট ${remainingSec} সেকেন্ড)।`
+            : `${tokenRecord.nameEn} (${tokenRecord.studentCode}) — scanned within ${windowSec}s duplicate window (${remainingSec}s remaining).`,
         photoUrl: tokenRecord.photoUrl,
       });
       return;
     }
+
+    // Reserve immediately in synchronous ref to prevent concurrent double-scans before snapshot updates
+    recentAcceptedScanRef.current.set(cleanToken, nowMs);
+    recentAcceptedScanRef.current.set(tokenRecord.studentId, nowMs);
 
     const holderType = tokenRecord.holderType || 'student';
     const student = holderType === 'student' ? students.find((s) => s.id === tokenRecord.studentId) : undefined;
@@ -495,9 +551,31 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     const msgBn =
       holderType === 'student'
         ? scanMode === 'Entry'
-          ? `প্রিয় অভিভাবক, আপনার সন্তান ${tokenRecord.nameBn} আজ ${todayStr} ${timeLabel}-এ ${settings.nameBn}-এ প্রবেশ করেছে।`
-          : `প্রিয় অভিভাবক, আপনার সন্তান ${tokenRecord.nameBn} আজ ${timeLabel}-এ স্কুল ত্যাগ করেছে।${exitEvalSummaryBn}`
-        : `স্কুল এলার্ট: ${tokenRecord.nameBn} (${staffRoleLabelBn}) আজ ${todayStr} ${timeLabel}-এ ${settings.nameBn}-এ ${scanMode === 'Entry' ? 'প্রবেশ (Entry)' : 'প্রস্থান (Exit)'} স্ক্যান করেছেন।`;
+          ? formatWhatsappTemplate('studentEntryBn', settings, {
+              name: tokenRecord.nameBn,
+              date: todayStr,
+              time: timeLabel,
+              school: settings.nameBn,
+              className: tokenRecord.className,
+              section: tokenRecord.section,
+              roll: tokenRecord.roll,
+              studentCode: tokenRecord.studentCode,
+            })
+          : formatWhatsappTemplate('studentExitBn', settings, {
+              name: tokenRecord.nameBn,
+              date: todayStr,
+              time: timeLabel,
+              school: settings.nameBn,
+              evaluationSummary: exitEvalSummaryBn,
+            })
+        : formatWhatsappTemplate('staffScanBn', settings, {
+            name: tokenRecord.nameBn,
+            designation: staffRoleLabelBn,
+            date: todayStr,
+            time: timeLabel,
+            school: settings.nameBn,
+            action: scanMode === 'Entry' ? 'প্রবেশ (Entry)' : 'প্রস্থান (Exit)',
+          });
 
     const msgEn =
       holderType === 'student'
@@ -723,9 +801,12 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             : staffNotifLine,
       });
     } catch (err) {
+      recentAcceptedScanRef.current.delete(cleanToken);
+      recentAcceptedScanRef.current.delete(tokenRecord.studentId);
       handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
     }
   };
+  processQrTokenRef.current = processQrToken;
 
   // Continuous automatic camera frame loop (No Scan Button needed)
   useEffect(() => {
@@ -737,9 +818,17 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     const startCamera = async () => {
       try {
         setCameraError(null);
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
-        });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: selectedCameraDeviceId
+              ? { deviceId: { exact: selectedCameraDeviceId } }
+              : { facingMode: 'environment' },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'environment' },
+          });
+        }
         if (cancelled || !videoRef.current) return;
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
@@ -759,7 +848,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                 inversionAttempts: 'dontInvert',
               });
               if (decoded?.data) {
-                void processQrToken(decoded.data);
+                void processQrTokenRef.current(decoded.data, 'camera');
               }
             }
           }
@@ -783,7 +872,207 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         stream.getTracks().forEach((tr) => tr.stop());
       }
     };
-  }, [cameraActive, scanMode, selectedDeviceId]);
+  }, [cameraActive, scanMode, selectedDeviceId, selectedCameraDeviceId]);
+
+  const handleSearchConnectedScanners = async () => {
+    setScannerSearchOpen(true);
+    setScannerSearching(true);
+    setScannerSearchNote(null);
+
+    const found: {
+      id: string;
+      kind: 'camera' | 'usb' | 'serial' | 'hid';
+      label: string;
+      detail: string;
+      code: string;
+      cameraDeviceId?: string;
+    }[] = [];
+
+    try {
+      if (navigator.mediaDevices?.enumerateDevices) {
+        let devices = await navigator.mediaDevices.enumerateDevices();
+        let videoInputs = devices.filter((d) => d.kind === 'videoinput');
+        if (videoInputs.length > 0 && videoInputs.every((d) => !d.label)) {
+          try {
+            const tempStream = await navigator.mediaDevices.getUserMedia({ video: true });
+            tempStream.getTracks().forEach((tr) => tr.stop());
+            devices = await navigator.mediaDevices.enumerateDevices();
+            videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          } catch {
+            // permission denied or no camera; fall back to anonymous labels
+          }
+        }
+        videoInputs.forEach((d, idx) => {
+          found.push({
+            id: `cam_${d.deviceId || idx}`,
+            kind: 'camera',
+            label:
+              d.label ||
+              (lang === 'bn' ? `সংযুক্ত ক্যামেরা / স্ক্যানার #${idx + 1}` : `Connected Camera Scanner #${idx + 1}`),
+            detail: lang === 'bn' ? 'ক্যামেরা / ওয়েবক্যাম QR স্ক্যানার' : 'Camera / Optical QR Scanner',
+            code: `CAM-${(d.deviceId || String(idx + 1)).slice(0, 8).toUpperCase()}`,
+            cameraDeviceId: d.deviceId,
+          });
+        });
+      }
+
+      const navUsb = (
+        navigator as unknown as {
+          usb?: {
+            getDevices: () => Promise<
+              Array<{
+                productName?: string;
+                manufacturerName?: string;
+                vendorId: number;
+                productId: number;
+              }>
+            >;
+            requestDevice: (opts: { filters: unknown[] }) => Promise<{
+              productName?: string;
+              manufacturerName?: string;
+              vendorId: number;
+              productId: number;
+            }>;
+          };
+        }
+      ).usb;
+
+      if (navUsb?.getDevices) {
+        const usbDevs = await navUsb.getDevices().catch(() => []);
+        usbDevs.forEach((u, idx) => {
+          const vid = u.vendorId.toString(16).padStart(4, '0').toUpperCase();
+          const pid = u.productId.toString(16).padStart(4, '0').toUpperCase();
+          found.push({
+            id: `usb_${vid}_${pid}_${idx}`,
+            kind: 'usb',
+            label:
+              u.productName ||
+              u.manufacturerName ||
+              `USB QR Scanner (${vid}:${pid})`,
+            detail: `USB Hardware · VID:${vid} PID:${pid}`,
+            code: `USB-${vid}-${pid}`,
+          });
+        });
+      }
+
+      const navSerial = (
+        navigator as unknown as {
+          serial?: {
+            getPorts: () => Promise<
+              Array<{
+                getInfo: () => { usbVendorId?: number; usbProductId?: number };
+              }>
+            >;
+          };
+        }
+      ).serial;
+
+      if (navSerial?.getPorts) {
+        const ports = await navSerial.getPorts().catch(() => []);
+        ports.forEach((p, idx) => {
+          const info = p.getInfo();
+          const vid = info.usbVendorId ? info.usbVendorId.toString(16).toUpperCase() : 'PORT';
+          found.push({
+            id: `serial_${idx}_${vid}`,
+            kind: 'serial',
+            label:
+              lang === 'bn'
+                ? `সিরিয়াল / COM QR স্ক্যানার #${idx + 1}`
+                : `Serial / COM QR Scanner #${idx + 1}`,
+            detail: `Serial Port · ${vid}`,
+            code: `COM-${vid}-${idx + 1}`,
+          });
+        });
+      }
+
+      setDetectedScanners(found);
+      if (found.length === 0) {
+        setScannerSearchNote(
+          lang === 'bn'
+            ? 'কোনো ক্যামেরা বা USB/Serial স্ক্যানার পাওয়া যায়নি। নিচে USB/Bluetooth স্ক্যানার পেয়ার অথবা স্ক্যান করে শনাক্ত করুন।'
+            : 'No pre-authorized camera or USB scanner detected. Pair a USB/Serial scanner or scan with an HID handheld scanner below.'
+        );
+      }
+    } catch {
+      setScannerSearchNote(
+        lang === 'bn'
+          ? 'ডিভাইস স্ক্যানার খোঁজার সময় ব্রাউজার অনুমতি প্রয়োজন হয়েছে।'
+          : 'Browser device permission is required to enumerate connected scanners.'
+      );
+    } finally {
+      setScannerSearching(false);
+    }
+  };
+
+  const handlePairUsbScanner = async () => {
+    setScannerSearchNote(null);
+    const navUsb = (
+      navigator as unknown as {
+        usb?: {
+          requestDevice: (opts: { filters: unknown[] }) => Promise<{
+            productName?: string;
+            manufacturerName?: string;
+            vendorId: number;
+            productId: number;
+          }>;
+        };
+      }
+    ).usb;
+    if (!navUsb?.requestDevice) {
+      setScannerSearchNote(
+        lang === 'bn'
+          ? 'এই ব্রাউজার সরাসরি WebUSB সাপোর্ট করে না। কীবোর্ড-মোড (HID) বা ক্যামেরা স্ক্যানার ব্যবহার করুন।'
+          : 'WebUSB is not supported in this browser. Use HID Keyboard mode or Camera scanner.'
+      );
+      return;
+    }
+    try {
+      const dev = await navUsb.requestDevice({ filters: [] });
+      const vid = dev.vendorId.toString(16).padStart(4, '0').toUpperCase();
+      const pid = dev.productId.toString(16).padStart(4, '0').toUpperCase();
+      const item = {
+        id: `usb_${vid}_${pid}_${Date.now()}`,
+        kind: 'usb' as const,
+        label: dev.productName || dev.manufacturerName || `USB QR Scanner (${vid}:${pid})`,
+        detail: `USB Hardware · VID:${vid} PID:${pid}`,
+        code: `USB-${vid}-${pid}`,
+      };
+      setDetectedScanners((prev) => [item, ...prev.filter((p) => p.code !== item.code)]);
+    } catch {
+      // user cancelled USB picker
+    }
+  };
+
+  const handleSelectDetectedScanner = (dev: {
+    id: string;
+    kind: 'camera' | 'usb' | 'serial' | 'hid';
+    label: string;
+    detail: string;
+    code: string;
+    cameraDeviceId?: string;
+  }) => {
+    setNewDeviceName(dev.label);
+    setSelectedHardwareCode(dev.code);
+    if (dev.cameraDeviceId) {
+      setSelectedCameraDeviceId(dev.cameraDeviceId);
+    }
+    if (!newDeviceLocation.trim()) {
+      setNewDeviceLocation(
+        dev.kind === 'camera'
+          ? lang === 'bn'
+            ? 'মেইন গেট ক্যামেরা'
+            : 'Main Gate Camera'
+          : lang === 'bn'
+            ? 'হ্যান্ডহেল্ড স্ক্যানার ডেস্ক'
+            : 'Handheld Scanner Desk'
+      );
+    }
+    setScannerSearchNote(
+      lang === 'bn'
+        ? `"${dev.label}" সিলেক্ট করা হয়েছে। এখন "ডিভাইস যুক্ত করুন" চাপুন।`
+        : `Selected "${dev.label}". Click "Register Device" to save.`
+    );
+  };
 
   const handleRegisterDevice = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -793,7 +1082,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       const batch = writeBatch(db);
       const now = serverTimestamp();
       batch.set(doc(db, 'scanner_devices', id), {
-        deviceCode: `DEV-${Date.now().toString().slice(-4)}`,
+        deviceCode: selectedHardwareCode || `DEV-${Date.now().toString().slice(-4)}`,
         name: newDeviceName.trim().slice(0, 120),
         location: newDeviceLocation.trim().slice(0, 160) || 'Main Gate',
         mode: scanMode,
@@ -805,8 +1094,12 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         updatedAt: now,
       });
       await batch.commit();
+      setSelectedDeviceId(id);
       setNewDeviceName('');
       setNewDeviceLocation('');
+      setSelectedHardwareCode('');
+      setScannerSearchNote(null);
+      setScannerSearchOpen(false);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'scanner_devices');
     }
@@ -963,12 +1256,18 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               <input
                 value={manualToken}
                 onChange={(e) => setManualToken(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void processQrToken(manualToken, 'manual');
+                  }
+                }}
                 placeholder="QR_STD_2026_001"
                 className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
               />
               <button
                 type="button"
-                onClick={() => void processQrToken(manualToken)}
+                onClick={() => void processQrToken(manualToken, 'manual')}
                 className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap"
               >
                 {scanMode}
@@ -985,7 +1284,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                       type="button"
                       onClick={() => {
                         setManualToken(q.token);
-                        void processQrToken(q.token);
+                        void processQrToken(q.token, 'manual');
                       }}
                       className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-mono hover:bg-slate-50 dark:hover:bg-slate-800"
                     >
@@ -1089,8 +1388,22 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               </div>
             </div>
 
-            {/* Compact Summary Strip */}
-            <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+            {/* Summary Strip: Total Students + Present + Separate Late & Exit + Absent/Scans */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-[11px]">
+              <div className="p-2 rounded-lg bg-slate-100/80 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                <p className="text-slate-500">
+                  {attendanceClassFilter === '__staff__'
+                    ? lang === 'bn'
+                      ? 'মোট শিক্ষক/স্টাফ'
+                      : 'Total Staff'
+                    : lang === 'bn'
+                      ? 'মোট শিক্ষার্থী'
+                      : 'Total Students'}
+                </p>
+                <p className="font-bold font-mono text-slate-900 dark:text-white">
+                  {totalSelectedClassCount}
+                </p>
+              </div>
               <div className="p-2 rounded-lg bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900">
                 <p className="text-slate-500">{lang === 'bn' ? 'উপস্থিত' : 'Present'}</p>
                 <p className="font-bold font-mono text-emerald-800 dark:text-emerald-300">
@@ -1098,12 +1411,18 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                 </p>
               </div>
               <div className="p-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-900">
-                <p className="text-slate-500">{lang === 'bn' ? 'বিলম্ব / প্রস্থান' : 'Late / Exit'}</p>
+                <p className="text-slate-500">{lang === 'bn' ? 'বিলম্ব' : 'Late'}</p>
                 <p className="font-bold font-mono text-amber-800 dark:text-amber-300">
-                  {dailyAttendanceSummary.late} / {dailyAttendanceSummary.exited}
+                  {dailyAttendanceSummary.late}
                 </p>
               </div>
-              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+              <div className="p-2 rounded-lg bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-900">
+                <p className="text-slate-500">{lang === 'bn' ? 'প্রস্থান' : 'Exited'}</p>
+                <p className="font-bold font-mono text-sky-800 dark:text-sky-300">
+                  {dailyAttendanceSummary.exited}
+                </p>
+              </div>
+              <div className="col-span-2 sm:col-span-1 p-2 rounded-lg bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/70 dark:border-rose-900">
                 <p className="text-slate-500">
                   {attendanceClassFilter !== 'All'
                     ? lang === 'bn'
@@ -1113,7 +1432,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
                       ? 'মোট স্ক্যান'
                       : 'Total Scans'}
                 </p>
-                <p className="font-bold font-mono text-slate-900 dark:text-white">
+                <p className="font-bold font-mono text-rose-800 dark:text-rose-300">
                   {attendanceClassFilter !== 'All'
                     ? dailyAttendanceSummary.absent
                     : dailyAttendanceSummary.totalScans}
@@ -1227,9 +1546,133 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               onSubmit={handleRegisterDevice}
               className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
             >
-              <h3 className="text-sm font-semibold text-slate-950 dark:text-white">
-                {lang === 'bn' ? 'নতুন QR স্ক্যানার নিবন্ধন' : 'Register New Scanner Device'}
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-950 dark:text-white">
+                  {lang === 'bn' ? 'নতুন QR স্ক্যানার নিবন্ধন' : 'Register New Scanner Device'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => void handleSearchConnectedScanners()}
+                  disabled={scannerSearching}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-700 text-emerald-800 dark:text-emerald-300 dark:border-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium text-[11px]"
+                >
+                  {scannerSearching ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {lang === 'bn' ? 'QR স্ক্যানার সার্চ' : 'Search Connected Scanners'}
+                  </span>
+                </button>
+              </div>
+
+              {scannerSearchOpen && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      {lang === 'bn'
+                        ? 'ডিভাইসের সাথে কানেক্ট থাকা QR স্ক্যানারসমূহ'
+                        : 'Connected QR Scanners'}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handlePairUsbScanner()}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10px] font-medium hover:bg-slate-100"
+                      >
+                        <Usb className="w-3 h-3" />
+                        <span>{lang === 'bn' ? 'USB খুঁজুন' : 'Pair USB'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setScannerSearchOpen(false)}
+                        className="p-1 rounded-md hover:bg-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {detectedScanners.length > 0 && (
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                      {detectedScanners.map((dev) => {
+                        const isPicked = selectedHardwareCode === dev.code;
+                        return (
+                          <button
+                            key={dev.id}
+                            type="button"
+                            onClick={() => handleSelectDetectedScanner(dev)}
+                            className={`w-full text-left p-2.5 rounded-lg border flex items-center justify-between gap-2 transition-colors ${
+                              isPicked
+                                ? 'border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40'
+                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-emerald-600'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-slate-900 dark:text-white truncate">
+                                {dev.label}
+                              </p>
+                              <p className="text-[10px] font-mono text-slate-500 truncate">
+                                {dev.detail} · {dev.code}
+                              </p>
+                            </div>
+                            <span className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-900 text-white text-[10px] font-medium">
+                              {isPicked && <Check className="w-3 h-3" />}
+                              {isPicked
+                                ? lang === 'bn'
+                                  ? 'সিলেক্টেড'
+                                  : 'Selected'
+                                : lang === 'bn'
+                                  ? 'সিলেক্ট'
+                                  : 'Select'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* USB / Bluetooth HID Keyboard-Wedge Handheld Scanner Detection */}
+                  <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
+                    <input
+                      value={hidProbeValue}
+                      onChange={(e) => setHidProbeValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && hidProbeValue.trim()) {
+                          e.preventDefault();
+                          const hidItem = {
+                            id: `hid_${Date.now()}`,
+                            kind: 'hid' as const,
+                            label:
+                              lang === 'bn'
+                                ? 'হ্যান্ডহেল্ড USB/Bluetooth QR স্ক্যানার'
+                                : 'Handheld USB/Bluetooth HID QR Scanner',
+                            detail: `HID Keyboard Scanner (${hidProbeValue.trim().slice(0, 14)})`,
+                            code: `HID-${Date.now().toString().slice(-4)}`,
+                          };
+                          setDetectedScanners((prev) => [hidItem, ...prev]);
+                          handleSelectDetectedScanner(hidItem);
+                          setHidProbeValue('');
+                        }
+                      }}
+                      placeholder={
+                        lang === 'bn'
+                          ? 'USB/Bluetooth হ্যান্ডহেল্ড স্ক্যানার থাকলে এখানে যেকোনো QR স্ক্যান করুন...'
+                          : 'Or scan any QR code here with a USB/Bluetooth handheld gun...'
+                      }
+                      className="flex-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                    />
+                  </div>
+
+                  {scannerSearchNote && (
+                    <p className="text-[11px] text-emerald-800 dark:text-emerald-300 leading-relaxed">
+                      {scannerSearchNote}
+                    </p>
+                  )}
+                </div>
+              )}
+
               <input
                 required
                 value={newDeviceName}

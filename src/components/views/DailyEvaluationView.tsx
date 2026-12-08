@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Save, AlertTriangle } from 'lucide-react';
+import { CheckCircle2, Clock, Save, AlertTriangle, Ban } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
+import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import type {
+  AttendanceEvent,
   DailyEvaluation,
+  ExamMark,
   Language,
   SchoolSettings,
   StudentPrivateRecord,
+  TeacherPrivateRecord,
   UserAccount,
 } from '../../types/school';
 
@@ -18,12 +22,17 @@ interface DailyEvaluationViewProps {
   user: UserAccount;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
+  teachers?: TeacherPrivateRecord[];
   evaluations: DailyEvaluation[];
+  examMarks?: ExamMark[];
+  attendance: AttendanceEvent[];
   isOffline: boolean;
   onPendingChanged: () => void;
   initialClass?: string;
   initialSection?: string;
   initialSubject?: string;
+  initialDate?: string;
+  fromProfile?: boolean;
   portalToken?: string | null;
   onPortalEvalSuccess?: () => void;
 }
@@ -35,6 +44,8 @@ interface DraftRow {
   behavior: 'Good' | 'Satisfactory' | 'Needs_Improvement';
   comment: string;
 }
+
+const DEFAULT_CLASSES = ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
 
 function toSubjectKey(subject: string): string {
   const ascii = subject.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 20);
@@ -53,41 +64,148 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   user,
   settings,
   students,
+  teachers = [],
   evaluations,
+  examMarks = [],
+  attendance,
   isOffline,
   onPendingChanged,
   initialClass,
   initialSection,
   initialSubject,
+  initialDate,
+  fromProfile,
   portalToken,
   onPortalEvalSuccess,
 }) => {
   const t = useT(lang);
-  const classOptions = Array.from(new Set(students.map((s) => s.className)));
+  const classOptions = useMemo(() => {
+    const set = new Set<string>(DEFAULT_CLASSES);
+    students.forEach((s) => {
+      if (s.className) set.add(s.className);
+    });
+    return Array.from(set);
+  }, [students]);
+
   const [selectedClass, setSelectedClass] = useState(initialClass || classOptions[0] || 'Class 9');
   const [selectedSection, setSelectedSection] = useState(initialSection || 'A');
   const [subject, setSubject] = useState(initialSubject || 'বাংলা');
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [customSubjectMode, setCustomSubjectMode] = useState(false);
+  const [date, setDate] = useState(initialDate || new Date().toISOString().slice(0, 10));
   const [sendImmediateAlert, setSendImmediateAlert] = useState(true);
   const [drafts, setDrafts] = useState<Record<string, DraftRow>>({});
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  const subjectOptions = useMemo(() => {
+    const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
+    teachers.forEach((tch) => {
+      if (tch.subject?.trim()) set.add(tch.subject.trim());
+    });
+    evaluations.forEach((ev) => {
+      if (ev.subject?.trim()) set.add(ev.subject.trim());
+    });
+    examMarks.forEach((m) => {
+      if (m.subject?.trim()) set.add(m.subject.trim());
+    });
+    attendance.forEach((a) => {
+      if (a.subject?.trim()) set.add(a.subject.trim());
+    });
+    if (initialSubject?.trim()) set.add(initialSubject.trim());
+    if (subject.trim()) set.add(subject.trim());
+    return Array.from(set);
+  }, [teachers, evaluations, examMarks, attendance, initialSubject, subject]);
+
   useEffect(() => {
     if (initialClass) setSelectedClass(initialClass);
     if (initialSection) setSelectedSection(initialSection);
-    if (initialSubject) setSubject(initialSubject);
-  }, [initialClass, initialSection, initialSubject]);
+    if (initialSubject) {
+      setSubject(initialSubject);
+      setCustomSubjectMode(false);
+    }
+    if (initialDate) setDate(initialDate);
+  }, [initialClass, initialSection, initialSubject, initialDate]);
+
+  const sectionOptions = useMemo(() => {
+    const secs = Array.from(
+      new Set(
+        students
+          .filter((s) => s.status === 'Active' && s.className === selectedClass)
+          .map((s) => s.section)
+          .filter(Boolean)
+      )
+    );
+    return secs.length > 0 ? secs : ['A', 'B'];
+  }, [students, selectedClass]);
+
+  const handleClassChange = (nextClass: string) => {
+    setSelectedClass(nextClass);
+    const secs = Array.from(
+      new Set(
+        students
+          .filter((s) => s.status === 'Active' && s.className === nextClass)
+          .map((s) => s.section)
+          .filter(Boolean)
+      )
+    );
+    if (secs.length > 0 && !secs.some((sec) => sec.toLowerCase() === selectedSection.toLowerCase())) {
+      setSelectedSection(secs[0]);
+    }
+  };
 
   const classStudents = useMemo(
     () =>
-      students.filter(
-        (s) =>
-          s.status === 'Active' &&
-          s.className === selectedClass &&
-          s.section.toLowerCase() === selectedSection.toLowerCase()
-      ),
+      students
+        .filter(
+          (s) =>
+            s.status === 'Active' &&
+            s.className === selectedClass &&
+            s.section.toLowerCase() === selectedSection.toLowerCase()
+        )
+        .sort((a, b) => {
+          const na = Number(a.roll);
+          const nb = Number(b.roll);
+          if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+          return String(a.roll).localeCompare(String(b.roll));
+        }),
     [students, selectedClass, selectedSection]
+  );
+
+  // Determine students marked absent for (date, subject) or overall on date
+  const absentStudentIds = useMemo(() => {
+    const absentSet = new Set<string>();
+    const subjNorm = subject.trim();
+    for (const stu of classStudents) {
+      const dayEvents = attendance.filter((a) => a.studentId === stu.id && a.date === date);
+      const subjEvents = dayEvents.filter((a) => a.subject && a.subject.trim() === subjNorm);
+      if (subjEvents.length > 0) {
+        const latestSubj = [...subjEvents].sort((a, b) =>
+          String(a.operationId || '').localeCompare(String(b.operationId || ''))
+        )[subjEvents.length - 1];
+        if (latestSubj.eventType === 'Manual_Absent') {
+          absentSet.add(stu.id);
+        }
+        continue;
+      }
+      const generalEvents = dayEvents.filter((a) => !a.subject);
+      const hasPresent = generalEvents.some(
+        (a) => a.eventType === 'Entry' || a.eventType === 'Manual_Present' || a.eventType === 'Manual_Late'
+      );
+      const hasAbsent = generalEvents.some((a) => a.eventType === 'Manual_Absent');
+      if (hasAbsent && !hasPresent) {
+        absentSet.add(stu.id);
+      }
+    }
+    return absentSet;
+  }, [classStudents, attendance, date, subject]);
+
+  const presentStudents = useMemo(
+    () => classStudents.filter((s) => !absentStudentIds.has(s.id)),
+    [classStudents, absentStudentIds]
+  );
+  const absentStudents = useMemo(
+    () => classStudents.filter((s) => absentStudentIds.has(s.id)),
+    [classStudents, absentStudentIds]
   );
 
   const getRow = (stuId: string): DraftRow => {
@@ -101,7 +219,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         classworkStatus: existing.classworkStatus,
         participation: existing.participation,
         behavior: existing.behavior,
-        comment: existing.comment || '',
+        comment: '',
       };
     }
     return {
@@ -122,16 +240,73 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   };
 
   const handleBulkSave = async () => {
-    if (classStudents.length === 0) return;
+    const cleanSubject = subject.trim() || 'বাংলা';
+    const subjectSlug = toSubjectKey(cleanSubject);
+
+    const headTeacher = teachers.find((tch) =>
+      /head|principal|প্রধান/i.test(`${tch.designationEn || ''} ${tch.designationBn || ''}`)
+    );
+    const htPhone = pickValidPhone(settings.headTeacherPhone, headTeacher?.phone, settings.phone) || '';
+    const htRecipientId = headTeacher?.id || 'head_teacher';
+    const htRecipientUid = headTeacher?.ownerUid || '';
+    const htRecipientName =
+      settings.headTeacherNameBn ||
+      (headTeacher ? (lang === 'bn' ? headTeacher.nameBn : headTeacher.nameEn) : '') ||
+      (lang === 'bn' ? 'প্রধান শিক্ষক' : 'Head Teacher');
+
+    const headAbsentAlertsToSend = absentStudents
+      .filter((stu) => {
+        const dayEvents = attendance.filter((a) => a.studentId === stu.id && a.date === date);
+        const hasQrEntered = dayEvents.some(
+          (a) => a.eventType === 'Entry' || Boolean(a.qrToken && a.eventType !== 'Exit')
+        );
+        const hasExited = dayEvents.some((a) => a.eventType === 'Exit');
+        return hasQrEntered && !hasExited;
+      })
+      .map((stu) => ({
+        stu,
+        messageBn: formatWhatsappTemplate('classAbsentHeadBn', settings, {
+          className: stu.className,
+          section: stu.section,
+          studentCode: stu.studentCode,
+          roll: stu.roll,
+          name: stu.nameBn || stu.nameEn,
+          date,
+          subject: cleanSubject,
+          school: settings.nameBn,
+        }),
+      }));
+
+    if (presentStudents.length === 0 && headAbsentAlertsToSend.length === 0) {
+      setFeedback(
+        lang === 'bn'
+          ? 'এই শ্রেণিতে মূল্যায়নের জন্য কোনো উপস্থিত শিক্ষার্থী নেই।'
+          : 'No present students to evaluate in this class.'
+      );
+      return;
+    }
     setSaving(true);
     setFeedback(null);
 
-    const subjectSlug = toSubjectKey(subject);
+    const clearCommentDrafts = () => {
+      setDrafts((prev) => {
+        const next: Record<string, DraftRow> = { ...prev };
+        for (const stu of presentStudents) {
+          const cur = next[stu.id] || getRow(stu.id);
+          next[stu.id] = { ...cur, comment: '' };
+        }
+        return next;
+      });
+    };
 
     try {
       if (portalToken && !isOffline) {
-        const items = classStudents.map((stu) => {
+        const items = presentStudents.map((stu) => {
           const row = getRow(stu.id);
+          const existingLocal = evaluations.find(
+            (ev) => ev.studentId === stu.id && ev.date === date && ev.subject === cleanSubject
+          );
+          const typedComment = row.comment.trim().slice(0, 400);
           const docId = `${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
           const operationId = `eval_${docId}_${Date.now()}`;
           return {
@@ -140,7 +315,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
               date,
               className: stu.className,
               section: stu.section,
-              subject,
+              subject: cleanSubject,
               studentId: stu.id,
               studentCode: stu.studentCode,
               studentNameBn: stu.nameBn,
@@ -149,7 +324,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
               classworkStatus: row.classworkStatus,
               participation: row.participation,
               behavior: row.behavior,
-              comment: row.comment.trim().slice(0, 400),
+              comment: typedComment || existingLocal?.comment || '',
               teacherUid: user.uid,
               teacherName: user.displayName,
               operationId,
@@ -158,27 +333,43 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
             },
           };
         });
+        const headAlerts = headAbsentAlertsToSend.map(({ stu, messageBn }) => ({
+          docId: `msg_htabs_${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
+          studentId: stu.id,
+          recipientId: htRecipientId,
+          recipientUid: htRecipientUid,
+          recipientName: htRecipientName,
+          recipientPhone: htPhone,
+          subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`,
+          messageBn,
+          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+        }));
         const resp = await fetch('/api/portal/teacher-eval', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${portalToken}`,
           },
-          body: JSON.stringify({ items }),
+          body: JSON.stringify({ items, headAlerts }),
         });
         if (!resp.ok) throw new Error('Failed to submit evaluation');
+        clearCommentDrafts();
         onPortalEvalSuccess?.();
         setFeedback(
           lang === 'bn'
-            ? `${classStudents.length} জন শিক্ষার্থীর দৈনিক মূল্যায়ন সংরক্ষিত হয়েছে।`
-            : `Saved daily evaluations for ${classStudents.length} students.`
+            ? `${presentStudents.length} জন উপস্থিত শিক্ষার্থীর দৈনিক মূল্যায়ন সংরক্ষিত হয়েছে${headAlerts.length > 0 ? ' এবং প্রধান শিক্ষককে এলার্ট পাঠানো হয়েছে।' : '।'}`
+            : `Saved daily evaluations for ${presentStudents.length} present students.`
         );
         return;
       }
 
       if (isOffline) {
-        for (const stu of classStudents) {
+        for (const stu of presentStudents) {
           const row = getRow(stu.id);
+          const existingLocal = evaluations.find(
+            (ev) => ev.studentId === stu.id && ev.date === date && ev.subject === subject
+          );
+          const typedComment = row.comment.trim().slice(0, 400);
           const docId = `${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
           const operationId = `eval_${docId}_${Date.now()}`;
           await enqueueOfflineOperation({
@@ -198,7 +389,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
               classworkStatus: row.classworkStatus,
               participation: row.participation,
               behavior: row.behavior,
-              comment: row.comment.slice(0, 400),
+              comment: typedComment || existingLocal?.comment || '',
               teacherUid: user.uid,
               teacherName: user.displayName,
               operationId,
@@ -207,6 +398,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
             },
           });
         }
+        clearCommentDrafts();
         onPendingChanged();
         setFeedback(
           lang === 'bn'
@@ -220,7 +412,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
       const now = serverTimestamp();
       const actorUid = auth.currentUser?.uid || user.uid;
 
-      for (const stu of classStudents) {
+      for (const stu of presentStudents) {
         const row = getRow(stu.id);
         const computedDocId = `${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
         const existingLocal = evaluations.find(
@@ -232,12 +424,14 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         const operationId = `eval_${docId}_${Date.now()}`;
 
         if (existingSnap && existingSnap.exists()) {
+          const existingComment = (existingSnap.data()?.comment as string) || '';
+          const typedComment = row.comment.trim().slice(0, 400);
           batch.update(evalRef, {
             homeworkStatus: row.homeworkStatus,
             classworkStatus: row.classworkStatus,
             participation: row.participation,
             behavior: row.behavior,
-            comment: row.comment.trim().slice(0, 400),
+            comment: typedComment || existingComment,
             operationId,
             updatedAt: now,
           });
@@ -266,20 +460,30 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           });
         }
 
-        // SRS §7.5: Immediate WhatsApp alert for incomplete homework if guardian opted in
+        // Immediate WhatsApp alert for incomplete homework if guardian opted in
         if (
           sendImmediateAlert &&
           settings.whatsappEnabled &&
           stu.guardianOptIn &&
           row.homeworkStatus === 'Incomplete'
         ) {
-          const eventId = `notif_hw_${docId}`;
+          const eventId = `notif_hw_${docId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
           const notifRef = doc(db, 'notification_queue', eventId);
           const notifSnap = await getDoc(notifRef).catch(() => null);
           if (!notifSnap || !notifSnap.exists()) {
             const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
-            const messageBn = `আপনার সন্তান ${stu.nameBn}, ${date}-এ ${subject} বিষয়ের বাড়ির কাজ সম্পন্ন করেনি। শিক্ষক: ${user.displayName}। বিস্তারিত দেখতে অ্যাপ খুলুন।`;
-            const messageEn = `Your child ${stu.nameEn} did not complete ${subject} homework on ${date}. Teacher: ${user.displayName}.`;
+            const messageBn = formatWhatsappTemplate('homeworkIncompleteBn', settings, {
+              name: stu.nameBn || stu.nameEn,
+              date,
+              subject: cleanSubject,
+              teacher: user.displayName,
+              className: stu.className,
+              section: stu.section,
+              roll: stu.roll,
+              studentCode: stu.studentCode,
+              school: settings.nameBn,
+            }).slice(0, 1000);
+            const messageEn = `Your child ${stu.nameEn} did not complete ${cleanSubject} homework on ${date}. Teacher: ${user.displayName}.`;
             batch.set(notifRef, {
               eventId,
               recipientName: stu.guardianName || 'Guardian',
@@ -300,11 +504,64 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         }
       }
 
+      // Head Teacher Alert: QR scanned Entry, Not Exited, and Absent in Class
+      const htPendingWaDispatches: string[] = [];
+      for (let i = 0; i < headAbsentAlertsToSend.length; i += 1) {
+        const { stu, messageBn } = headAbsentAlertsToSend[i];
+        const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 120);
+        const htNotifRef = doc(db, 'notification_queue', htNotifId);
+        const htNotifSnap = await getDoc(htNotifRef).catch(() => null);
+        if (!htNotifSnap || !htNotifSnap.exists()) {
+          batch.set(htNotifRef, {
+            eventId: htNotifId,
+            recipientName: htRecipientName.slice(0, 160),
+            recipientPhone: htPhone.slice(0, 40),
+            studentId: stu.id,
+            channel: 'WhatsApp',
+            templateType: 'Daily_Evaluation',
+            messageBn: messageBn.slice(0, 1000),
+            messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn} absent in class.`.slice(0, 1000),
+            status: 'Pending',
+            ownerUid: stu.ownerUid || '',
+            parentUid: stu.parentUid || '',
+            createdBy: actorUid,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 120);
+          batch.set(doc(db, 'messages', htMsgId), {
+            senderUid: actorUid,
+            senderName: user.displayName || 'Teacher',
+            senderRole: user.role,
+            recipientType: 'teacher',
+            recipientId: htRecipientId,
+            recipientUid: htRecipientUid,
+            recipientName: htRecipientName.slice(0, 160),
+            recipientPhone: htPhone.slice(0, 40),
+            subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
+            body: messageBn.slice(0, 1500),
+            sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+            whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
+            read: false,
+            createdAt: now,
+          });
+
+          if (settings.whatsappEnabled && htPhone) {
+            htPendingWaDispatches.push(messageBn);
+          }
+        }
+      }
+
       batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
         action: 'SUBMIT_DAILY_EVALUATION',
         module: 'daily_evaluations',
         targetId: `${selectedClass}_${selectedSection}_${date}`.slice(0, 128),
-        summary: `Saved ${classStudents.length} evaluations for ${selectedClass}-${selectedSection} (${subject})`.slice(0, 500),
+        summary: `Saved ${presentStudents.length} evaluations for ${selectedClass}-${selectedSection} (${cleanSubject})`.slice(0, 500),
         actorUid,
         actorEmail: (user.email || '').slice(0, 200),
         actorRole: user.role,
@@ -313,35 +570,64 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
 
       await batch.commit();
 
-      // Attempt server WhatsApp dispatch for incomplete homework alerts if configured
-      if (sendImmediateAlert && settings.whatsappEnabled) {
+      if (settings.whatsappEnabled) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
-          for (const stu of classStudents) {
-            const row = getRow(stu.id);
-            const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
-            if (stu.guardianOptIn && row.homeworkStatus === 'Incomplete' && targetPhone) {
-              const messageBn = `আপনার সন্তান ${stu.nameBn}, ${date}-এ ${subject} বিষয়ের বাড়ির কাজ সম্পন্ন করেনি। শিক্ষক: ${user.displayName}।`;
-              void fetch('/api/whatsapp/dispatch', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${idToken}`,
-                },
-                body: JSON.stringify({
-                  to: targetPhone,
-                  message: messageBn,
-                }),
-              });
+          if (sendImmediateAlert) {
+            for (const stu of presentStudents) {
+              const row = getRow(stu.id);
+              const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
+              if (stu.guardianOptIn && row.homeworkStatus === 'Incomplete' && targetPhone) {
+                const messageBn = formatWhatsappTemplate('homeworkIncompleteBn', settings, {
+                  name: stu.nameBn || stu.nameEn,
+                  date,
+                  subject: cleanSubject,
+                  teacher: user.displayName,
+                  className: stu.className,
+                  section: stu.section,
+                  roll: stu.roll,
+                  studentCode: stu.studentCode,
+                  school: settings.nameBn,
+                });
+                void fetch('/api/whatsapp/dispatch', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    to: targetPhone,
+                    message: messageBn,
+                  }),
+                });
+              }
             }
+          }
+          for (const htMsg of htPendingWaDispatches) {
+            void fetch('/api/whatsapp/dispatch', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                to: htPhone,
+                message: htMsg,
+              }),
+            });
           }
         }
       }
 
+      clearCommentDrafts();
       setFeedback(
         lang === 'bn'
-          ? `${classStudents.length} জন শিক্ষার্থীর দৈনিক মূল্যায়ন সংরক্ষিত হয়েছে।`
-          : `Saved daily evaluations for ${classStudents.length} students.`
+          ? `${presentStudents.length} জন উপস্থিত শিক্ষার্থীর দৈনিক মূল্যায়ন সংরক্ষিত হয়েছে${
+              htPendingWaDispatches.length > 0 || headAbsentAlertsToSend.length > 0
+                ? ' এবং স্কুলে প্রবেশ করেও ক্লাসে অনুপস্থিত শিক্ষার্থীদের বিষয়ে প্রধান শিক্ষককে বার্তা পাঠানো হয়েছে।'
+                : '।'
+            }`
+          : `Saved daily evaluations for ${presentStudents.length} present students.`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'daily_evaluations');
@@ -359,8 +645,8 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {lang === 'bn'
-              ? 'বিষয়ভিত্তিক বাড়ির কাজ, ক্লাসওয়ার্ক, অংশগ্রহণ ও আচরণ মূল্যায়ন (Exit বার্তায় স্বয়ংক্রিয়ভাবে যুক্ত হয়)'
-              : 'Record subject-wise homework, classwork, participation, and behavior (automatically summarized on gate Exit).'}
+              ? 'সকল শ্রেণির বিষয়ভিত্তিক বাড়ির কাজ, ক্লাসওয়ার্ক, অংশগ্রহণ ও আচরণ মূল্যায়ন (অনুপস্থিত শিক্ষার্থীদের মূল্যায়ন বন্ধ থাকে)'
+              : 'Record subject-wise homework, classwork, participation, and behavior across all classes.'}
           </p>
         </div>
 
@@ -379,14 +665,14 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
       <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
         <div>
           <label className="block mb-1 font-medium text-slate-500">
-            {lang === 'bn' ? 'শ্রেণি' : 'Class'}
+            {lang === 'bn' ? 'শ্রেণি (সকল শ্রেণি)' : 'Class (All Classes)'}
           </label>
           <select
             value={selectedClass}
-            onChange={(e) => setSelectedClass(e.target.value)}
+            onChange={(e) => handleClassChange(e.target.value)}
             className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
           >
-            {(classOptions.length > 0 ? classOptions : ['Class 9', 'Class 10']).map((c) => (
+            {classOptions.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>
@@ -399,29 +685,64 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
             {lang === 'bn' ? 'শাখা' : 'Section'}
           </label>
           <input
+            list="daily-eval-section-options"
             value={selectedSection}
             onChange={(e) => setSelectedSection(e.target.value)}
             className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
           />
+          <datalist id="daily-eval-section-options">
+            {sectionOptions.map((sec) => (
+              <option key={sec} value={sec} />
+            ))}
+          </datalist>
         </div>
 
         <div>
           <label className="block mb-1 font-medium text-slate-500">
             {lang === 'bn' ? 'বিষয়' : 'Subject'}
           </label>
-          <input
-            list="daily-eval-subject-options"
-            value={subject}
-            onChange={(e) => setSubject(e.target.value)}
-            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-          />
-          <datalist id="daily-eval-subject-options">
-            <option value="বাংলা" />
-            <option value="ইংরেজি" />
-            <option value="গণিত" />
-            <option value="বিজ্ঞান" />
-            <option value="তথ্য ও যোগাযোগ প্রযুক্তি" />
-          </datalist>
+          {!customSubjectMode ? (
+            <select
+              value={subject}
+              onChange={(e) => {
+                if (e.target.value === '__custom__') {
+                  setCustomSubjectMode(true);
+                  setSubject('');
+                } else {
+                  setSubject(e.target.value);
+                }
+              }}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+            >
+              {subjectOptions.map((subj) => (
+                <option key={subj} value={subj}>
+                  {subj}
+                </option>
+              ))}
+              <option value="__custom__">
+                {lang === 'bn' ? '+ অন্যান্য বিষয় লিখুন...' : '+ Custom Subject...'}
+              </option>
+            </select>
+          ) : (
+            <div className="flex gap-1.5">
+              <input
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                placeholder={lang === 'bn' ? 'বিষয়ের নাম লিখুন...' : 'Enter subject...'}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomSubjectMode(false);
+                  if (!subject.trim()) setSubject(subjectOptions[0] || 'বাংলা');
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] shrink-0 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                {lang === 'bn' ? 'তালিকা' : 'List'}
+              </button>
+            </div>
+          )}
         </div>
 
         <div>
@@ -437,18 +758,46 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         </div>
       </div>
 
-      <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
-        <input
-          type="checkbox"
-          checked={sendImmediateAlert}
-          onChange={(e) => setSendImmediateAlert(e.target.checked)}
-        />
-        <span>
-          {lang === 'bn'
-            ? 'বাড়ির কাজ অসম্পন্ন থাকলে অভিভাবকের WhatsApp Queue-তে তাৎক্ষণিক বার্তা যোগ করুন'
-            : 'Queue immediate WhatsApp alert when homework is marked Incomplete'}
-        </span>
-      </label>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={sendImmediateAlert}
+            onChange={(e) => setSendImmediateAlert(e.target.checked)}
+          />
+          <span>
+            {lang === 'bn'
+              ? 'বাড়ির কাজ অসম্পন্ন থাকলে অভিভাবকের WhatsApp Queue-তে তাৎক্ষণিক বার্তা যোগ করুন'
+              : 'Queue immediate WhatsApp alert when homework is marked Incomplete'}
+          </span>
+        </label>
+
+        {classStudents.length > 0 && (
+          <div className="flex items-center gap-3 text-xs font-medium">
+            <span className="text-emerald-700 dark:text-emerald-400">
+              {lang === 'bn' ? `উপস্থিত: ${presentStudents.length} জন` : `Present: ${presentStudents.length}`}
+            </span>
+            {absentStudents.length > 0 && (
+              <span className="text-rose-700 dark:text-rose-400">
+                {lang === 'bn'
+                  ? `অনুপস্থিত: ${absentStudents.length} জন (মূল্যায়ন বন্ধ)`
+                  : `Absent: ${absentStudents.length} (Evaluation disabled)`}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {fromProfile && absentStudents.length > 0 && (
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-900 dark:text-rose-200 flex items-center gap-2">
+          <Ban className="w-4 h-4 shrink-0" />
+          <span>
+            {lang === 'bn'
+              ? `অনুপস্থিত ${absentStudents.length} জন শিক্ষার্থীর জন্য প্রোফাইল থেকে দৈনিক মূল্যায়নের কোনো অপশন রাখা হয়নি।`
+              : `${absentStudents.length} absent students have evaluation options disabled.`}
+          </span>
+        </div>
+      )}
 
       {feedback && (
         <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
@@ -472,6 +821,36 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
             {classStudents.map((stu) => {
+              const isAbsent = absentStudentIds.has(stu.id);
+              if (isAbsent) {
+                return (
+                  <tr key={stu.id} className="bg-rose-50/40 dark:bg-rose-950/20">
+                    <td className="py-3 px-4">
+                      <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                        <span>
+                          <span className="font-mono text-slate-500 mr-2">#{stu.roll}</span>
+                          {lang === 'bn' ? stu.nameBn : stu.nameEn}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 text-[11px] font-semibold">
+                          {lang === 'bn' ? 'অনুপস্থিত' : 'Absent'}
+                        </span>
+                      </p>
+                      <p className="font-mono text-[11px] text-slate-500">{stu.studentCode}</p>
+                    </td>
+                    <td colSpan={5} className="py-3 px-4 text-rose-800 dark:text-rose-300 font-medium">
+                      <div className="inline-flex items-center gap-2">
+                        <Ban className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {lang === 'bn'
+                            ? 'অনুপস্থিত — মূল্যায়নের কোনো অপশন নেই'
+                            : 'Absent — Evaluation disabled'}
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              }
+
               const row = getRow(stu.id);
               return (
                 <tr key={stu.id}>

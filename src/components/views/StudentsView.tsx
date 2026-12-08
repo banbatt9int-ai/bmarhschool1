@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   Search,
@@ -66,6 +66,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [exportingBatchCards, setExportingBatchCards] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [attMonthFilter, setAttMonthFilter] = useState<string>(() =>
+    new Date().toISOString().slice(0, 7)
+  );
+  const [evalDateFilter, setEvalDateFilter] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [showAllEvalDates, setShowAllEvalDates] = useState(false);
 
   const [form, setForm] = useState({
     studentCode: '',
@@ -96,6 +103,131 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const activeToken = selectedStudent
     ? qrTokens.find((q) => q.studentId === selectedStudent.id && q.active)
     : undefined;
+
+  const hasSaturdaySchool = useMemo(
+    () =>
+      attendance.some((a) => {
+        if (!a.date) return false;
+        const dt = new Date(`${a.date}T00:00:00`);
+        return !Number.isNaN(dt.getTime()) && dt.getDay() === 6;
+      }),
+    [attendance]
+  );
+
+  const studentMonthlyAttendance = useMemo(() => {
+    if (!selectedStudent) {
+      return { workingDays: 0, offDays: 0, presentDays: 0, dailyRows: [] };
+    }
+    const [yrStr, moStr] = (attMonthFilter || new Date().toISOString().slice(0, 7)).split('-');
+    const year = Number(yrStr) || new Date().getFullYear();
+    const monthNum = Number(moStr) || new Date().getMonth() + 1;
+    const daysInMonth = new Date(year, monthNum, 0).getDate();
+    const now = new Date();
+    const currentYm = now.toISOString().slice(0, 7);
+    const limitDay =
+      attMonthFilter === currentYm
+        ? now.getDate()
+        : attMonthFilter > currentYm
+          ? 0
+          : daysInMonth;
+
+    const weeklyOffSet = new Set<number>(
+      Array.isArray(settings.weeklyHolidays)
+        ? settings.weeklyHolidays
+        : hasSaturdaySchool
+          ? [5]
+          : [5, 6]
+    );
+    const manualHolidaySet = new Set<string>(
+      Array.isArray(settings.holidayDates) ? settings.holidayDates : []
+    );
+
+    let offDays = 0;
+    let workingDays = 0;
+    const offDateSet = new Set<string>();
+    for (let d = 1; d <= limitDay; d++) {
+      const dt = new Date(year, monthNum - 1, d);
+      const dow = dt.getDay();
+      const dateIso = `${year}-${String(monthNum).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      const isOffDay = weeklyOffSet.has(dow) || manualHolidaySet.has(dateIso);
+      if (isOffDay) {
+        offDays += 1;
+        offDateSet.add(dateIso);
+      } else {
+        workingDays += 1;
+      }
+    }
+
+    const monthEvents = attendance.filter(
+      (a) => a.studentId === selectedStudent.id && (a.date || '').startsWith(attMonthFilter)
+    );
+    const byDate = new Map<string, AttendanceEvent[]>();
+    monthEvents.forEach((ev) => {
+      const list = byDate.get(ev.date) || [];
+      list.push(ev);
+      byDate.set(ev.date, list);
+    });
+
+    const dailyRows = Array.from(byDate.entries())
+      .map(([date, evs]) => {
+        const sorted = [...evs].sort((a, b) =>
+          (a.timeLabel || '').localeCompare(b.timeLabel || '')
+        );
+        const dtObj = new Date(`${date}T00:00:00`);
+        const isHoliday =
+          offDateSet.has(date) ||
+          manualHolidaySet.has(date) ||
+          (!Number.isNaN(dtObj.getTime()) && weeklyOffSet.has(dtObj.getDay()));
+        const hasPresent = sorted.some(
+          (e) =>
+            e.eventType === 'Entry' ||
+            e.eventType === 'Exit' ||
+            e.eventType === 'Manual_Present' ||
+            e.eventType === 'Manual_Late'
+        );
+        const entryEv = sorted.find(
+          (e) =>
+            e.eventType === 'Entry' ||
+            e.eventType === 'Manual_Present' ||
+            e.eventType === 'Manual_Late'
+        );
+        const exitEv = [...sorted].reverse().find((e) => e.eventType === 'Exit');
+        const isLate = sorted.some((e) => Boolean(e.isLate) || e.eventType === 'Manual_Late');
+        return {
+          date,
+          events: sorted,
+          isHoliday,
+          hasPresent,
+          entryTime: entryEv?.timeLabel || '',
+          exitTime: exitEv?.timeLabel || '',
+          isLate,
+        };
+      })
+      .sort((a, b) => b.date.localeCompare(a.date));
+
+    const presentDays = dailyRows.filter((r) => r.hasPresent && !r.isHoliday).length;
+    return { workingDays, offDays, presentDays, dailyRows };
+  }, [
+    selectedStudent,
+    attendance,
+    attMonthFilter,
+    hasSaturdaySchool,
+    settings.weeklyHolidays,
+    settings.holidayDates,
+  ]);
+
+  const studentFilteredEvals = useMemo(() => {
+    if (!selectedStudent) return [];
+    return evaluations
+      .filter((ev) => {
+        if (ev.studentId !== selectedStudent.id) return false;
+        if (!showAllEvalDates && evalDateFilter) {
+          return ev.date === evalDateFilter;
+        }
+        return true;
+      })
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  }, [selectedStudent, evaluations, evalDateFilter, showAllEvalDates]);
 
   useEffect(() => {
     if (!activeToken) {
@@ -346,6 +478,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       });
 
       await batch.commit();
+      if (editing && selectedStudent?.id === id) {
+        setSelectedStudent({
+          ...editing,
+          ...(privatePayload as Partial<StudentPrivateRecord>),
+          id,
+        });
+      }
       setShowModal(false);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'students');
@@ -454,6 +593,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           dob: stu.dob,
           joiningOrAdmissionDate: stu.admissionDate,
           phone: stu.guardianPhone || stu.guardianWhatsapp,
+          guardianName: stu.guardianName,
+          guardianPhone: stu.guardianPhone || stu.guardianWhatsapp,
           address: stu.address,
           academicYear: stu.academicYear,
           qrToken: tok?.token,
@@ -802,6 +943,17 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 />
               </div>
               <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'জন্ম নিবন্ধন নম্বর (Birth Reg No)' : 'Birth Reg No'}
+                </label>
+                <input
+                  value={form.birthRegNo}
+                  onChange={(e) => setForm({ ...form, birthRegNo: e.target.value })}
+                  placeholder={lang === 'bn' ? '১৭ সংখ্যার জন্ম নিবন্ধন নম্বর' : '17-digit Birth Registration No'}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
                 <label className="block mb-1 font-medium">Status</label>
                 <select
                   value={form.status}
@@ -814,6 +966,17 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   <option value="Leave">Leave</option>
                   <option value="Transferred">Transferred</option>
                 </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'ঠিকানা (Address)' : 'Address'}
+                </label>
+                <input
+                  value={form.address}
+                  onChange={(e) => setForm({ ...form, address: e.target.value })}
+                  placeholder={lang === 'bn' ? 'গ্রাম/বাসা, ডাকঘর, উপজেলা, জেলা' : 'House/Village, Post, Upazila, District'}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                />
               </div>
               <div className="sm:col-span-2 pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -955,6 +1118,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   dob: selectedStudent.dob,
                   joiningOrAdmissionDate: selectedStudent.admissionDate,
                   phone: selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp,
+                  guardianName: selectedStudent.guardianName,
+                  guardianPhone: selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp,
                   address: selectedStudent.address,
                   academicYear: selectedStudent.academicYear,
                   qrToken: activeToken?.token,
@@ -966,59 +1131,200 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             )}
 
             {profileTab === 'info' && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5">
-                  <p className="text-slate-500">Admission No</p>
-                  <p className="font-mono font-semibold">{selectedStudent.admissionNo}</p>
-                  <p className="text-slate-500 pt-2">Address</p>
-                  <p>{selectedStudent.address || '-'}</p>
-                  <p className="text-slate-500 pt-2">Birth Reg No</p>
-                  <p className="font-mono">{selectedStudent.birthRegNo || '-'}</p>
-                  <p className="text-slate-500 pt-2">
-                    {lang === 'bn' ? 'পোর্টাল ইউজার আইডি' : 'Portal Login User ID'}
-                  </p>
-                  <p className="font-mono font-semibold text-emerald-800 dark:text-emerald-400">
-                    {selectedStudent.portalUserId || selectedStudent.studentCode}
-                  </p>
+              <div className="space-y-3 text-xs">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(selectedStudent)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'তথ্য ইডিট করুন' : 'Edit Info'}</span>
+                  </button>
                 </div>
-                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5">
-                  <p className="text-slate-500">Guardian</p>
-                  <p className="font-semibold">
-                    {selectedStudent.guardianName} ({selectedStudent.guardianRelation})
-                  </p>
-                  <p className="text-slate-500 pt-2">Phone / WhatsApp</p>
-                  <p className="font-mono">{selectedStudent.guardianPhone}</p>
-                  <p className="text-slate-500 pt-2">WhatsApp Consent</p>
-                  <p>{selectedStudent.guardianOptIn ? 'Opted-in' : 'Opted-out'}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5">
+                    <p className="text-slate-500">Admission No</p>
+                    <p className="font-mono font-semibold">{selectedStudent.admissionNo}</p>
+                    <p className="text-slate-500 pt-2">
+                      {lang === 'bn' ? 'ঠিকানা (Address)' : 'Address'}
+                    </p>
+                    <p>{selectedStudent.address || '-'}</p>
+                    <p className="text-slate-500 pt-2">
+                      {lang === 'bn' ? 'জন্ম নিবন্ধন নম্বর (Birth Reg No)' : 'Birth Reg No'}
+                    </p>
+                    <p className="font-mono">{selectedStudent.birthRegNo || '-'}</p>
+                    <p className="text-slate-500 pt-2">
+                      {lang === 'bn' ? 'পোর্টাল ইউজার আইডি' : 'Portal Login User ID'}
+                    </p>
+                    <p className="font-mono font-semibold text-emerald-800 dark:text-emerald-400">
+                      {selectedStudent.portalUserId || selectedStudent.studentCode}
+                    </p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5">
+                    <p className="text-slate-500">Guardian</p>
+                    <p className="font-semibold">
+                      {selectedStudent.guardianName} ({selectedStudent.guardianRelation})
+                    </p>
+                    <p className="text-slate-500 pt-2">Phone / WhatsApp</p>
+                    <p className="font-mono">{selectedStudent.guardianPhone}</p>
+                    <p className="text-slate-500 pt-2">WhatsApp Consent</p>
+                    <p>{selectedStudent.guardianOptIn ? 'Opted-in' : 'Opted-out'}</p>
+                  </div>
                 </div>
               </div>
             )}
 
             {profileTab === 'attendance' && (
-              <div className="space-y-2 text-xs">
-                {attendance
-                  .filter((a) => a.studentId === selectedStudent.id)
-                  .slice(0, 15)
-                  .map((ev) => (
+              <div className="space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <label className="block mb-1 text-[11px] font-medium text-slate-500">
+                      {lang === 'bn' ? 'মাস নির্বাচন করুন' : 'Select Month'}
+                    </label>
+                    <input
+                      type="month"
+                      value={attMonthFilter}
+                      onChange={(e) =>
+                        setAttMonthFilter(e.target.value || new Date().toISOString().slice(0, 7))
+                      }
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    {lang === 'bn'
+                      ? 'সাপ্তাহিক বন্ধের দিন ব্যতীত মাসভিত্তিক উপস্থিতির হিসাব'
+                      : 'Monthly attendance excluding weekly holidays'}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                    <p className="text-[11px] text-slate-500">
+                      {lang === 'bn' ? 'কার্যদিবস (বন্ধ ব্যতীত)' : 'Working Days'}
+                    </p>
+                    <p className="text-sm font-bold font-mono">{studentMonthlyAttendance.workingDays}</p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900">
+                    <p className="text-[11px] text-slate-500">
+                      {lang === 'bn' ? 'মোট উপস্থিত দিন' : 'Days Present'}
+                    </p>
+                    <p className="text-sm font-bold font-mono text-emerald-800 dark:text-emerald-300">
+                      {studentMonthlyAttendance.presentDays}
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900">
+                    <p className="text-[11px] text-slate-500">
+                      {lang === 'bn' ? 'বন্ধের দিন' : 'Off Days'}
+                    </p>
+                    <p className="text-sm font-bold font-mono text-amber-800 dark:text-amber-300">
+                      {studentMonthlyAttendance.offDays}
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900">
+                    <p className="text-[11px] text-slate-500">
+                      {lang === 'bn' ? 'উপস্থিতির হার' : 'Rate'}
+                    </p>
+                    <p className="text-sm font-bold font-mono text-sky-800 dark:text-sky-300">
+                      {studentMonthlyAttendance.workingDays > 0
+                        ? Math.round(
+                            (studentMonthlyAttendance.presentDays /
+                              studentMonthlyAttendance.workingDays) *
+                              100
+                          )
+                        : 0}
+                      %
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {studentMonthlyAttendance.dailyRows.map((row) => (
                     <div
-                      key={ev.id}
-                      className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex justify-between"
+                      key={row.date}
+                      className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2"
                     >
-                      <span className="font-mono">
-                        {ev.date} · {ev.timeLabel}
-                      </span>
-                      <span className="font-semibold">{ev.eventType}</span>
+                      <div>
+                        <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                          {row.date}
+                        </span>
+                        {row.isHoliday && (
+                          <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] text-slate-500">
+                            {lang === 'bn' ? 'বন্ধের দিন' : 'Holiday'}
+                          </span>
+                        )}
+                        {row.isLate && (
+                          <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-[10px] text-amber-800 dark:text-amber-300 font-semibold">
+                            {lang === 'bn' ? 'বিলম্ব' : 'Late'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-slate-600 dark:text-slate-300 flex items-center gap-3">
+                        {row.entryTime && (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            {lang === 'bn' ? 'প্রবেশ:' : 'In:'} {row.entryTime}
+                          </span>
+                        )}
+                        {row.exitTime && (
+                          <span className="text-sky-700 dark:text-sky-400">
+                            {lang === 'bn' ? 'প্রস্থান:' : 'Out:'} {row.exitTime}
+                          </span>
+                        )}
+                        {!row.entryTime && !row.exitTime && (
+                          <span className="text-rose-600">{row.events[0]?.eventType || '-'}</span>
+                        )}
+                      </div>
                     </div>
                   ))}
+                  {studentMonthlyAttendance.dailyRows.length === 0 && (
+                    <p className="py-6 text-center text-slate-500">
+                      {lang === 'bn'
+                        ? `${attMonthFilter} মাসে কোনো উপস্থিতি রেকর্ড পাওয়া যায়নি।`
+                        : `No attendance records found for ${attMonthFilter}.`}
+                    </p>
+                  )}
+                </div>
               </div>
             )}
 
             {profileTab === 'eval' && (
-              <div className="space-y-2 text-xs">
-                {evaluations
-                  .filter((ev) => ev.studentId === selectedStudent.id)
-                  .slice(0, 15)
-                  .map((ev) => (
+              <div className="space-y-3 text-xs">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <label className="block mb-1 text-[11px] font-medium text-slate-500">
+                      {lang === 'bn' ? 'মূল্যায়নের তারিখ' : 'Evaluation Date'}
+                    </label>
+                    <input
+                      type="date"
+                      value={evalDateFilter}
+                      onChange={(e) => {
+                        setEvalDateFilter(e.target.value || new Date().toISOString().slice(0, 10));
+                        setShowAllEvalDates(false);
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAllEvalDates((v) => !v)}
+                    className={`px-3 py-1.5 rounded-lg border text-[11px] font-medium ${
+                      showAllEvalDates
+                        ? 'bg-emerald-900 text-white border-emerald-900'
+                        : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {showAllEvalDates
+                      ? lang === 'bn'
+                        ? 'নির্বাচিত তারিখে ফিরুন'
+                        : 'Filter by Date'
+                      : lang === 'bn'
+                        ? 'সকল তারিখ দেখুন'
+                        : 'Show All Dates'}
+                  </button>
+                </div>
+
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {studentFilteredEvals.map((ev) => (
                     <div
                       key={ev.id}
                       className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-1"
@@ -1033,6 +1339,18 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                       {ev.comment && <p className="text-slate-700 dark:text-slate-300">{ev.comment}</p>}
                     </div>
                   ))}
+                  {studentFilteredEvals.length === 0 && (
+                    <p className="py-6 text-center text-slate-500">
+                      {lang === 'bn'
+                        ? showAllEvalDates
+                          ? 'এই শিক্ষার্থীর কোনো দৈনিক মূল্যায়ন রেকর্ড নেই।'
+                          : `${evalDateFilter} তারিখে কোনো মূল্যায়ন রেকর্ড পাওয়া যায়নি।`
+                        : showAllEvalDates
+                          ? 'No daily evaluation records found for this student.'
+                          : `No daily evaluations recorded on ${evalDateFilter}.`}
+                    </p>
+                  )}
+                </div>
               </div>
             )}
 

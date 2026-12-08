@@ -118,8 +118,8 @@ service cloud.firestore {
           'nameBn', 'nameEn', 'eiin', 'established', 'addressBn', 'addressEn', 'phone', 'email',
           'website', 'logoUrl', 'headTeacherNameBn', 'headTeacherNameEn', 'headTeacherPhotoUrl',
           'missionBn', 'missionEn', 'aboutBn', 'aboutEn', 'academicYear', 'lateEntryTime', 'earlyExitTime',
-          'duplicateScanWindowSec', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
-          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'updatedBy', 'updatedAt'
+          'duplicateScanWindowSec', 'weeklyHolidays', 'holidayDates', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
+          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
         isValidReqStr(data, 'nameEn', 1, 200) &&
@@ -142,11 +142,36 @@ service cloud.firestore {
         isValidOptStr(data, 'lateEntryTime', 10) &&
         isValidOptStr(data, 'earlyExitTime', 10) &&
         data.duplicateScanWindowSec is number && data.duplicateScanWindowSec >= 5 && data.duplicateScanWindowSec <= 3600 &&
+        (!('weeklyHolidays' in data) || (
+          data.weeklyHolidays is list &&
+          data.weeklyHolidays.size() <= 7 &&
+          (data.weeklyHolidays.size() == 0 || (data.weeklyHolidays[0] is number && data.weeklyHolidays[0] >= 0 && data.weeklyHolidays[0] <= 6))
+        )) &&
+        (!('holidayDates' in data) || (
+          data.holidayDates is list &&
+          data.holidayDates.size() <= 150 &&
+          (data.holidayDates.size() == 0 || (data.holidayDates[0] is string && data.holidayDates[0].size() <= 20))
+        )) &&
         isValidOptStr(data, 'cloudinaryCloudName', 120) &&
         isValidOptStr(data, 'cloudinaryUploadPreset', 120) &&
         data.whatsappEnabled is bool &&
         isValidOptStr(data, 'headTeacherPhone', 40) &&
         isValidOptStr(data, 'staffAlertPhones', 300) &&
+        (!('whatsappTemplates' in data) || (
+          data.whatsappTemplates is map &&
+          data.whatsappTemplates.keys().hasOnly([
+            'studentEntryBn', 'studentExitBn', 'staffScanBn', 'homeworkIncompleteBn',
+            'classAbsentGuardianBn', 'classAbsentHeadBn', 'noticeAlertBn', 'directMessageBn'
+          ]) &&
+          isValidOptStr(data.whatsappTemplates, 'studentEntryBn', 600) &&
+          isValidOptStr(data.whatsappTemplates, 'studentExitBn', 600) &&
+          isValidOptStr(data.whatsappTemplates, 'staffScanBn', 600) &&
+          isValidOptStr(data.whatsappTemplates, 'homeworkIncompleteBn', 600) &&
+          isValidOptStr(data.whatsappTemplates, 'classAbsentGuardianBn', 600) &&
+          isValidOptStr(data.whatsappTemplates, 'classAbsentHeadBn', 600) &&
+          isValidOptStr(data.whatsappTemplates, 'noticeAlertBn', 600) &&
+          isValidOptStr(data.whatsappTemplates, 'directMessageBn', 600)
+        )) &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
     }
@@ -382,7 +407,7 @@ service cloud.firestore {
       return data.keys().hasAll(['studentId', 'studentCode', 'studentNameBn', 'studentNameEn', 'className', 'section', 'date', 'timeLabel', 'eventType', 'operationId', 'recordedBy', 'createdAt']) &&
         data.keys().hasOnly([
           'personType', 'studentId', 'studentCode', 'studentNameBn', 'studentNameEn', 'className', 'section',
-          'date', 'timeLabel', 'eventType', 'deviceId', 'deviceName', 'qrToken', 'operationId',
+          'date', 'timeLabel', 'eventType', 'subject', 'deviceId', 'deviceName', 'qrToken', 'operationId',
           'isLate', 'isEarlyExit', 'ownerUid', 'parentUid', 'recordedBy', 'createdAt'
         ]) &&
         (!('personType' in data) || data.personType in ['student', 'teacher', 'staff']) &&
@@ -395,6 +420,7 @@ service cloud.firestore {
         isValidReqStr(data, 'date', 4, 20) &&
         isValidReqStr(data, 'timeLabel', 2, 20) &&
         data.eventType in ['Entry', 'Exit', 'Manual_Present', 'Manual_Absent', 'Manual_Late'] &&
+        isValidOptStr(data, 'subject', 100) &&
         isValidOptStr(data, 'deviceId', 128) &&
         isValidOptStr(data, 'deviceName', 120) &&
         isValidOptStr(data, 'qrToken', 128) &&
@@ -596,7 +622,7 @@ service cloud.firestore {
         isValidOptStr(data, 'author', 160) &&
         data.category in ['Textbook', 'Reference', 'Literature', 'Science', 'Exam_Guide', 'Other'] &&
         isValidOptStr(data, 'description', 1000) &&
-        data.visibility in ['All', 'Students', 'Teachers', 'Specific_Class'] &&
+        data.visibility in ['Public', 'All', 'Students', 'Teachers', 'Specific_Class'] &&
         isValidOptStr(data, 'targetClass', 40) &&
         (!('coverUrl' in data) || isValidUrlStr(data.coverUrl)) &&
         isValidOptStr(data, 'coverPublicId', 300) &&
@@ -828,8 +854,19 @@ service cloud.firestore {
         ) &&
         incoming().recordedBy == request.auth.uid &&
         incoming().createdAt == request.time;
-      allow update: if isAdmin() && isValidId(eventId) && isValidAttendanceEvent(incoming()) &&
-        incoming().createdAt == existing().createdAt;
+      allow update: if isValidId(eventId) && isValidAttendanceEvent(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          isAdmin() ||
+          (
+            isTeacherOrAbove() &&
+            incoming().studentId == existing().studentId &&
+            incoming().recordedBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'eventType', 'timeLabel', 'subject', 'deviceId', 'deviceName', 'operationId', 'isLate', 'isEarlyExit', 'recordedBy'
+            ])
+          )
+        );
       allow delete: if isAdmin() && isValidId(eventId);
     }
 
@@ -978,13 +1015,25 @@ service cloud.firestore {
         isHeadTeacherOrAdmin() ||
         existing().senderUid == request.auth.uid ||
         existing().recipientUid == request.auth.uid ||
-        (isStaff() && existing().recipientType == 'all_staff')
+        (isStaff() && existing().recipientType == 'all_staff') ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          'linkedStudentId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.linkedStudentId != '' &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.linkedStudentId == existing().recipientId
+        )
       );
       allow list: if isSignedIn() && (
         isHeadTeacherOrAdmin() ||
         resource.data.senderUid == request.auth.uid ||
         resource.data.recipientUid == request.auth.uid ||
-        (isStaff() && resource.data.recipientType == 'all_staff')
+        (isStaff() && resource.data.recipientType == 'all_staff') ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          'linkedStudentId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.linkedStudentId != '' &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.linkedStudentId == resource.data.recipientId
+        )
       );
       allow create: if isStaff() && isValidId(messageId) && isValidSchoolMessage(incoming()) &&
         incoming().senderUid == request.auth.uid &&
@@ -1008,7 +1057,7 @@ service cloud.firestore {
         (
           existing().published == true &&
           (
-            existing().visibility == 'All' ||
+            existing().visibility in ['Public', 'All'] ||
             (isSignedIn() && existing().visibility in ['Students', 'Specific_Class'])
           )
         )
@@ -1017,7 +1066,7 @@ service cloud.firestore {
         (
           resource.data.published == true &&
           (
-            resource.data.visibility == 'All' ||
+            resource.data.visibility in ['Public', 'All'] ||
             (isSignedIn() && resource.data.visibility in ['Students', 'Specific_Class'])
           )
         );

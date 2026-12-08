@@ -1,15 +1,21 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   ClipboardCheck,
+  CheckSquare,
   Send,
   Mail,
   CheckCircle2,
   UserCheck,
   QrCode,
+  Users,
+  User,
+  AlertTriangle,
 } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { pickValidPhone } from '../../lib/phone';
+import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import { StandardIdCard } from '../StandardIdCard';
@@ -43,8 +49,22 @@ interface PersonalPortalViewProps {
   notices: Notice[];
   messages: SchoolMessage[];
   portalToken?: string | null;
-  onStartDailyEval?: (subject?: string, classSection?: string) => void;
+  onStartDailyEval?: (subject?: string, classSection?: string, date?: string) => void;
   onPortalMessageSent?: () => void;
+}
+
+const DEFAULT_CLASSES = ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
+
+function toSubjectKey(subject: string): string {
+  const ascii = subject.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 20);
+  let hash = 2166136261;
+  const normalized = subject.trim().toLowerCase();
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const suffix = (hash >>> 0).toString(36);
+  return ascii ? `${ascii}_${suffix}` : `subj_${suffix}`;
 }
 
 export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
@@ -67,17 +87,21 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
 }) => {
   const t = useT(lang);
   const [qrDataUrl, setQrDataUrl] = useState('');
+
+  // Messaging state
+  const [msgTargetMode, setMsgTargetMode] = useState<'staff' | 'student' | 'class_students'>('staff');
   const [msgRecipientId, setMsgRecipientId] = useState('');
+  const [msgStudentClass, setMsgStudentClass] = useState('Class 9');
+  const [msgStudentId, setMsgStudentId] = useState('');
   const [msgSubject, setMsgSubject] = useState('');
   const [msgBody, setMsgBody] = useState('');
   const [msgSendWa, setMsgSendWa] = useState(false);
   const [msgSending, setMsgSending] = useState(false);
   const [msgFeedback, setMsgFeedback] = useState<string | null>(null);
 
-  const isStaffOrTeacher = ![
-    'student',
-    'parent',
-  ].includes(user.role);
+  const isStaffOrTeacher = !['student', 'parent'].includes(user.role);
+  const canConfirmAttendance =
+    isStaffOrTeacher && ['teacher', 'head_teacher', 'super_admin', 'school_admin'].includes(user.role);
 
   const primaryStudent = !isStaffOrTeacher
     ? myStudents.find((s) => s.id === user.linkedStudentId) || myStudents[0]
@@ -91,6 +115,127 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           (tch.portalUserId && tch.portalUserId === user.userId)
       ) || myTeachers[0]
     : undefined;
+
+  const allClassOptions = useMemo(() => {
+    const set = new Set<string>(DEFAULT_CLASSES);
+    myStudents.forEach((s) => {
+      if (s.className) set.add(s.className);
+    });
+    return Array.from(set);
+  }, [myStudents]);
+
+  // Class Attendance Confirmation state
+  const defaultClassParts = (primaryTeacher?.assignedClasses?.[0] || '').split(' - ').map((p) => p.trim());
+  const [attOpen, setAttOpen] = useState(false);
+  const [attClass, setAttClass] = useState(defaultClassParts[0] || allClassOptions[0] || 'Class 9');
+  const [attSection, setAttSection] = useState(defaultClassParts[1] || 'A');
+  const [attSubject, setAttSubject] = useState(primaryTeacher?.subject || 'বাংলা');
+  const [attCustomSubjectMode, setAttCustomSubjectMode] = useState(false);
+  const [attDate, setAttDate] = useState(new Date().toISOString().slice(0, 10));
+  const [attSendAbsentAlert, setAttSendAbsentAlert] = useState(true);
+  const [attChecked, setAttChecked] = useState<Record<string, boolean>>({});
+  const [attSaving, setAttSaving] = useState(false);
+  const [attFeedback, setAttFeedback] = useState<string | null>(null);
+
+  const attSubjectOptions = useMemo(() => {
+    const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
+    if (primaryTeacher?.subject?.trim()) set.add(primaryTeacher.subject.trim());
+    (peerTeachers.length > 0 ? peerTeachers : myTeachers).forEach((tch) => {
+      if (tch.subject?.trim()) set.add(tch.subject.trim());
+    });
+    evaluations.forEach((ev) => {
+      if (ev.subject?.trim()) set.add(ev.subject.trim());
+    });
+    examMarks.forEach((m) => {
+      if (m.subject?.trim()) set.add(m.subject.trim());
+    });
+    attendance.forEach((a) => {
+      if (a.subject?.trim()) set.add(a.subject.trim());
+    });
+    if (attSubject.trim()) set.add(attSubject.trim());
+    return Array.from(set);
+  }, [primaryTeacher, peerTeachers, myTeachers, evaluations, examMarks, attendance, attSubject]);
+
+  useEffect(() => {
+    if (primaryTeacher?.subject && !attOpen) {
+      setAttSubject(primaryTeacher.subject);
+      setAttCustomSubjectMode(false);
+    }
+    if (primaryTeacher?.assignedClasses?.[0] && !attOpen) {
+      const parts = primaryTeacher.assignedClasses[0].split(' - ').map((p) => p.trim());
+      if (parts[0]) setAttClass(parts[0]);
+      if (parts[1]) setAttSection(parts[1]);
+    }
+  }, [primaryTeacher, attOpen]);
+
+  const attSectionsForClass = useMemo(() => {
+    const secs = Array.from(
+      new Set(
+        myStudents
+          .filter((s) => s.status === 'Active' && s.className === attClass)
+          .map((s) => s.section)
+          .filter(Boolean)
+      )
+    );
+    return secs.length > 0 ? secs : ['A', 'B'];
+  }, [myStudents, attClass]);
+
+  const handleAttClassChange = (nextClass: string) => {
+    setAttClass(nextClass);
+    const secs = Array.from(
+      new Set(
+        myStudents
+          .filter((s) => s.status === 'Active' && s.className === nextClass)
+          .map((s) => s.section)
+          .filter(Boolean)
+      )
+    );
+    if (secs.length > 0 && !secs.some((sec) => sec.toLowerCase() === attSection.toLowerCase())) {
+      setAttSection(secs[0]);
+    }
+  };
+
+  const attClassStudents = useMemo(() => {
+    return myStudents
+      .filter(
+        (s) =>
+          s.status === 'Active' &&
+          s.className === attClass &&
+          s.section.toLowerCase() === attSection.toLowerCase()
+      )
+      .sort((a, b) => {
+        const na = Number(a.roll);
+        const nb = Number(b.roll);
+        if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+        return String(a.roll).localeCompare(String(b.roll));
+      });
+  }, [myStudents, attClass, attSection]);
+
+  // Initialize checkbox states whenever class/section/subject/date or attendance list changes
+  useEffect(() => {
+    const nextMap: Record<string, boolean> = {};
+    const subjNorm = attSubject.trim();
+    for (const stu of attClassStudents) {
+      const dayEvents = attendance.filter((a) => a.studentId === stu.id && a.date === attDate);
+      const subjEvent = dayEvents.find((a) => a.subject && a.subject.trim() === subjNorm);
+      if (subjEvent) {
+        nextMap[stu.id] = subjEvent.eventType !== 'Manual_Absent';
+      } else {
+        const hasPresent = dayEvents.some(
+          (a) => a.eventType === 'Entry' || a.eventType === 'Manual_Present' || a.eventType === 'Manual_Late'
+        );
+        const hasAbsent = dayEvents.some((a) => a.eventType === 'Manual_Absent');
+        nextMap[stu.id] = hasAbsent && !hasPresent ? false : true;
+      }
+    }
+    setAttChecked(nextMap);
+  }, [attClassStudents, attendance, attDate, attSubject]);
+
+  const presentCount = useMemo(
+    () => attClassStudents.filter((s) => attChecked[s.id] !== false).length,
+    [attClassStudents, attChecked]
+  );
+  const absentCount = attClassStudents.length - presentCount;
 
   const activeHolderId = isStaffOrTeacher ? primaryTeacher?.id : primaryStudent?.id;
   const token = activeHolderId
@@ -109,31 +254,550 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
 
   const recipientCandidates = peerTeachers.length > 0 ? peerTeachers : myTeachers;
 
+  const msgClassStudents = useMemo(() => {
+    return myStudents
+      .filter((s) => s.status === 'Active' && s.className === msgStudentClass)
+      .sort((a, b) => {
+        const na = Number(a.roll);
+        const nb = Number(b.roll);
+        if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+        return String(a.roll).localeCompare(String(b.roll));
+      });
+  }, [myStudents, msgStudentClass]);
+
+  useEffect(() => {
+    if (allClassOptions.length > 0 && !allClassOptions.includes(msgStudentClass)) {
+      setMsgStudentClass(allClassOptions[0]);
+    }
+  }, [allClassOptions, msgStudentClass]);
+
+  const handleSaveClassAttendance = async () => {
+    if (attClassStudents.length === 0) return;
+    const cleanSubject = attSubject.trim() || 'General';
+    setAttSaving(true);
+    setAttFeedback(null);
+
+    const subjectSlug = toSubjectKey(cleanSubject);
+    const nowTimeLabel = new Date().toLocaleTimeString('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const actorUid = auth.currentUser?.uid || user.uid;
+
+    const absentStudents = attClassStudents.filter((stu) => attChecked[stu.id] === false);
+
+    const headTeacher = [...myTeachers, ...peerTeachers].find((tch) =>
+      /head|principal|প্রধান/i.test(`${tch.designationEn || ''} ${tch.designationBn || ''}`)
+    );
+    const htPhone = pickValidPhone(settings.headTeacherPhone, headTeacher?.phone, settings.phone) || '';
+    const htRecipientId = headTeacher?.id || 'head_teacher';
+    const htRecipientUid = headTeacher?.ownerUid || '';
+    const htRecipientName =
+      settings.headTeacherNameBn ||
+      (headTeacher ? (lang === 'bn' ? headTeacher.nameBn : headTeacher.nameEn) : '') ||
+      (lang === 'bn' ? 'প্রধান শিক্ষক' : 'Head Teacher');
+
+    const headAbsentAlertsToSend = absentStudents
+      .filter((stu) => {
+        const dayEvents = attendance.filter((a) => a.studentId === stu.id && a.date === attDate);
+        const hasQrEntered = dayEvents.some(
+          (a) => a.eventType === 'Entry' || Boolean(a.qrToken && a.eventType !== 'Exit')
+        );
+        const hasExited = dayEvents.some((a) => a.eventType === 'Exit');
+        return hasQrEntered && !hasExited;
+      })
+      .map((stu) => ({
+        stu,
+        messageBn: formatWhatsappTemplate('classAbsentHeadBn', settings, {
+          className: stu.className,
+          section: stu.section,
+          studentCode: stu.studentCode,
+          roll: stu.roll,
+          name: stu.nameBn || stu.nameEn,
+          date: attDate,
+          subject: cleanSubject,
+          school: settings.nameBn,
+        }),
+      }));
+
+    try {
+      if (portalToken) {
+        const items = attClassStudents.map((stu) => {
+          const isPresent = attChecked[stu.id] !== false;
+          const docId = `clsatt_${attDate}_${subjectSlug}_${stu.id}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 120);
+          return {
+            docId,
+            payload: {
+              personType: 'student',
+              studentId: stu.id,
+              studentCode: stu.studentCode || stu.id,
+              studentNameBn: stu.nameBn || stu.nameEn || 'Student',
+              studentNameEn: stu.nameEn || stu.nameBn || 'Student',
+              className: stu.className,
+              section: stu.section,
+              date: attDate,
+              timeLabel: nowTimeLabel,
+              eventType: isPresent ? 'Manual_Present' : 'Manual_Absent',
+              subject: cleanSubject.slice(0, 100),
+              deviceId: 'profile_attendance',
+              deviceName: `Class: ${cleanSubject}`.slice(0, 120),
+              operationId: `clsatt_${docId}_${Date.now()}`.slice(0, 128),
+              isLate: false,
+              isEarlyExit: false,
+              ownerUid: stu.ownerUid || '',
+              parentUid: stu.parentUid || '',
+            },
+          };
+        });
+
+        const absentAlerts = attSendAbsentAlert
+          ? absentStudents.map((stu) => ({
+              studentId: stu.id,
+              recipientName: lang === 'bn' ? stu.nameBn : stu.nameEn,
+              recipientPhone: pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '',
+              recipientUid: stu.ownerUid || stu.parentUid || '',
+              subject: cleanSubject,
+              messageBn: formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+                name: stu.nameBn || stu.nameEn,
+                date: attDate,
+                subject: cleanSubject,
+                className: stu.className,
+                section: stu.section,
+                roll: stu.roll,
+                studentCode: stu.studentCode,
+                teacher: user.displayName,
+                school: settings.nameBn,
+              }),
+              sendWhatsapp: Boolean(settings.whatsappEnabled),
+            }))
+          : [];
+
+        const headAlerts = headAbsentAlertsToSend.map(({ stu, messageBn }) => ({
+          docId: `msg_htabs_${attDate}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
+          studentId: stu.id,
+          recipientId: htRecipientId,
+          recipientUid: htRecipientUid,
+          recipientName: htRecipientName,
+          recipientPhone: htPhone,
+          subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`,
+          messageBn,
+          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+        }));
+
+        const resp = await fetch('/api/portal/teacher-attendance', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({ items, absentAlerts, headAlerts }),
+        });
+        if (!resp.ok) throw new Error('Failed to save attendance');
+        onPortalMessageSent?.();
+      } else {
+        // Check existing documents so updates match security rules cleanly
+        const docIds = attClassStudents.map((stu) =>
+          `clsatt_${attDate}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120)
+        );
+        const existingSnaps = await Promise.all(
+          docIds.map((id) => getDoc(doc(db, 'attendance_events', id)).catch(() => null))
+        );
+
+        const batch = writeBatch(db);
+        const now = serverTimestamp();
+
+        attClassStudents.forEach((stu, idx) => {
+          const isPresent = attChecked[stu.id] !== false;
+          const docId = docIds[idx];
+          const evRef = doc(db, 'attendance_events', docId);
+          const operationId = `clsatt_${docId}_${Date.now()}`.slice(0, 128);
+          const eventType = isPresent ? 'Manual_Present' : 'Manual_Absent';
+          const existingSnap = existingSnaps[idx];
+
+          if (existingSnap && existingSnap.exists()) {
+            batch.update(evRef, {
+              eventType,
+              timeLabel: nowTimeLabel,
+              subject: cleanSubject.slice(0, 100),
+              deviceId: 'profile_attendance',
+              deviceName: `Class: ${cleanSubject}`.slice(0, 120),
+              operationId,
+              isLate: false,
+              isEarlyExit: false,
+              recordedBy: actorUid,
+            });
+          } else {
+            batch.set(evRef, {
+              personType: 'student',
+              studentId: stu.id,
+              studentCode: stu.studentCode || stu.id,
+              studentNameBn: stu.nameBn || stu.nameEn || 'Student',
+              studentNameEn: stu.nameEn || stu.nameBn || 'Student',
+              className: stu.className || attClass,
+              section: stu.section || attSection,
+              date: attDate,
+              timeLabel: nowTimeLabel,
+              eventType,
+              subject: cleanSubject.slice(0, 100),
+              deviceId: 'profile_attendance',
+              deviceName: `Class: ${cleanSubject}`.slice(0, 120),
+              operationId,
+              isLate: false,
+              isEarlyExit: false,
+              ownerUid: stu.ownerUid || '',
+              parentUid: stu.parentUid || '',
+              recordedBy: actorUid,
+              createdAt: now,
+            });
+          }
+        });
+
+        if (attSendAbsentAlert) {
+          absentStudents.forEach((stu, idx) => {
+            const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '';
+            const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+              name: stu.nameBn || stu.nameEn,
+              date: attDate,
+              subject: cleanSubject,
+              className: stu.className,
+              section: stu.section,
+              roll: stu.roll,
+              studentCode: stu.studentCode,
+              teacher: user.displayName,
+              school: settings.nameBn,
+            }).slice(0, 1000);
+            const messageEn = `Your child ${stu.nameEn} is absent from ${cleanSubject} class on ${attDate}.`;
+            const notifId = `notif_clsabs_${Date.now()}_${idx}_${stu.id}`
+              .replace(/[^a-zA-Z0-9_-]/g, '_')
+              .slice(0, 120);
+
+            batch.set(doc(db, 'notification_queue', notifId), {
+              eventId: notifId,
+              recipientName: stu.guardianName || stu.nameBn || 'Guardian',
+              recipientPhone: targetPhone,
+              studentId: stu.id,
+              channel: 'WhatsApp',
+              templateType: 'Daily_Evaluation',
+              messageBn,
+              messageEn,
+              status: 'Pending',
+              ownerUid: stu.ownerUid || '',
+              parentUid: stu.parentUid || '',
+              createdBy: actorUid,
+              createdAt: now,
+              updatedAt: now,
+            });
+
+            const msgId = `msg_abs_${Date.now()}_${idx}_${stu.id}`
+              .replace(/[^a-zA-Z0-9_-]/g, '_')
+              .slice(0, 120);
+            batch.set(doc(db, 'messages', msgId), {
+              senderUid: actorUid,
+              senderName: user.displayName || 'Teacher',
+              senderRole: user.role,
+              recipientType: 'student',
+              recipientId: stu.id,
+              recipientUid: stu.ownerUid || stu.parentUid || '',
+              recipientName: stu.nameBn || stu.nameEn || 'Student',
+              recipientPhone: targetPhone,
+              subject: `${cleanSubject} — অনুপস্থিতির বার্তা`.slice(0, 160),
+              body: messageBn.slice(0, 1500),
+              sendWhatsapp: Boolean(settings.whatsappEnabled && targetPhone),
+              whatsappStatus: settings.whatsappEnabled && targetPhone ? 'Pending' : 'None',
+              read: false,
+              createdAt: now,
+            });
+          });
+        }
+
+        // Head Teacher Alert: QR scanned Entry, Not Exited, and Absent in Class
+        const htPendingWaDispatches: string[] = [];
+        for (let i = 0; i < headAbsentAlertsToSend.length; i += 1) {
+          const { stu, messageBn } = headAbsentAlertsToSend[i];
+          const htNotifId = `notif_htabs_${attDate}_${subjectSlug}_${stu.id}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 120);
+          const htNotifRef = doc(db, 'notification_queue', htNotifId);
+          const htNotifSnap = await getDoc(htNotifRef).catch(() => null);
+          if (!htNotifSnap || !htNotifSnap.exists()) {
+            batch.set(htNotifRef, {
+              eventId: htNotifId,
+              recipientName: htRecipientName.slice(0, 160),
+              recipientPhone: htPhone.slice(0, 40),
+              studentId: stu.id,
+              channel: 'WhatsApp',
+              templateType: 'Daily_Evaluation',
+              messageBn: messageBn.slice(0, 1000),
+              messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn} absent in class.`.slice(0, 1000),
+              status: 'Pending',
+              ownerUid: stu.ownerUid || '',
+              parentUid: stu.parentUid || '',
+              createdBy: actorUid,
+              createdAt: now,
+              updatedAt: now,
+            });
+
+            const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
+              .replace(/[^a-zA-Z0-9_-]/g, '_')
+              .slice(0, 120);
+            batch.set(doc(db, 'messages', htMsgId), {
+              senderUid: actorUid,
+              senderName: user.displayName || 'Teacher',
+              senderRole: user.role,
+              recipientType: 'teacher',
+              recipientId: htRecipientId,
+              recipientUid: htRecipientUid,
+              recipientName: htRecipientName.slice(0, 160),
+              recipientPhone: htPhone.slice(0, 40),
+              subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
+              body: messageBn.slice(0, 1500),
+              sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+              whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
+              read: false,
+              createdAt: now,
+            });
+
+            if (settings.whatsappEnabled && htPhone) {
+              htPendingWaDispatches.push(messageBn);
+            }
+          }
+        }
+
+        batch.set(doc(db, 'audit_logs', `log_att_${Date.now()}`), {
+          action: 'CONFIRM_CLASS_ATTENDANCE',
+          module: 'attendance_events',
+          targetId: `${attClass}_${attSection}_${attDate}`.slice(0, 128),
+          summary: `Confirmed attendance for ${attClass}-${attSection} (${cleanSubject}): ${presentCount} present, ${absentStudents.length} absent.`.slice(0, 500),
+          actorUid,
+          actorEmail: (user.email || '').slice(0, 200),
+          actorRole: user.role,
+          createdAt: now,
+        });
+
+        await batch.commit();
+
+        if (settings.whatsappEnabled) {
+          const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+          if (idToken) {
+            if (attSendAbsentAlert && absentStudents.length > 0) {
+              for (const stu of absentStudents) {
+                const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
+                if (targetPhone) {
+                  const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+                    name: stu.nameBn || stu.nameEn,
+                    date: attDate,
+                    subject: cleanSubject,
+                    className: stu.className,
+                    section: stu.section,
+                    roll: stu.roll,
+                    studentCode: stu.studentCode,
+                    teacher: user.displayName,
+                    school: settings.nameBn,
+                  });
+                  void fetch('/api/whatsapp/dispatch', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${idToken}`,
+                    },
+                    body: JSON.stringify({
+                      to: targetPhone,
+                      message: messageBn,
+                    }),
+                  });
+                }
+              }
+            }
+            for (const htMsg of htPendingWaDispatches) {
+              void fetch('/api/whatsapp/dispatch', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({
+                  to: htPhone,
+                  message: htMsg,
+                }),
+              });
+            }
+          }
+        }
+      }
+
+      setAttFeedback(
+        lang === 'bn'
+          ? `উপস্থিতি নিশ্চিত হয়েছে: উপস্থিত ${presentCount} জন, অনুপস্থিত ${absentStudents.length} জন${
+              attSendAbsentAlert && absentStudents.length > 0
+                ? ' (অভিভাবকের কাছে বার্তা পাঠানো হয়েছে)'
+                : ''
+            }${
+              headAbsentAlertsToSend.length > 0
+                ? ' এবং স্কুলে প্রবেশ করেও ক্লাসে অনুপস্থিত থাকায় প্রধান শিক্ষককে এলার্ট পাঠানো হয়েছে।'
+                : '।'
+            }`
+          : `Attendance confirmed: ${presentCount} present, ${absentStudents.length} absent.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
+    } finally {
+      setAttSaving(false);
+    }
+  };
+
   const handleSendPortalMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!msgSubject.trim() || !msgBody.trim()) return;
     setMsgSending(true);
     setMsgFeedback(null);
 
-    const targetTeacher =
-      msgRecipientId === 'all_staff'
-        ? null
-        : recipientCandidates.find((c) => c.id === msgRecipientId);
-
-    const recipientType = msgRecipientId === 'all_staff' ? 'all_staff' : targetTeacher?.roleType || 'teacher';
-    const recipientId = msgRecipientId === 'all_staff' ? 'all_staff' : targetTeacher?.id || 'admin';
-    const recipientName =
-      msgRecipientId === 'all_staff'
-        ? lang === 'bn'
-          ? 'সকল শিক্ষক ও কর্মচারী'
-          : 'All Teachers & Staff'
-        : targetTeacher
-          ? lang === 'bn'
-            ? targetTeacher.nameBn
-            : targetTeacher.nameEn
-          : 'School Administration';
+    const subjectText = msgSubject.trim().slice(0, 160);
+    const bodyText = msgBody.trim().slice(0, 1500);
 
     try {
+      if (msgTargetMode === 'class_students') {
+        if (msgClassStudents.length === 0) {
+          setMsgFeedback(
+            lang === 'bn'
+              ? `${msgStudentClass} শ্রেণিতে কোনো সক্রিয় শিক্ষার্থী নেই।`
+              : `No active students found in ${msgStudentClass}.`
+          );
+          setMsgSending(false);
+          return;
+        }
+
+        if (portalToken) {
+          const recipients = msgClassStudents.map((stu) => ({
+            recipientType: 'student' as const,
+            recipientId: stu.id,
+            recipientUid: stu.ownerUid || stu.parentUid || '',
+            recipientName: lang === 'bn' ? stu.nameBn : stu.nameEn,
+            recipientPhone: pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '',
+          }));
+          const resp = await fetch('/api/portal/messages', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${portalToken}`,
+            },
+            body: JSON.stringify({
+              recipients,
+              subject: subjectText,
+              body: bodyText,
+              sendWhatsapp: msgSendWa,
+            }),
+          });
+          if (!resp.ok) throw new Error('Failed to send class messages');
+          onPortalMessageSent?.();
+        } else {
+          const actorUid = auth.currentUser?.uid || user.uid;
+          const now = serverTimestamp();
+          const batch = writeBatch(db);
+          msgClassStudents.slice(0, 250).forEach((stu, idx) => {
+            const phone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '';
+            batch.set(doc(db, 'messages', `msg_${Date.now()}_${idx}_${stu.id}`), {
+              senderUid: actorUid,
+              senderName: user.displayName,
+              senderRole: user.role,
+              recipientType: 'student',
+              recipientId: stu.id,
+              recipientUid: stu.ownerUid || stu.parentUid || '',
+              recipientName: lang === 'bn' ? stu.nameBn : stu.nameEn,
+              recipientPhone: phone,
+              subject: subjectText,
+              body: bodyText,
+              sendWhatsapp: msgSendWa,
+              whatsappStatus: msgSendWa && phone ? 'Pending' : 'None',
+              read: false,
+              createdAt: now,
+            });
+          });
+          await batch.commit();
+
+          if (msgSendWa && settings.whatsappEnabled) {
+            const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+            if (idToken) {
+              for (const stu of msgClassStudents) {
+                const phone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
+                if (phone) {
+                  void fetch('/api/whatsapp/dispatch', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${idToken}`,
+                    },
+                    body: JSON.stringify({
+                      to: phone,
+                      message: formatWhatsappTemplate('directMessageBn', settings, {
+                        subject: subjectText,
+                        body: bodyText,
+                        sender: user.displayName,
+                        recipient: lang === 'bn' ? stu.nameBn : stu.nameEn,
+                        school: settings.nameBn,
+                      }),
+                    }),
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        setMsgSubject('');
+        setMsgBody('');
+        setMsgFeedback(
+          lang === 'bn'
+            ? `${msgStudentClass} শ্রেণির সকল শিক্ষার্থীকে (${msgClassStudents.length} জন) বার্তা পাঠানো হয়েছে।`
+            : `Message sent to all ${msgClassStudents.length} students of ${msgStudentClass}.`
+        );
+        return;
+      }
+
+      // Single student or staff/all_staff message
+      let recipientType: 'teacher' | 'staff' | 'student' | 'all_staff' = 'teacher';
+      let recipientId = '';
+      let recipientUid = '';
+      let recipientName = '';
+      let recipientPhone = '';
+
+      if (msgTargetMode === 'student') {
+        const targetStudent = msgClassStudents.find((s) => s.id === msgStudentId);
+        if (!targetStudent) {
+          setMsgSending(false);
+          return;
+        }
+        recipientType = 'student';
+        recipientId = targetStudent.id;
+        recipientUid = targetStudent.ownerUid || targetStudent.parentUid || '';
+        recipientName = lang === 'bn' ? targetStudent.nameBn : targetStudent.nameEn;
+        recipientPhone = pickValidPhone(targetStudent.guardianWhatsapp, targetStudent.guardianPhone) || '';
+      } else {
+        const targetTeacher =
+          msgRecipientId === 'all_staff'
+            ? null
+            : recipientCandidates.find((c) => c.id === msgRecipientId);
+        if (msgRecipientId !== 'all_staff' && !targetTeacher) {
+          setMsgSending(false);
+          return;
+        }
+        recipientType = msgRecipientId === 'all_staff' ? 'all_staff' : targetTeacher?.roleType || 'teacher';
+        recipientId = msgRecipientId === 'all_staff' ? 'all_staff' : targetTeacher?.id || 'admin';
+        recipientUid = targetTeacher?.ownerUid || '';
+        recipientName =
+          msgRecipientId === 'all_staff'
+            ? lang === 'bn'
+              ? 'সকল শিক্ষক ও কর্মচারী'
+              : 'All Teachers & Staff'
+            : targetTeacher
+              ? lang === 'bn'
+                ? targetTeacher.nameBn
+                : targetTeacher.nameEn
+              : 'School Administration';
+        recipientPhone = targetTeacher?.phone || '';
+      }
+
       if (portalToken) {
         const resp = await fetch('/api/portal/messages', {
           method: 'POST',
@@ -144,11 +808,11 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           body: JSON.stringify({
             recipientType,
             recipientId,
-            recipientUid: targetTeacher?.ownerUid || '',
+            recipientUid,
             recipientName,
-            recipientPhone: targetTeacher?.phone || '',
-            subject: msgSubject.trim(),
-            body: msgBody.trim(),
+            recipientPhone,
+            subject: subjectText,
+            body: bodyText,
             sendWhatsapp: msgSendWa,
           }),
         });
@@ -156,7 +820,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         onPortalMessageSent?.();
       } else {
         let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = msgSendWa ? 'Pending' : 'None';
-        if (msgSendWa && targetTeacher?.phone && settings.whatsappEnabled) {
+        if (msgSendWa && recipientPhone && settings.whatsappEnabled) {
           const idToken = await auth.currentUser?.getIdToken().catch(() => null);
           if (idToken) {
             const waResp = await fetch('/api/whatsapp/dispatch', {
@@ -166,8 +830,14 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 Authorization: `Bearer ${idToken}`,
               },
               body: JSON.stringify({
-                to: targetTeacher.phone,
-                message: `[${msgSubject.trim()}] ${msgBody.trim()} — ${user.displayName}`,
+                to: recipientPhone,
+                message: formatWhatsappTemplate('directMessageBn', settings, {
+                  subject: subjectText,
+                  body: bodyText,
+                  sender: user.displayName,
+                  recipient: recipientName,
+                  school: settings.nameBn,
+                }),
               }),
             });
             if (waResp.ok) {
@@ -178,16 +848,16 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         }
         const batch = writeBatch(db);
         batch.set(doc(db, 'messages', `msg_${Date.now()}`), {
-          senderUid: user.uid,
+          senderUid: auth.currentUser?.uid || user.uid,
           senderName: user.displayName,
           senderRole: user.role,
           recipientType,
           recipientId,
-          recipientUid: targetTeacher?.ownerUid || '',
+          recipientUid,
           recipientName,
-          recipientPhone: targetTeacher?.phone || '',
-          subject: msgSubject.trim().slice(0, 160),
-          body: msgBody.trim().slice(0, 1500),
+          recipientPhone,
+          subject: subjectText,
+          body: bodyText,
           sendWhatsapp: msgSendWa,
           whatsappStatus: waStatus,
           read: false,
@@ -205,6 +875,14 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
       setMsgSending(false);
     }
   };
+
+  const canSubmitMsg =
+    Boolean(msgSubject.trim() && msgBody.trim()) &&
+    (msgTargetMode === 'staff'
+      ? Boolean(msgRecipientId)
+      : msgTargetMode === 'student'
+        ? Boolean(msgStudentId)
+        : msgClassStudents.length > 0);
 
   return (
     <div className="space-y-6">
@@ -224,22 +902,331 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           </p>
         </div>
 
-        {isStaffOrTeacher && onStartDailyEval && (user.role === 'teacher' || user.role === 'head_teacher' || user.role === 'super_admin' || user.role === 'school_admin') && (
-          <button
-            type="button"
-            onClick={() =>
-              onStartDailyEval(
-                primaryTeacher?.subject,
-                primaryTeacher?.assignedClasses?.[0]
-              )
-            }
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 whitespace-nowrap"
-          >
-            <ClipboardCheck className="w-4 h-4" />
-            {lang === 'bn' ? 'প্রোফাইল থেকে দৈনিক মূল্যায়ন শুরু করুন' : 'Start Daily Evaluation from Profile'}
-          </button>
+        {canConfirmAttendance && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onStartDailyEval && (
+              <button
+                type="button"
+                onClick={() =>
+                  onStartDailyEval(
+                    primaryTeacher?.subject,
+                    primaryTeacher?.assignedClasses?.[0]
+                  )
+                }
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 whitespace-nowrap"
+              >
+                <ClipboardCheck className="w-4 h-4" />
+                {lang === 'bn' ? 'প্রোফাইল থেকে দৈনিক মূল্যায়ন শুরু করুন' : 'Start Daily Evaluation from Profile'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setAttOpen((prev) => !prev);
+                setAttFeedback(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap border ${
+                attOpen
+                  ? 'bg-amber-700 text-white border-amber-700 hover:bg-amber-800'
+                  : 'bg-white dark:bg-slate-900 text-emerald-900 dark:text-emerald-300 border-emerald-700 hover:bg-emerald-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <CheckSquare className="w-4 h-4" />
+              {lang === 'bn' ? 'উপস্থিতি নিশ্চিত করোন' : 'Confirm Attendance'}
+            </button>
+          </div>
         )}
       </div>
+
+      {/* Attendance Confirmation Panel */}
+      {canConfirmAttendance && attOpen && (
+        <div className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900/60 space-y-4 no-print">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <CheckSquare className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                <span>{lang === 'bn' ? 'উপস্থিতি নিশ্চিত করোন (শ্রেণি ও বিষয়ভিত্তিক)' : 'Confirm Class Attendance'}</span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {lang === 'bn'
+                  ? 'উপস্থিত শিক্ষার্থীদের টিক মার্ক দিয়ে সংরক্ষণ করুন। অনুপস্থিত শিক্ষার্থীদের মূল্যায়ন বন্ধ থাকবে এবং অভিভাবকের কাছে বার্তা যাবে।'
+                  : 'Tick present students to confirm attendance. Unticked (absent) students are locked out of evaluation and receive absent alerts.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAttOpen(false)}
+              className="self-start sm:self-auto px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {lang === 'bn' ? 'বন্ধ করুন' : 'Close'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div>
+              <label className="block mb-1 font-medium text-slate-500">
+                {lang === 'bn' ? 'শ্রেণি' : 'Class'}
+              </label>
+              <select
+                value={attClass}
+                onChange={(e) => handleAttClassChange(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                {allClassOptions.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block mb-1 font-medium text-slate-500">
+                {lang === 'bn' ? 'শাখা' : 'Section'}
+              </label>
+              <input
+                list="portal-att-section-options"
+                value={attSection}
+                onChange={(e) => setAttSection(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+              />
+              <datalist id="portal-att-section-options">
+                {attSectionsForClass.map((sec) => (
+                  <option key={sec} value={sec} />
+                ))}
+              </datalist>
+            </div>
+            <div>
+              <label className="block mb-1 font-medium text-slate-500">
+                {lang === 'bn' ? 'বিষয়' : 'Subject'}
+              </label>
+              {!attCustomSubjectMode ? (
+                <select
+                  value={attSubject}
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') {
+                      setAttCustomSubjectMode(true);
+                      setAttSubject('');
+                    } else {
+                      setAttSubject(e.target.value);
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  {attSubjectOptions.map((subj) => (
+                    <option key={subj} value={subj}>
+                      {subj}
+                    </option>
+                  ))}
+                  <option value="__custom__">
+                    {lang === 'bn' ? '+ অন্যান্য বিষয় লিখুন...' : '+ Custom Subject...'}
+                  </option>
+                </select>
+              ) : (
+                <div className="flex gap-1.5">
+                  <input
+                    value={attSubject}
+                    onChange={(e) => setAttSubject(e.target.value)}
+                    placeholder={lang === 'bn' ? 'বিষয়ের নাম লিখুন...' : 'Enter subject...'}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttCustomSubjectMode(false);
+                      if (!attSubject.trim()) setAttSubject(attSubjectOptions[0] || 'বাংলা');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] shrink-0 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    {lang === 'bn' ? 'তালিকা' : 'List'}
+                  </button>
+                </div>
+              )}
+            </div>
+            <div>
+              <label className="block mb-1 font-medium text-slate-500">
+                {lang === 'bn' ? 'তারিখ' : 'Date'}
+              </label>
+              <input
+                type="date"
+                value={attDate}
+                onChange={(e) => setAttDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const next: Record<string, boolean> = {};
+                  attClassStudents.forEach((s) => {
+                    next[s.id] = true;
+                  });
+                  setAttChecked(next);
+                }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium"
+              >
+                {lang === 'bn' ? 'সকলকে টিক দিন' : 'Check All Present'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next: Record<string, boolean> = {};
+                  attClassStudents.forEach((s) => {
+                    next[s.id] = false;
+                  });
+                  setAttChecked(next);
+                }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium"
+              >
+                {lang === 'bn' ? 'সব আনটিক করুন' : 'Uncheck All'}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 font-medium">
+              <span className="text-emerald-700 dark:text-emerald-400">
+                {lang === 'bn' ? `উপস্থিত: ${presentCount} জন` : `Present: ${presentCount}`}
+              </span>
+              <span className="text-rose-700 dark:text-rose-400">
+                {lang === 'bn' ? `অনুপস্থিত: ${absentCount} জন` : `Absent: ${absentCount}`}
+              </span>
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={attSendAbsentAlert}
+              onChange={(e) => setAttSendAbsentAlert(e.target.checked)}
+            />
+            <span>
+              {lang === 'bn'
+                ? 'অনুপস্থিত শিক্ষার্থীদের অভিভাবকের কাছে অনুপস্থিতির বার্তা পাঠান (আপনার সন্তান <নাম> <তারিখ> <বিষয়> ক্লাশে অনুপস্থিত)'
+                : 'Send absent notification to guardians for unticked students'}
+            </span>
+          </label>
+
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-x-auto max-h-80 overflow-y-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                <tr>
+                  <th className="py-2.5 px-3 w-12 text-center">{lang === 'bn' ? 'টিক' : 'Tick'}</th>
+                  <th className="py-2.5 px-3">{lang === 'bn' ? 'রোল ও শিক্ষার্থী' : 'Roll & Student'}</th>
+                  <th className="py-2.5 px-3">{lang === 'bn' ? 'কোড' : 'Code'}</th>
+                  <th className="py-2.5 px-3">{lang === 'bn' ? 'অবস্থা' : 'Status'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {attClassStudents.map((stu) => {
+                  const isPresent = attChecked[stu.id] !== false;
+                  return (
+                    <tr
+                      key={stu.id}
+                      onClick={() =>
+                        setAttChecked((prev) => ({
+                          ...prev,
+                          [stu.id]: !(prev[stu.id] !== false),
+                        }))
+                      }
+                      className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
+                        !isPresent ? 'bg-rose-50/40 dark:bg-rose-950/20' : ''
+                      }`}
+                    >
+                      <td className="py-2.5 px-3 text-center" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={isPresent}
+                          onChange={(e) =>
+                            setAttChecked((prev) => ({
+                              ...prev,
+                              [stu.id]: e.target.checked,
+                            }))
+                          }
+                          className="w-4 h-4 accent-emerald-700 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-white">
+                        <span className="font-mono text-slate-500 mr-2">#{stu.roll}</span>
+                        {lang === 'bn' ? stu.nameBn : stu.nameEn}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-500">{stu.studentCode}</td>
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded font-semibold ${
+                            isPresent
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                              : 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                          }`}
+                        >
+                          {isPresent
+                            ? lang === 'bn'
+                              ? 'উপস্থিত'
+                              : 'Present'
+                            : lang === 'bn'
+                              ? 'অনুপস্থিত'
+                              : 'Absent'}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {attClassStudents.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="py-8 text-center text-slate-500">
+                      <div className="inline-flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-600" />
+                        <span>
+                          {lang === 'bn'
+                            ? `${attClass}-${attSection} শ্রেণিতে কোনো সক্রিয় শিক্ষার্থী নেই।`
+                            : `No active students found in ${attClass}-${attSection}.`}
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              disabled={attSaving || attClassStudents.length === 0}
+              onClick={() => void handleSaveClassAttendance()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {attSaving
+                ? '...'
+                : lang === 'bn'
+                  ? 'উপস্থিতি সংরক্ষণ করুন'
+                  : 'Save Confirmed Attendance'}
+            </button>
+
+            {onStartDailyEval && attClassStudents.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  onStartDailyEval(attSubject.trim() || 'বাংলা', `${attClass} - ${attSection}`, attDate)
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-700 text-emerald-800 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-slate-800"
+              >
+                <ClipboardCheck className="w-3.5 h-3.5" />
+                {lang === 'bn' ? 'এই শ্রেণির দৈনিক মূল্যায়নে যান' : 'Go to Daily Evaluation for Class'}
+              </button>
+            )}
+          </div>
+
+          {attFeedback && (
+            <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{attFeedback}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {isStaffOrTeacher ? (
         !primaryTeacher ? (
@@ -287,7 +1274,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               />
             </div>
 
-            {/* Right 2 Columns: Biodata + Daily Eval History + Messaging */}
+            {/* Right 2 Columns: Biodata + Daily Eval History */}
             <div className="lg:col-span-2 space-y-6 no-print-during-cr80">
               <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
                 <h3 className="text-sm font-semibold flex items-center gap-2">
@@ -382,6 +1369,8 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 dob: primaryStudent.dob,
                 joiningOrAdmissionDate: primaryStudent.admissionDate,
                 phone: primaryStudent.guardianPhone || primaryStudent.guardianWhatsapp,
+                guardianName: primaryStudent.guardianName,
+                guardianPhone: primaryStudent.guardianPhone || primaryStudent.guardianWhatsapp,
                 address: primaryStudent.address,
                 academicYear: primaryStudent.academicYear,
                 qrToken: token?.token,
@@ -462,11 +1451,11 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
             <span>{t('messages')}</span>
           </h3>
           <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto">
-            {messages.slice(0, 12).map((m) => (
+            {messages.slice(0, 16).map((m) => (
               <div key={m.id} className="py-2.5 space-y-1">
-                <div className="flex justify-between font-semibold text-slate-900 dark:text-white">
+                <div className="flex justify-between gap-2 font-semibold text-slate-900 dark:text-white">
                   <span>{m.subject}</span>
-                  <span className="font-mono text-slate-500">
+                  <span className="font-mono text-slate-500 text-right">
                     {m.senderName} → {m.recipientName}
                   </span>
                 </div>
@@ -489,24 +1478,138 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
             <h3 className="text-sm font-semibold">
               {lang === 'bn' ? 'নতুন বার্তা পাঠান (শিক্ষক ও কর্মচারী)' : 'Send Message'}
             </h3>
-            <select
-              required
-              value={msgRecipientId}
-              onChange={(e) => setMsgRecipientId(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-            >
-              <option value="">
-                {lang === 'bn' ? '-- প্রাপক নির্বাচন করুন --' : '-- Select Recipient --'}
-              </option>
-              <option value="all_staff">
-                {lang === 'bn' ? 'সকল শিক্ষক ও কর্মচারী' : 'All Teachers & Staff'}
-              </option>
-              {recipientCandidates.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {lang === 'bn' ? c.nameBn : c.nameEn} ({c.teacherCode})
+
+            {/* Recipient Category Toggle */}
+            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setMsgTargetMode('staff');
+                  setMsgFeedback(null);
+                }}
+                className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1 ${
+                  msgTargetMode === 'staff'
+                    ? 'bg-emerald-900 text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{lang === 'bn' ? 'শিক্ষক/কর্মচারী' : 'Staff'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMsgTargetMode('student');
+                  setMsgStudentId('');
+                  setMsgFeedback(null);
+                }}
+                className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1 ${
+                  msgTargetMode === 'student'
+                    ? 'bg-emerald-900 text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <User className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{lang === 'bn' ? 'নির্দিষ্ট শিক্ষার্থী' : 'Student'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMsgTargetMode('class_students');
+                  setMsgFeedback(null);
+                }}
+                className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1 ${
+                  msgTargetMode === 'class_students'
+                    ? 'bg-emerald-900 text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{lang === 'bn' ? 'শ্রেণির সকল' : 'Whole Class'}</span>
+              </button>
+            </div>
+
+            {msgTargetMode === 'staff' && (
+              <select
+                required
+                value={msgRecipientId}
+                onChange={(e) => setMsgRecipientId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              >
+                <option value="">
+                  {lang === 'bn' ? '-- প্রাপক নির্বাচন করুন --' : '-- Select Recipient --'}
                 </option>
-              ))}
-            </select>
+                <option value="all_staff">
+                  {lang === 'bn' ? 'সকল শিক্ষক ও কর্মচারী' : 'All Teachers & Staff'}
+                </option>
+                {recipientCandidates.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {lang === 'bn' ? c.nameBn : c.nameEn} ({c.teacherCode})
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {msgTargetMode === 'student' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <select
+                  value={msgStudentClass}
+                  onChange={(e) => {
+                    setMsgStudentClass(e.target.value);
+                    setMsgStudentId('');
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  {allClassOptions.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  required
+                  value={msgStudentId}
+                  onChange={(e) => setMsgStudentId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  <option value="">
+                    {lang === 'bn' ? '-- শিক্ষার্থী নির্বাচন করুন --' : '-- Select Student --'}
+                  </option>
+                  {msgClassStudents.map((stu) => (
+                    <option key={stu.id} value={stu.id}>
+                      #{stu.roll} · {lang === 'bn' ? stu.nameBn : stu.nameEn} ({stu.section})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {msgTargetMode === 'class_students' && (
+              <div className="space-y-1.5">
+                <select
+                  value={msgStudentClass}
+                  onChange={(e) => setMsgStudentClass(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  {allClassOptions.map((c) => {
+                    const count = myStudents.filter(
+                      (s) => s.status === 'Active' && s.className === c
+                    ).length;
+                    return (
+                      <option key={c} value={c}>
+                        {c} ({lang === 'bn' ? `${count} জন শিক্ষার্থী` : `${count} students`})
+                      </option>
+                    );
+                  })}
+                </select>
+                <p className="text-[11px] text-slate-500">
+                  {lang === 'bn'
+                    ? `${msgStudentClass} শ্রেণির সকল সক্রিয় শিক্ষার্থীর (${msgClassStudents.length} জন) কাছে একসাথে বার্তা যাবে।`
+                    : `Will send to all ${msgClassStudents.length} active students in ${msgStudentClass}.`}
+                </p>
+              </div>
+            )}
+
             <input
               required
               value={msgSubject}
@@ -533,7 +1636,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               </label>
               <button
                 type="submit"
-                disabled={msgSending || !msgRecipientId}
+                disabled={msgSending || !canSubmitMsg}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
               >
                 <Send className="w-3.5 h-3.5" />

@@ -3,6 +3,7 @@ import { Plus, Trash2, Pin } from 'lucide-react';
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
   HomeBanner,
@@ -166,7 +167,13 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
           recipientName: `Audience: ${noticeForm.audience}`,
           channel: 'Both',
           templateType: 'Notice',
-          messageBn: `নতুন নোটিশ: ${noticeForm.titleBn}। প্রকাশের তারিখ: ${publishDate}।`,
+          messageBn: formatWhatsappTemplate('noticeAlertBn', settings, {
+            title: noticeForm.titleBn,
+            date: publishDate,
+            category: noticeForm.category,
+            audience: noticeForm.audience,
+            school: settings.nameBn,
+          }),
           messageEn: `New Notice: ${noticeForm.titleEn}. Published: ${publishDate}.`,
           status: 'Pending',
           createdBy: user.uid,

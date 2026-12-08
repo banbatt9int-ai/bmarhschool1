@@ -18,6 +18,7 @@ import {
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import { uploadPdfToCloudinary } from '../../lib/cloudinary';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
   Language,
@@ -41,6 +42,7 @@ interface LibraryViewProps {
 }
 
 const VISIBILITY_LABELS: Record<LibraryVisibility, { bn: string; en: string }> = {
+  Public: { bn: 'Public (সাধারণ মানুষ, শিক্ষার্থী, শিক্ষক ও সকল)', en: 'Public (General Public & Everyone)' },
   All: { bn: 'সকল (শিক্ষার্থী, শিক্ষক ও কর্মচারী)', en: 'Everyone (Students, Teachers & Staff)' },
   Students: { bn: 'শুধুমাত্র শিক্ষার্থী', en: 'Students Only' },
   Teachers: { bn: 'শুধুমাত্র শিক্ষক ও কর্মচারী', en: 'Teachers & Staff Only' },
@@ -76,6 +78,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [pdfUploading, setPdfUploading] = useState(false);
   const [pdfProgress, setPdfProgress] = useState(0);
+  const [pdfStorageNote, setPdfStorageNote] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -140,13 +143,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setEditing(null);
     setFormError(null);
     setPdfProgress(0);
+    setPdfStorageNote(null);
     setForm({
       titleBn: '',
       titleEn: '',
       author: '',
       category: 'Textbook',
       description: '',
-      visibility: 'All',
+      visibility: 'Public',
       targetClass: 'Class 9',
       coverUrl: '',
       coverPublicId: '',
@@ -162,6 +166,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setEditing(book);
     setFormError(null);
     setPdfProgress(0);
+    setPdfStorageNote(null);
     setForm({
       titleBn: book.titleBn,
       titleEn: book.titleEn,
@@ -203,24 +208,52 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return;
     }
 
-    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-    if (!idToken) {
-      setFormError(
-        lang === 'bn'
-          ? 'পিডিএফ আপলোডের জন্য লগইন সেশন পাওয়া যায়নি।'
-          : 'Active sign-in required to upload PDFs.'
-      );
-      return;
-    }
-
     setPdfUploading(true);
     setPdfProgress(5);
+    setPdfStorageNote(null);
     try {
+      // Primary: Direct upload to Cloudinary (signed or unsigned preset)
+      try {
+        const cldResult = await uploadPdfToCloudinary({
+          file,
+          folder: 'school/library',
+          cloudName: settings.cloudinaryCloudName,
+          uploadPreset: settings.cloudinaryUploadPreset,
+          onProgress: (pct) => setPdfProgress(pct),
+        });
+        setForm((prev) => ({
+          ...prev,
+          pdfUrl: cldResult.secureUrl,
+          pdfFileName: file.name,
+          pdfSizeBytes: cldResult.bytes || file.size,
+        }));
+        setPdfStorageNote(
+          lang === 'bn' ? 'PDF Cloudinary-তে সংরক্ষিত হয়েছে।' : 'PDF saved to Cloudinary.'
+        );
+        return;
+      } catch (cldErr) {
+        const msg = cldErr instanceof Error ? cldErr.message : '';
+        if (msg !== 'CLOUDINARY_NOT_CONFIGURED') {
+          throw cldErr;
+        }
+      }
+
+      // Secondary: Server upload endpoint (which uploads to Cloudinary if server secrets exist, else local storage)
+      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      if (!idToken) {
+        throw new Error(
+          lang === 'bn'
+            ? 'Cloudinary সেট করা নেই অথবা সক্রিয় লগইন সেশন পাওয়া যায়নি।'
+            : 'Cloudinary is not configured or active sign-in is required.'
+        );
+      }
+
       const arrayBuf = await file.arrayBuffer();
       const uploaded = await new Promise<{
         pdfUrl: string;
         fileName: string;
         sizeBytes: number;
+        storage?: 'cloudinary' | 'local';
       }>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/library/upload-pdf');
@@ -263,6 +296,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         pdfFileName: decodeURIComponent(uploaded.fileName || file.name),
         pdfSizeBytes: uploaded.sizeBytes || file.size,
       }));
+      setPdfStorageNote(
+        uploaded.storage === 'cloudinary'
+          ? lang === 'bn'
+            ? 'PDF Cloudinary-তে সংরক্ষিত হয়েছে।'
+            : 'PDF saved to Cloudinary.'
+          : lang === 'bn'
+            ? 'Cloudinary কনফিগার না থাকায় সার্ভারে সংরক্ষিত হয়েছে (Cloudinary সেটআপে গেলে ক্লাউডে সেভ হবে)।'
+            : 'Saved on local server (configure Cloudinary in Settings for cloud storage).'
+      );
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'PDF upload failed.');
     } finally {
@@ -365,6 +407,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   const fetchAuthenticatedPdfBlobUrl = async (book: LibraryBook): Promise<string> => {
     if (book.pdfUrl.startsWith('http://') || book.pdfUrl.startsWith('https://')) {
+      try {
+        const resp = await fetch(book.pdfUrl);
+        if (resp.ok) {
+          const blob = await resp.blob();
+          return URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
+        }
+      } catch {
+        // Fallback to direct external URL if CORS prevents blob fetch
+      }
       return book.pdfUrl;
     }
 
@@ -803,10 +854,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <p className="font-semibold text-slate-900 dark:text-white">
-                    {lang === 'bn' ? 'বইয়ের PDF ফাইল আপলোড' : 'Upload Book PDF'}
+                    {lang === 'bn' ? 'বইয়ের PDF ফাইল আপলোড (Cloudinary)' : 'Upload Book PDF (Cloudinary)'}
                   </p>
                   <p className="text-[11px] text-slate-500">
-                    {lang === 'bn' ? 'সর্বোচ্চ ২০ এমবি .pdf ফাইল' : 'Max 20 MB .pdf document'}
+                    {lang === 'bn'
+                      ? 'সর্বোচ্চ ২০ এমবি .pdf ফাইল সরাসরি Cloudinary-তে সংরক্ষিত হবে'
+                      : 'Max 20 MB .pdf document saved directly to Cloudinary'}
                   </p>
                 </div>
                 <input
@@ -838,15 +891,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </div>
 
               {form.pdfUrl && (
-                <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-2 text-emerald-900 dark:text-emerald-200">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileText className="w-4 h-4 shrink-0" />
-                    <span className="truncate font-medium">{form.pdfFileName || form.pdfUrl}</span>
+                <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 space-y-1 text-emerald-900 dark:text-emerald-200">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileText className="w-4 h-4 shrink-0" />
+                      <span className="truncate font-medium">{form.pdfFileName || form.pdfUrl}</span>
+                    </div>
+                    {form.pdfSizeBytes > 0 && (
+                      <span className="font-mono shrink-0">
+                        {(form.pdfSizeBytes / (1024 * 1024)).toFixed(2)} MB
+                      </span>
+                    )}
                   </div>
-                  {form.pdfSizeBytes > 0 && (
-                    <span className="font-mono shrink-0">
-                      {(form.pdfSizeBytes / (1024 * 1024)).toFixed(2)} MB
-                    </span>
+                  {(pdfStorageNote || form.pdfUrl.includes('res.cloudinary.com')) && (
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                      {pdfStorageNote || (lang === 'bn' ? 'Cloudinary ক্লাউড লিংক সংযুক্ত' : 'Cloudinary cloud URL linked')}
+                    </p>
                   )}
                 </div>
               )}

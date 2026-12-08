@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -122,11 +122,14 @@ function SchoolAppContent() {
   const [usersList, setUsersList] = useState<UserAccount[]>([]);
   const [messages, setMessages] = useState<SchoolMessage[]>([]);
   const [libraryBooks, setLibraryBooks] = useState<LibraryBook[]>([]);
+  const [publicLibraryBooks, setPublicLibraryBooks] = useState<LibraryBook[]>([]);
 
   const [evalContext, setEvalContext] = useState<{
     subject?: string;
     className?: string;
     section?: string;
+    date?: string;
+    fromProfile?: boolean;
   }>({});
 
   const [pendingOps, setPendingOps] = useState<PendingOperation[]>([]);
@@ -141,9 +144,74 @@ function SchoolAppContent() {
   const activeUser = portalSession?.user || userAccount;
   const isCredentialSession = Boolean(portalSession);
 
+  const historyReadyRef = useRef(false);
+  const skipHistoryPushRef = useRef(false);
+  const hasUserRef = useRef(false);
+  hasUserRef.current = Boolean(activeUser);
+
   useEffect(() => {
     document.title = 'School Management System';
   }, []);
+
+  // Mobile & browser Back button navigation support
+  useEffect(() => {
+    const initialState = window.history.state as {
+      portalView?: 'public' | 'workspace';
+      activeTab?: WorkspaceTab;
+    } | null;
+    if (!initialState || !initialState.portalView) {
+      window.history.replaceState(
+        { portalView: 'public', activeTab: 'dashboard' },
+        '',
+        window.location.href
+      );
+    }
+    historyReadyRef.current = true;
+
+    const handlePopState = (event: PopStateEvent) => {
+      const st = event.state as {
+        portalView?: 'public' | 'workspace';
+        activeTab?: WorkspaceTab;
+      } | null;
+      skipHistoryPushRef.current = true;
+      if (st?.portalView === 'workspace' && hasUserRef.current) {
+        setMode('workspace');
+        if (st.activeTab) {
+          setActiveTab(st.activeTab);
+        }
+      } else {
+        setMode('public');
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    if (!historyReadyRef.current) return;
+    if (skipHistoryPushRef.current) {
+      skipHistoryPushRef.current = false;
+      return;
+    }
+    const effectiveMode: 'public' | 'workspace' =
+      mode === 'workspace' && activeUser ? 'workspace' : 'public';
+    const current = window.history.state as {
+      portalView?: 'public' | 'workspace';
+      activeTab?: WorkspaceTab;
+    } | null;
+    if (
+      current?.portalView === effectiveMode &&
+      (effectiveMode === 'public' || current?.activeTab === activeTab)
+    ) {
+      return;
+    }
+    window.history.pushState(
+      { portalView: effectiveMode, activeTab },
+      '',
+      window.location.pathname + window.location.search
+    );
+  }, [mode, activeTab, activeUser]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -378,11 +446,25 @@ function SchoolAppContent() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'teacher_public_profiles')
     );
 
+    const unsubPubLib = onSnapshot(
+      query(
+        collection(db, 'library_books'),
+        where('published', '==', true),
+        where('visibility', '==', 'Public'),
+        limit(40)
+      ),
+      (snap) => {
+        setPublicLibraryBooks(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as LibraryBook));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'library_books')
+    );
+
     return () => {
       unsubSettings();
       unsubBanners();
       unsubStuPub();
       unsubTchPub();
+      unsubPubLib();
     };
   }, []);
 
@@ -437,7 +519,7 @@ function SchoolAppContent() {
 
     // Students
     const stuQ = isStaff
-      ? query(collection(db, 'students'), limit(80))
+      ? query(collection(db, 'students'), limit(250))
       : query(collection(db, 'students'), where(ownershipField, '==', uid), limit(10));
     unsubs.push(
       onSnapshot(
@@ -449,7 +531,7 @@ function SchoolAppContent() {
 
     // Attendance
     const attQ = isStaff
-      ? query(collection(db, 'attendance_events'), limit(80))
+      ? query(collection(db, 'attendance_events'), limit(250))
       : query(collection(db, 'attendance_events'), where(ownershipField, '==', uid), limit(30));
     unsubs.push(
       onSnapshot(
@@ -461,7 +543,7 @@ function SchoolAppContent() {
 
     // Daily Evaluations
     const evalQ = isStaff
-      ? query(collection(db, 'daily_evaluations'), limit(80))
+      ? query(collection(db, 'daily_evaluations'), limit(250))
       : query(collection(db, 'daily_evaluations'), where(ownershipField, '==', uid), limit(30));
     unsubs.push(
       onSnapshot(
@@ -603,6 +685,18 @@ function SchoolAppContent() {
             (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
           )
         );
+      } else if (userAccount.linkedStudentId) {
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, 'messages'),
+              where('recipientId', '==', userAccount.linkedStudentId),
+              limit(30)
+            ),
+            (s) => mergeMsgs('stu', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
+            (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
+          )
+        );
       }
     }
 
@@ -633,7 +727,7 @@ function SchoolAppContent() {
       : query(
           collection(db, 'library_books'),
           where('published', '==', true),
-          where('visibility', 'in', ['All', 'Students', 'Specific_Class']),
+          where('visibility', 'in', ['Public', 'All', 'Students', 'Specific_Class']),
           limit(60)
         );
     unsubs.push(
@@ -725,7 +819,7 @@ function SchoolAppContent() {
       const data = (await resp.json()) as {
         items?: {
           id: string;
-          kind: 'evaluation' | 'message';
+          kind: 'evaluation' | 'message' | 'attendance';
           docId: string;
           payload: Record<string, unknown>;
         }[];
@@ -749,6 +843,12 @@ function SchoolAppContent() {
             batch.set(doc(db, 'messages', item.docId), {
               ...item.payload,
               senderUid: firebaseUser.uid,
+              createdAt: now,
+            });
+          } else if (item.kind === 'attendance') {
+            batch.set(doc(db, 'attendance_events', item.docId), {
+              ...item.payload,
+              recordedBy: firebaseUser.uid,
               createdAt: now,
             });
           }
@@ -889,7 +989,12 @@ function SchoolAppContent() {
     }
   };
 
-  const handleStartDailyEval = (subject?: string, classSection?: string) => {
+  const handleStartDailyEval = (
+    subject?: string,
+    classSection?: string,
+    date?: string,
+    fromProfile?: boolean
+  ) => {
     let className: string | undefined;
     let section: string | undefined;
     if (classSection) {
@@ -897,7 +1002,7 @@ function SchoolAppContent() {
       if (parts[0]) className = parts[0];
       if (parts[1]) section = parts[1];
     }
-    setEvalContext({ subject, className, section });
+    setEvalContext({ subject, className, section, date, fromProfile });
     setActiveTab('dailyEval');
   };
 
@@ -941,6 +1046,7 @@ function SchoolAppContent() {
           notices={notices}
           studentsPublic={studentsPublic}
           teachersPublic={teachersPublic}
+          publicBooks={publicLibraryBooks}
           user={activeUser}
           isOffline={isOffline}
           onSignInClick={() => void handleSignIn()}
@@ -1023,12 +1129,17 @@ function SchoolAppContent() {
           user={activeUser}
           settings={settings}
           students={students}
+          teachers={fallbackPeerTeachers}
           evaluations={evaluations}
+          examMarks={examMarks}
+          attendance={attendance}
           isOffline={isOffline}
           onPendingChanged={() => void refreshPending()}
           initialClass={evalContext.className}
           initialSection={evalContext.section}
           initialSubject={evalContext.subject}
+          initialDate={evalContext.date}
+          fromProfile={evalContext.fromProfile}
           portalToken={portalSession?.token || null}
           onPortalEvalSuccess={() => {
             if (portalSession) void fetchPortalData(portalSession.token);
@@ -1129,7 +1240,9 @@ function SchoolAppContent() {
           notices={notices}
           messages={messages}
           portalToken={portalSession?.token || null}
-          onStartDailyEval={handleStartDailyEval}
+          onStartDailyEval={(subject, classSection, date) =>
+            handleStartDailyEval(subject, classSection, date, true)
+          }
           onPortalMessageSent={() => {
             if (portalSession) void fetchPortalData(portalSession.token);
           }}

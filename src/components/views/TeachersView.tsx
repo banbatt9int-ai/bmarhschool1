@@ -15,6 +15,7 @@ import {
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { StandardIdCard } from '../StandardIdCard';
 import { downloadIdCardA4SheetPdf } from '../../lib/idCardPdf';
@@ -437,7 +438,13 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             },
             body: JSON.stringify({
               to: selectedTeacher.phone,
-              message: `[${msgSubject.trim()}] ${msgBody.trim()} — ${user.displayName}`,
+              message: formatWhatsappTemplate('directMessageBn', settings, {
+                subject: msgSubject.trim(),
+                body: msgBody.trim(),
+                sender: user.displayName,
+                recipient: selectedTeacher.nameBn || selectedTeacher.nameEn,
+                school: settings.nameBn,
+              }),
             }),
           });
           if (waResp.ok) {

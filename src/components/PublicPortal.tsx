@@ -16,12 +16,17 @@ import {
   ShieldCheck,
   KeyRound,
   GraduationCap,
+  Eye,
+  Download,
+  Loader2,
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
 import type {
   HomeBanner,
   Language,
+  LibraryBook,
+  LibraryCategory,
   Notice,
   SchoolSettings,
   StudentPublicProfile,
@@ -39,6 +44,7 @@ interface PublicPortalProps {
   notices: Notice[];
   studentsPublic: StudentPublicProfile[];
   teachersPublic: TeacherPublicProfile[];
+  publicBooks?: LibraryBook[];
   user: UserAccount | null;
   isOffline: boolean;
   onSignInClick: () => void;
@@ -56,6 +62,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   notices,
   studentsPublic,
   teachersPublic,
+  publicBooks = [],
   user,
   isOffline,
   onSignInClick,
@@ -70,6 +77,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   const [selectedNotice, setSelectedNotice] = useState<Notice | null>(null);
   const [directoryRoleFilter, setDirectoryRoleFilter] = useState<'all' | 'teacher' | 'staff'>('all');
   const [directorySearch, setDirectorySearch] = useState('');
+  const [libraryQuery, setLibraryQuery] = useState('');
+  const [libraryCategory, setLibraryCategory] = useState<'All' | LibraryCategory>('All');
+  const [previewBook, setPreviewBook] = useState<LibraryBook | null>(null);
+  const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
+  const [loadingPdfId, setLoadingPdfId] = useState<string | null>(null);
 
   // Portal Login Modal state
   const [loginModalOpen, setLoginModalOpen] = useState(false);
@@ -121,6 +133,74 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
         (item.designationEn || '').toLowerCase().includes(q)
       );
     });
+
+  const filteredPublicBooks = publicBooks
+    .filter((b) => b.published !== false && b.visibility === 'Public')
+    .filter((b) => (libraryCategory === 'All' ? true : b.category === libraryCategory))
+    .filter((b) => {
+      const q = libraryQuery.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        b.titleBn.toLowerCase().includes(q) ||
+        b.titleEn.toLowerCase().includes(q) ||
+        (b.author || '').toLowerCase().includes(q)
+      );
+    });
+
+  useEffect(() => {
+    return () => {
+      if (previewBlobUrl && previewBlobUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(previewBlobUrl);
+      }
+    };
+  }, [previewBlobUrl]);
+
+  const resolvePublicPdfUrl = async (book: LibraryBook): Promise<string> => {
+    if (book.pdfUrl.startsWith('http://') || book.pdfUrl.startsWith('https://')) {
+      try {
+        const resp = await fetch(book.pdfUrl);
+        if (resp.ok) {
+          const blob = await resp.blob();
+          return URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
+        }
+      } catch {
+        // Fallback to direct URL if CORS blocks blob fetch
+      }
+    }
+    return book.pdfUrl;
+  };
+
+  const handleOpenPublicBook = async (book: LibraryBook) => {
+    setLoadingPdfId(book.id);
+    try {
+      if (previewBlobUrl && previewBlobUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(previewBlobUrl);
+      }
+      const url = await resolvePublicPdfUrl(book);
+      setPreviewBlobUrl(url);
+      setPreviewBook(book);
+    } finally {
+      setLoadingPdfId(null);
+    }
+  };
+
+  const handleDownloadPublicBook = async (book: LibraryBook) => {
+    setLoadingPdfId(book.id);
+    try {
+      const url = await resolvePublicPdfUrl(book);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = book.pdfFileName || `${book.titleEn.replace(/[^\w-]+/g, '_')}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      if (url.startsWith('blob:')) {
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      }
+    } finally {
+      setLoadingPdfId(null);
+    }
+  };
 
   const handleCredSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -178,6 +258,12 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               className="hover:text-emerald-900 dark:hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
             >
               {t('directory')}
+            </a>
+            <a
+              href="#library"
+              className="hover:text-emerald-900 dark:hover:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
+            >
+              {t('library')}
             </a>
             <a
               href="#about"
@@ -679,6 +765,166 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
         </div>
       </section>
 
+      {/* Public Digital Library (Public Visibility Books) */}
+      {publicBooks.length > 0 && (
+        <section id="library" className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-6">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
+            <div>
+              <h2 className="text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
+                {t('library')}
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+                {lang === 'bn'
+                  ? 'সকলের জন্য উন্মুক্ত পাঠ্যবই ও ডিজিটাল পিডিএফ সংগ্রহ (লগইন ছাড়াই পড়া ও ডাউনলোডযোগ্য)'
+                  : 'Open-access textbooks and digital PDF resources available for students, staff, and general visitors.'}
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full md:w-auto">
+              <select
+                value={libraryCategory}
+                onChange={(e) => setLibraryCategory(e.target.value as 'All' | LibraryCategory)}
+                className="px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
+              >
+                <option value="All">{lang === 'bn' ? 'সকল বিভাগ' : 'All Categories'}</option>
+                <option value="Textbook">{lang === 'bn' ? 'পাঠ্যবই' : 'Textbook'}</option>
+                <option value="Reference">{lang === 'bn' ? 'রেফারেন্স' : 'Reference'}</option>
+                <option value="Literature">{lang === 'bn' ? 'সাহিত্য ও গল্প' : 'Literature'}</option>
+                <option value="Science">{lang === 'bn' ? 'বিজ্ঞান ও প্রযুক্তি' : 'Science'}</option>
+                <option value="Exam_Guide">{lang === 'bn' ? 'পরীক্ষা গাইড' : 'Exam Guide'}</option>
+                <option value="Other">{lang === 'bn' ? 'অন্যান্য' : 'Other'}</option>
+              </select>
+
+              <div className="relative w-full sm:w-56">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={libraryQuery}
+                  onChange={(e) => setLibraryQuery(e.target.value)}
+                  placeholder={lang === 'bn' ? 'বই বা লেখক খুঁজুন...' : 'Search books...'}
+                  className="pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-700 w-full"
+                />
+              </div>
+            </div>
+          </div>
+
+          {filteredPublicBooks.length === 0 ? (
+            <div className="p-8 text-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm text-slate-500">
+              {lang === 'bn' ? 'কোনো উন্মুক্ত বই পাওয়া যায়নি।' : 'No matching public books found.'}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {filteredPublicBooks.map((book) => (
+                <div
+                  key={book.id}
+                  className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col justify-between"
+                >
+                  <div>
+                    <div className="h-40 bg-slate-100 dark:bg-slate-950 relative overflow-hidden flex items-center justify-center border-b border-slate-200 dark:border-slate-800">
+                      {book.coverUrl ? (
+                        <img
+                          src={book.coverUrl}
+                          alt={book.titleEn}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex flex-col items-center justify-center p-5 text-center space-y-2 text-emerald-900 dark:text-emerald-400">
+                          <BookOpen className="w-9 h-9 opacity-80" />
+                          <span className="text-xs font-semibold line-clamp-2 max-w-[200px]">
+                            {lang === 'bn' ? book.titleBn : book.titleEn}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-5 space-y-2">
+                      <h3 className="text-base font-bold text-slate-950 dark:text-white line-clamp-1">
+                        {lang === 'bn' ? book.titleBn : book.titleEn}
+                      </h3>
+                      <p className="text-xs text-slate-500 line-clamp-1">
+                        {lang === 'bn' ? book.titleEn : book.titleBn}
+                        {book.author ? ` · ${book.author}` : ''}
+                      </p>
+                      {book.description && (
+                        <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
+                          {book.description}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-950/40 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenPublicBook(book)}
+                      disabled={loadingPdfId === book.id}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      {loadingPdfId === book.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                      <span>{lang === 'bn' ? 'পড়ুন' : 'Read PDF'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadPublicBook(book)}
+                      disabled={loadingPdfId === book.id}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{lang === 'bn' ? 'ডাউনলোড' : 'Download'}</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Public PDF Reader Modal */}
+      {previewBook && previewBlobUrl && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-5xl w-full h-[90vh] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-950 dark:text-white truncate">
+                  {lang === 'bn' ? previewBook.titleBn : previewBook.titleEn}
+                </h3>
+                <p className="text-xs text-slate-500 truncate">{previewBook.pdfFileName}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadPublicBook(previewBook)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{lang === 'bn' ? 'ডাউনলোড' : 'Download'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (previewBlobUrl.startsWith('blob:')) URL.revokeObjectURL(previewBlobUrl);
+                    setPreviewBlobUrl(null);
+                    setPreviewBook(null);
+                  }}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <iframe
+              src={previewBlobUrl}
+              title={previewBook.titleEn}
+              className="w-full flex-1 bg-slate-100 dark:bg-slate-950"
+            />
+          </div>
+        </div>
+      )}
+
       {/* Notice Detail Modal */}
       {selectedNotice && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
@@ -813,6 +1059,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               </a>
               <a href="#directory" className="hover:text-slate-900 dark:hover:text-white">
                 {t('directory')}
+              </a>
+              <a href="#library" className="hover:text-slate-900 dark:hover:text-white">
+                {t('library')}
               </a>
               <button
                 type="button"

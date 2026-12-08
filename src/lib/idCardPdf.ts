@@ -21,6 +21,8 @@ export interface IdCardPersonData {
   dob?: string;
   joiningOrAdmissionDate?: string;
   phone?: string;
+  guardianName?: string;
+  guardianPhone?: string;
   address?: string;
   academicYear?: string;
   qrToken?: string;
@@ -592,34 +594,44 @@ async function renderCardBackCanvas(
   // Content rows
   const padX = 48;
   const boxW = w - padX * 2;
-  let y = orientation === 'portrait' ? 186 : 160;
-  const lineGap = orientation === 'portrait' ? 76 : 56;
+  let y = orientation === 'portrait' ? 176 : 148;
+  const lineGap = orientation === 'portrait' ? 84 : 56;
 
-  const infoRows: { label: string; value: string }[] = [
-    {
-      label: lang === 'bn' ? 'আইডি নম্বর' : 'Identity Code',
-      value: person.code || '-',
-    },
-    {
-      label: lang === 'bn' ? 'জরুরি যোগাযোগ' : 'Emergency Phone',
-      value: person.phone || settings.phone || '-',
-    },
-    {
-      label: lang === 'bn' ? 'রক্তের গ্রুপ / জন্ম বা যোগদান' : 'Blood Group / Date',
-      value: [person.bloodGroup || '-', person.dob || person.joiningOrAdmissionDate || '']
-        .filter(Boolean)
-        .join(' · '),
-    },
-    {
-      label: lang === 'bn' ? 'ঠিকানা' : 'Address',
-      value: person.address || settings.addressBn || settings.addressEn || '-',
-    },
-  ];
+  const infoRows: { label: string; value: string }[] =
+    person.category === 'student'
+      ? [
+          {
+            label: lang === 'bn' ? 'অভিভাবকের নাম' : 'Guardian Name',
+            value: person.guardianName || '-',
+          },
+          {
+            label: lang === 'bn' ? 'অভিভাবকের মোবাইল নম্বর' : 'Guardian Mobile',
+            value: person.guardianPhone || person.phone || '-',
+          },
+          {
+            label: lang === 'bn' ? 'ঠিকানা' : 'Address',
+            value: person.address || '-',
+          },
+        ]
+      : [
+          {
+            label: lang === 'bn' ? 'আইডি নম্বর' : 'Identity Code',
+            value: person.code || '-',
+          },
+          {
+            label: lang === 'bn' ? 'জরুরি ফোন' : 'Emergency Phone',
+            value: person.phone || settings.phone || '-',
+          },
+          {
+            label: lang === 'bn' ? 'ঠিকানা' : 'Address',
+            value: person.address || '-',
+          },
+        ];
 
   ctx.textAlign = 'left';
   infoRows.forEach((row) => {
     ctx.fillStyle = '#F8FAFC';
-    drawRoundedRectPath(ctx, padX, y, boxW, lineGap - 10, 10);
+    drawRoundedRectPath(ctx, padX, y, boxW, lineGap - 8, 10);
     ctx.fill();
     ctx.strokeStyle = '#E2E8F0';
     ctx.lineWidth = 2;
@@ -631,15 +643,15 @@ async function renderCardBackCanvas(
 
     ctx.fillStyle = '#0F172A';
     ctx.font = '700 22px "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif';
-    ctx.fillText(fitText(ctx, row.value, boxW - 36), padX + 18, y + (lineGap - 10) - 12);
+    ctx.fillText(fitText(ctx, row.value, boxW - 36), padX + 18, y + (lineGap - 8) - 12);
 
-    y += lineGap + 6;
+    y += lineGap + 8;
   });
 
-  // Notice & Return instructions
-  const noticeY = y + 18;
+  // Notice & Return instructions (School Name, Mobile, Address)
+  const noticeY = y + 14;
   ctx.fillStyle = '#ECFDF5';
-  const noticeH = orientation === 'portrait' ? 230 : 124;
+  const noticeH = orientation === 'portrait' ? 270 : 184;
   drawRoundedRectPath(ctx, padX, noticeY, boxW, noticeH, 14);
   ctx.fill();
   ctx.strokeStyle = '#A7F3D0';
@@ -647,19 +659,34 @@ async function renderCardBackCanvas(
   ctx.stroke();
 
   ctx.fillStyle = '#065F46';
-  ctx.font = '700 20px "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif';
+  ctx.font = '700 21px "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif';
   ctx.fillText(
-    lang === 'bn' ? 'কার্ড হারিয়ে গেলে যোগাযোগ করুন:' : 'If found, please return to:',
+    lang === 'bn' ? 'কার্ড হারিয়ে গেলে জমা দিন:' : 'If found, please return to:',
     padX + 20,
     noticeY + 34
   );
 
+  const schoolNameLine =
+    (lang === 'bn' ? settings.nameBn : settings.nameEn) ||
+    settings.nameBn ||
+    settings.nameEn ||
+    '-';
+  const schoolPhoneLine = `${lang === 'bn' ? 'মোবাইল:' : 'Mobile:'} ${settings.phone || '-'}`;
+  const schoolAddrRaw =
+    (lang === 'bn' ? settings.addressBn || settings.addressEn : settings.addressEn || settings.addressBn) || '-';
+  const schoolAddrLine = `${lang === 'bn' ? 'ঠিকানা:' : 'Address:'} ${schoolAddrRaw}`;
+
+  ctx.fillStyle = '#0F172A';
+  ctx.font = '700 20px "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif';
+  ctx.fillText(fitText(ctx, schoolNameLine, boxW - 40), padX + 20, noticeY + 70);
+
   ctx.fillStyle = '#1E293B';
-  ctx.font = '500 19px "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif';
-  const returnText = `${settings.nameBn || settings.nameEn} — ${settings.addressBn || settings.addressEn || ''} ${settings.phone ? `(${settings.phone})` : ''}`;
-  const wrapped = wrapLines(ctx, returnText, boxW - 40, orientation === 'portrait' ? 4 : 2);
-  wrapped.forEach((ln, idx) => {
-    ctx.fillText(ln, padX + 20, noticeY + 68 + idx * 30);
+  ctx.font = '600 19px "Noto Sans Bengali", "Plus Jakarta Sans", sans-serif';
+  ctx.fillText(fitText(ctx, schoolPhoneLine, boxW - 40), padX + 20, noticeY + 104);
+
+  const addrLines = wrapLines(ctx, schoolAddrLine, boxW - 40, orientation === 'portrait' ? 3 : 2);
+  addrLines.forEach((ln, idx) => {
+    ctx.fillText(ln, padX + 20, noticeY + 136 + idx * 28);
   });
 
   // Authorized Signature Block

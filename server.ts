@@ -331,7 +331,7 @@ interface PortalSnapshot {
 
 interface PendingPortalWrite {
   id: string;
-  kind: 'evaluation' | 'message';
+  kind: 'evaluation' | 'message' | 'attendance';
   docId: string;
   payload: Record<string, unknown>;
   createdAt: string;
@@ -1254,7 +1254,7 @@ async function startServer(): Promise<void> {
       const studentClassName = String(stuProfile[0]?.className || session.className || '');
       const visibleBooks = allBooks.filter((b) => {
         const vis = String(b.visibility || 'All');
-        if (vis === 'All' || vis === 'Students') return true;
+        if (vis === 'Public' || vis === 'All' || vis === 'Students') return true;
         if (vis === 'Specific_Class') {
           return Boolean(studentClassName) && String(b.targetClass || '') === studentClassName;
         }
@@ -1302,7 +1302,7 @@ async function startServer(): Promise<void> {
             },
           ];
 
-    const activeStudents = session.role === 'teacher' ? snap.students || [] : [];
+    const activeStudents = ['teacher', 'staff'].includes(session.role) ? snap.students || [] : [];
     const directoryTeachers = (snap.teachers || []).map((t) => ({
       id: t.id,
       teacherCode: t.teacherCode,
@@ -1317,8 +1317,12 @@ async function startServer(): Promise<void> {
 
     const visibleTeacherBooks = allBooks.filter((b) => {
       const vis = String(b.visibility || 'All');
-      return vis === 'All' || vis === 'Teachers' || vis === 'Specific_Class';
+      return vis === 'Public' || vis === 'All' || vis === 'Teachers' || vis === 'Specific_Class';
     });
+
+    const isPortalHead = myTeacher.some((t) =>
+      /head|principal|প্রধান/i.test(`${String(t.designationEn || '')} ${String(t.designationBn || '')}`)
+    );
 
     res.json({
       settings: snap.settings || null,
@@ -1326,7 +1330,10 @@ async function startServer(): Promise<void> {
       teachers: myTeacher,
       peerTeachers: directoryTeachers,
       qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid),
-      attendance: (snap.attendance || []).filter((a) => a.studentId === rid),
+      attendance:
+        session.role === 'teacher'
+          ? snap.attendance || []
+          : (snap.attendance || []).filter((a) => a.studentId === rid),
       evaluations: session.role === 'teacher' ? snap.evaluations || [] : [],
       examMarks: [],
       fees: [],
@@ -1334,6 +1341,7 @@ async function startServer(): Promise<void> {
       messages: allMessages.filter(
         (m) =>
           m.recipientId === rid ||
+          (isPortalHead && m.recipientId === 'head_teacher') ||
           m.senderUid === session.uid ||
           m.recipientUid === session.uid ||
           m.recipientType === 'all_staff'
@@ -1343,14 +1351,27 @@ async function startServer(): Promise<void> {
   });
 
   // Credential-authenticated Teacher submits daily evaluation
-  app.post('/api/portal/teacher-eval', (req: Request, res: Response) => {
+  app.post('/api/portal/teacher-eval', async (req: Request, res: Response) => {
     const session = verifyPortalToken(req);
     if (!session || session.role !== 'teacher') {
       res.status(403).json({ error: 'Teacher portal session required.' });
       return;
     }
     const items = Array.isArray(req.body?.items) ? (req.body.items as { docId: string; payload: Record<string, unknown> }[]) : [];
-    if (items.length === 0) {
+    const headAlerts = Array.isArray(req.body?.headAlerts)
+      ? (req.body.headAlerts as {
+          docId?: string;
+          studentId: string;
+          recipientId?: string;
+          recipientUid?: string;
+          recipientName: string;
+          recipientPhone?: string;
+          subject: string;
+          messageBn: string;
+          sendWhatsapp?: boolean;
+        }[])
+      : [];
+    if (items.length === 0 && headAlerts.length === 0) {
       res.status(400).json({ error: 'Evaluation items required.' });
       return;
     }
@@ -1358,6 +1379,7 @@ async function startServer(): Promise<void> {
     const pending = readPortalPending();
     const snap = readPortalSnapshot();
     const evals = [...(snap.evaluations || [])];
+    const msgArr = [...(snap.messages || [])];
 
     for (const item of items.slice(0, 80)) {
       const safeDocId = String(item.docId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
@@ -1380,45 +1402,22 @@ async function startServer(): Promise<void> {
       else evals.unshift(merged);
     }
 
-    writePortalPending(pending);
-    writePortalSnapshot({ ...snap, evaluations: evals });
-    res.json({ ok: true, count: items.length });
-  });
+    const eff = getEffectiveIntegrations();
+    for (const alert of headAlerts.slice(0, 80)) {
+      const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
+      if (!alert.studentId || !msgText) continue;
+      const safeDocId = String(
+        alert.docId || `msg_htabs_${alert.studentId}_${Date.now()}`
+      )
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 120);
+      if (msgArr.some((m) => m.id === safeDocId) || pending.some((p) => p.docId === safeDocId)) {
+        continue;
+      }
 
-  // Credential-authenticated Portal User sends message
-  app.post('/api/portal/messages', async (req: Request, res: Response) => {
-    const session = verifyPortalToken(req);
-    if (!session || session.role === 'student') {
-      res.status(403).json({ error: 'Teacher or staff portal session required.' });
-      return;
-    }
-
-    const body = req.body as Record<string, unknown>;
-    const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
-    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 1500) : '';
-    const recipientType =
-      body.recipientType === 'teacher' ||
-      body.recipientType === 'staff' ||
-      body.recipientType === 'student' ||
-      body.recipientType === 'all_staff'
-        ? body.recipientType
-        : 'teacher';
-    const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim().slice(0, 128) : '';
-    const recipientName = typeof body.recipientName === 'string' ? body.recipientName.trim().slice(0, 160) : '';
-    const recipientPhone = typeof body.recipientPhone === 'string' ? body.recipientPhone.trim().slice(0, 40) : '';
-    const recipientUid = typeof body.recipientUid === 'string' ? body.recipientUid.trim().slice(0, 128) : '';
-    const sendWhatsapp = Boolean(body.sendWhatsapp);
-
-    if (!subject || !messageBody || !recipientId || !recipientName) {
-      res.status(400).json({ error: 'Recipient, subject, and message body are required.' });
-      return;
-    }
-
-    let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
-    if (sendWhatsapp && recipientPhone) {
-      const eff = getEffectiveIntegrations();
-      const digits = normalizeWhatsappDigits(recipientPhone);
-      if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits) {
+      const digits = alert.recipientPhone ? normalizeWhatsappDigits(alert.recipientPhone) : '';
+      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = alert.sendWhatsapp ? 'Pending' : 'None';
+      if (alert.sendWhatsapp && eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits) {
         try {
           const waResp = await fetch(
             `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
@@ -1432,7 +1431,7 @@ async function startServer(): Promise<void> {
                 messaging_product: 'whatsapp',
                 to: digits,
                 type: 'text',
-                text: { body: `[${subject}] ${messageBody} — ${session.displayName}` },
+                text: { body: msgText },
               }),
             }
           );
@@ -1441,42 +1440,386 @@ async function startServer(): Promise<void> {
           whatsappStatus = 'Failed';
         }
       }
+
+      const msgPayload: Record<string, unknown> = {
+        senderUid: session.uid,
+        senderName: session.displayName,
+        senderRole: session.role,
+        recipientType: 'teacher',
+        recipientId: String(alert.recipientId || 'head_teacher').slice(0, 128),
+        recipientUid: String(alert.recipientUid || '').slice(0, 128),
+        recipientName: String(alert.recipientName || 'Head Teacher').slice(0, 160),
+        recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
+        subject: String(alert.subject || 'ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)').slice(0, 160),
+        body: msgText,
+        sendWhatsapp: Boolean(alert.sendWhatsapp),
+        whatsappStatus,
+        read: false,
+      };
+      pending.push({
+        id: `pmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'message',
+        docId: safeDocId,
+        payload: msgPayload,
+        createdAt: new Date().toISOString(),
+      });
+      msgArr.unshift({ id: safeDocId, ...msgPayload, createdAt: new Date().toISOString() });
     }
 
-    const docId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const payload: Record<string, unknown> = {
-      senderUid: session.uid,
-      senderName: session.displayName,
-      senderRole: session.role,
-      recipientType,
-      recipientId,
-      recipientUid,
-      recipientName,
-      recipientPhone,
-      subject,
-      body: messageBody,
-      sendWhatsapp,
-      whatsappStatus,
-      read: false,
-    };
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, evaluations: evals, messages: msgArr });
+    res.json({ ok: true, count: items.length });
+  });
+
+  // Credential-authenticated Teacher confirms class attendance & triggers absent guardian alerts
+  app.post('/api/portal/teacher-attendance', async (req: Request, res: Response) => {
+    const session = verifyPortalToken(req);
+    if (!session || session.role !== 'teacher') {
+      res.status(403).json({ error: 'Teacher portal session required.' });
+      return;
+    }
+
+    const items = Array.isArray(req.body?.items)
+      ? (req.body.items as { docId: string; payload: Record<string, unknown> }[])
+      : [];
+    const absentAlerts = Array.isArray(req.body?.absentAlerts)
+      ? (req.body.absentAlerts as {
+          studentId: string;
+          recipientName: string;
+          recipientPhone?: string;
+          recipientUid?: string;
+          subject: string;
+          messageBn: string;
+          sendWhatsapp?: boolean;
+        }[])
+      : [];
+    const headAlerts = Array.isArray(req.body?.headAlerts)
+      ? (req.body.headAlerts as {
+          docId?: string;
+          studentId: string;
+          recipientId?: string;
+          recipientUid?: string;
+          recipientName: string;
+          recipientPhone?: string;
+          subject: string;
+          messageBn: string;
+          sendWhatsapp?: boolean;
+        }[])
+      : [];
+
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Attendance items required.' });
+      return;
+    }
 
     const pending = readPortalPending();
-    pending.push({
-      id: `pmsg_${Date.now()}`,
-      kind: 'message',
-      docId,
-      payload,
-      createdAt: new Date().toISOString(),
-    });
-    writePortalPending(pending);
-
     const snap = readPortalSnapshot();
+    const attArr = [...(snap.attendance || [])];
+    const msgArr = [...(snap.messages || [])];
+
+    for (const item of items.slice(0, 150)) {
+      const safeDocId = String(item.docId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      if (!safeDocId || !item.payload) continue;
+      const sanitizedPayload = {
+        ...item.payload,
+        recordedBy: session.uid,
+      };
+      pending.push({
+        id: `patt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        kind: 'attendance',
+        docId: safeDocId,
+        payload: sanitizedPayload,
+        createdAt: new Date().toISOString(),
+      });
+      const existingIdx = attArr.findIndex((a) => a.id === safeDocId);
+      const merged = { id: safeDocId, ...sanitizedPayload };
+      if (existingIdx >= 0) attArr[existingIdx] = merged;
+      else attArr.unshift(merged);
+    }
+
+    const eff = getEffectiveIntegrations();
+    let waSentCount = 0;
+    for (const alert of absentAlerts.slice(0, 150)) {
+      const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
+      if (!alert.studentId || !msgText) continue;
+      const digits = alert.recipientPhone ? normalizeWhatsappDigits(alert.recipientPhone) : '';
+      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = alert.sendWhatsapp ? 'Pending' : 'None';
+      if (alert.sendWhatsapp && eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits) {
+        try {
+          const waResp = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${eff.whatsappCloudToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                to: digits,
+                type: 'text',
+                text: { body: msgText },
+              }),
+            }
+          );
+          if (waResp.ok) {
+            whatsappStatus = 'Sent';
+            waSentCount += 1;
+          } else {
+            whatsappStatus = 'Failed';
+          }
+        } catch {
+          whatsappStatus = 'Failed';
+        }
+      }
+
+      const msgDocId = `msg_abs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const msgPayload: Record<string, unknown> = {
+        senderUid: session.uid,
+        senderName: session.displayName,
+        senderRole: session.role,
+        recipientType: 'student',
+        recipientId: String(alert.studentId).slice(0, 128),
+        recipientUid: String(alert.recipientUid || '').slice(0, 128),
+        recipientName: String(alert.recipientName || 'Student').slice(0, 160),
+        recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
+        subject: `${String(alert.subject || 'Class').slice(0, 80)} — অনুপস্থিতির বার্তা`,
+        body: msgText,
+        sendWhatsapp: Boolean(alert.sendWhatsapp),
+        whatsappStatus,
+        read: false,
+      };
+      pending.push({
+        id: `pmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'message',
+        docId: msgDocId,
+        payload: msgPayload,
+        createdAt: new Date().toISOString(),
+      });
+      msgArr.unshift({ id: msgDocId, ...msgPayload, createdAt: new Date().toISOString() });
+    }
+
+    for (const alert of headAlerts.slice(0, 150)) {
+      const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
+      if (!alert.studentId || !msgText) continue;
+      const safeDocId = String(
+        alert.docId || `msg_htabs_${alert.studentId}_${Date.now()}`
+      )
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 120);
+      if (msgArr.some((m) => m.id === safeDocId) || pending.some((p) => p.docId === safeDocId)) {
+        continue;
+      }
+
+      const digits = alert.recipientPhone ? normalizeWhatsappDigits(alert.recipientPhone) : '';
+      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = alert.sendWhatsapp ? 'Pending' : 'None';
+      if (alert.sendWhatsapp && eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits) {
+        try {
+          const waResp = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${eff.whatsappCloudToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                to: digits,
+                type: 'text',
+                text: { body: msgText },
+              }),
+            }
+          );
+          if (waResp.ok) {
+            whatsappStatus = 'Sent';
+            waSentCount += 1;
+          } else {
+            whatsappStatus = 'Failed';
+          }
+        } catch {
+          whatsappStatus = 'Failed';
+        }
+      }
+
+      const msgPayload: Record<string, unknown> = {
+        senderUid: session.uid,
+        senderName: session.displayName,
+        senderRole: session.role,
+        recipientType: 'teacher',
+        recipientId: String(alert.recipientId || 'head_teacher').slice(0, 128),
+        recipientUid: String(alert.recipientUid || '').slice(0, 128),
+        recipientName: String(alert.recipientName || 'Head Teacher').slice(0, 160),
+        recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
+        subject: String(alert.subject || 'ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)').slice(0, 160),
+        body: msgText,
+        sendWhatsapp: Boolean(alert.sendWhatsapp),
+        whatsappStatus,
+        read: false,
+      };
+      pending.push({
+        id: `pmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'message',
+        docId: safeDocId,
+        payload: msgPayload,
+        createdAt: new Date().toISOString(),
+      });
+      msgArr.unshift({ id: safeDocId, ...msgPayload, createdAt: new Date().toISOString() });
+    }
+
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, attendance: attArr, messages: msgArr });
+    res.json({ ok: true, count: items.length, absentCount: absentAlerts.length, headAlertCount: headAlerts.length, waSentCount });
+  });
+
+  // Credential-authenticated Portal User sends message (supports single or bulk class-student recipients)
+  app.post('/api/portal/messages', async (req: Request, res: Response) => {
+    const session = verifyPortalToken(req);
+    if (!session || session.role === 'student') {
+      res.status(403).json({ error: 'Teacher or staff portal session required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
+    const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 1500) : '';
+    const sendWhatsapp = Boolean(body.sendWhatsapp);
+
+    if (!subject || !messageBody) {
+      res.status(400).json({ error: 'Subject and message body are required.' });
+      return;
+    }
+
+    type TargetRecipient = {
+      recipientType: 'teacher' | 'staff' | 'student' | 'all_staff';
+      recipientId: string;
+      recipientUid: string;
+      recipientName: string;
+      recipientPhone: string;
+    };
+
+    const normalizeRecipientType = (raw: unknown): TargetRecipient['recipientType'] =>
+      raw === 'teacher' || raw === 'staff' || raw === 'student' || raw === 'all_staff' ? raw : 'teacher';
+
+    let targets: TargetRecipient[] = [];
+    if (Array.isArray(body.recipients) && body.recipients.length > 0) {
+      targets = (body.recipients as Record<string, unknown>[])
+        .slice(0, 150)
+        .map((r) => ({
+          recipientType: normalizeRecipientType(r.recipientType),
+          recipientId: typeof r.recipientId === 'string' ? r.recipientId.trim().slice(0, 128) : '',
+          recipientUid: typeof r.recipientUid === 'string' ? r.recipientUid.trim().slice(0, 128) : '',
+          recipientName: typeof r.recipientName === 'string' ? r.recipientName.trim().slice(0, 160) : '',
+          recipientPhone: typeof r.recipientPhone === 'string' ? r.recipientPhone.trim().slice(0, 40) : '',
+        }))
+        .filter((r) => r.recipientId && r.recipientName);
+    } else {
+      const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim().slice(0, 128) : '';
+      const recipientName = typeof body.recipientName === 'string' ? body.recipientName.trim().slice(0, 160) : '';
+      if (recipientId && recipientName) {
+        targets = [
+          {
+            recipientType: normalizeRecipientType(body.recipientType),
+            recipientId,
+            recipientUid: typeof body.recipientUid === 'string' ? body.recipientUid.trim().slice(0, 128) : '',
+            recipientName,
+            recipientPhone: typeof body.recipientPhone === 'string' ? body.recipientPhone.trim().slice(0, 40) : '',
+          },
+        ];
+      }
+    }
+
+    if (targets.length === 0) {
+      res.status(400).json({ error: 'At least one valid recipient is required.' });
+      return;
+    }
+
+    const eff = getEffectiveIntegrations();
+    const pending = readPortalPending();
+    const snap = readPortalSnapshot();
+    const newMsgs: Record<string, unknown>[] = [];
+    let lastWhatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
+
+    const directTplRaw =
+      (snap.settings?.whatsappTemplates as Record<string, string> | undefined)?.directMessageBn ||
+      '[{subject}] {body} — {sender}';
+    const schoolName = String(snap.settings?.nameBn || '');
+
+    for (const target of targets) {
+      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
+      if (sendWhatsapp && target.recipientPhone) {
+        const digits = normalizeWhatsappDigits(target.recipientPhone);
+        if (eff.whatsappCloudToken && eff.whatsappPhoneNumberId && digits) {
+          const waVars: Record<string, string> = {
+            subject,
+            body: messageBody,
+            sender: session.displayName,
+            recipient: target.recipientName,
+            school: schoolName,
+          };
+          const formattedWa = directTplRaw
+            .replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, tok: string) => waVars[tok] ?? '')
+            .replace(/\s{2,}/g, ' ')
+            .trim();
+          try {
+            const waResp = await fetch(
+              `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${eff.whatsappCloudToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  messaging_product: 'whatsapp',
+                  to: digits,
+                  type: 'text',
+                  text: { body: formattedWa || `[${subject}] ${messageBody} — ${session.displayName}` },
+                }),
+              }
+            );
+            whatsappStatus = waResp.ok ? 'Sent' : 'Failed';
+          } catch {
+            whatsappStatus = 'Failed';
+          }
+        }
+      }
+      lastWhatsappStatus = whatsappStatus;
+
+      const docId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const payload: Record<string, unknown> = {
+        senderUid: session.uid,
+        senderName: session.displayName,
+        senderRole: session.role,
+        recipientType: target.recipientType,
+        recipientId: target.recipientId,
+        recipientUid: target.recipientUid,
+        recipientName: target.recipientName,
+        recipientPhone: target.recipientPhone,
+        subject,
+        body: messageBody,
+        sendWhatsapp,
+        whatsappStatus,
+        read: false,
+      };
+
+      pending.push({
+        id: `pmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'message',
+        docId,
+        payload,
+        createdAt: new Date().toISOString(),
+      });
+      newMsgs.push({ id: docId, ...payload, createdAt: new Date().toISOString() });
+    }
+
+    writePortalPending(pending);
     writePortalSnapshot({
       ...snap,
-      messages: [{ id: docId, ...payload, createdAt: new Date().toISOString() }, ...(snap.messages || [])],
+      messages: [...newMsgs, ...(snap.messages || [])],
     });
 
-    res.json({ ok: true, id: docId, whatsappStatus });
+    res.json({ ok: true, count: newMsgs.length, whatsappStatus: lastWhatsappStatus });
   });
 
   // Library PDF Upload (Staff/Teacher/Admin only, magic-byte verified, path confined)
@@ -1502,8 +1845,63 @@ async function startServer(): Promise<void> {
       }
 
       const rawOriginal =
-        typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : 'book.pdf';
-      const sanitizedDisplay = path.basename(rawOriginal).replace(/[^\w.\-\s()]/g, '_').slice(0, 180) || 'book.pdf';
+        typeof req.headers['x-file-name'] === 'string'
+          ? decodeURIComponent(req.headers['x-file-name'])
+          : 'book.pdf';
+      const sanitizedDisplay =
+        path.basename(rawOriginal).replace(/[^\w.\-\s()]/g, '_').slice(0, 180) || 'book.pdf';
+
+      // Prefer uploading directly to Cloudinary if configured
+      const eff = getEffectiveIntegrations();
+      const cloudName = eff.cloudinaryCloudName || eff.viteCloudinaryCloudName;
+      if (
+        cloudName &&
+        ((eff.cloudinaryApiKey && eff.cloudinaryApiSecret) || eff.cloudinaryUploadPreset)
+      ) {
+        try {
+          const folder = 'school/library';
+          const fd = new FormData();
+          fd.append('file', new Blob([new Uint8Array(buf)], { type: 'application/pdf' }), sanitizedDisplay);
+          if (eff.cloudinaryApiKey && eff.cloudinaryApiSecret) {
+            const timestamp = Math.floor(Date.now() / 1000);
+            const paramsToSign = `folder=${folder}&timestamp=${timestamp}${eff.cloudinaryApiSecret}`;
+            const signature = crypto.createHash('sha1').update(paramsToSign).digest('hex');
+            fd.append('api_key', eff.cloudinaryApiKey);
+            fd.append('timestamp', String(timestamp));
+            fd.append('folder', folder);
+            fd.append('signature', signature);
+          } else if (eff.cloudinaryUploadPreset) {
+            fd.append('upload_preset', eff.cloudinaryUploadPreset);
+            fd.append('folder', folder);
+          }
+
+          const cldResp = await fetch(
+            `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/raw/upload`,
+            { method: 'POST', body: fd }
+          );
+          if (cldResp.ok) {
+            const cldJson = (await cldResp.json()) as {
+              secure_url?: string;
+              public_id?: string;
+              bytes?: number;
+            };
+            if (cldJson.secure_url) {
+              res.json({
+                ok: true,
+                pdfUrl: cldJson.secure_url,
+                publicId: cldJson.public_id || '',
+                fileName: sanitizedDisplay,
+                sizeBytes: cldJson.bytes || buf.length,
+                storage: 'cloudinary',
+              });
+              return;
+            }
+          }
+        } catch {
+          // Fall back to local server storage if Cloudinary upload fails
+        }
+      }
+
       const safeFileName = `lib_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.pdf`;
 
       fs.mkdirSync(LIBRARY_PDF_DIR, { recursive: true });
@@ -1519,6 +1917,7 @@ async function startServer(): Promise<void> {
         pdfUrl: `/api/library/pdf/${safeFileName}`,
         fileName: sanitizedDisplay,
         sizeBytes: buf.length,
+        storage: 'local',
       });
     }
   );
