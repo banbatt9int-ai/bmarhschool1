@@ -1113,17 +1113,39 @@ async function startServer(): Promise<void> {
     }
     const body = req.body as PortalSnapshot;
     const prev = readPortalSnapshot();
+    const pending = readPortalPending();
+    const nextAttendance = Array.isArray(body.attendance) ? [...body.attendance] : [...(prev.attendance || [])];
+    const nextEvaluations = Array.isArray(body.evaluations) ? [...body.evaluations] : [...(prev.evaluations || [])];
+    const nextMessages = Array.isArray(body.messages) ? [...body.messages] : [...(prev.messages || [])];
+
+    // Preserve un-flushed portal-pending items so admin sync never erases recent teacher/staff actions
+    for (const p of pending) {
+      const merged = { id: p.docId, ...p.payload, createdAt: p.createdAt };
+      if (p.kind === 'attendance') {
+        const idx = nextAttendance.findIndex((a) => a.id === p.docId);
+        if (idx >= 0) nextAttendance[idx] = merged;
+        else nextAttendance.unshift(merged);
+      } else if (p.kind === 'evaluation') {
+        const idx = nextEvaluations.findIndex((e) => e.id === p.docId);
+        if (idx >= 0) nextEvaluations[idx] = merged;
+        else nextEvaluations.unshift(merged);
+      } else if (p.kind === 'message') {
+        const idx = nextMessages.findIndex((m) => m.id === p.docId);
+        if (idx < 0) nextMessages.unshift(merged);
+      }
+    }
+
     writePortalSnapshot({
       settings: body.settings ?? prev.settings,
       notices: Array.isArray(body.notices) ? body.notices : prev.notices || [],
       students: Array.isArray(body.students) ? body.students : prev.students || [],
       teachers: Array.isArray(body.teachers) ? body.teachers : prev.teachers || [],
       qrTokens: Array.isArray(body.qrTokens) ? body.qrTokens : prev.qrTokens || [],
-      attendance: Array.isArray(body.attendance) ? body.attendance : prev.attendance || [],
-      evaluations: Array.isArray(body.evaluations) ? body.evaluations : prev.evaluations || [],
+      attendance: nextAttendance,
+      evaluations: nextEvaluations,
       examMarks: Array.isArray(body.examMarks) ? body.examMarks : prev.examMarks || [],
       fees: Array.isArray(body.fees) ? body.fees : prev.fees || [],
-      messages: Array.isArray(body.messages) ? body.messages : prev.messages || [],
+      messages: nextMessages,
       libraryBooks: Array.isArray(body.libraryBooks)
         ? body.libraryBooks
         : prev.libraryBooks || [],
@@ -1216,6 +1238,7 @@ async function startServer(): Promise<void> {
 
   // Portal Data endpoint (strictly ownership/role filtered by signed HMAC token)
   app.get('/api/portal/data', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const session = verifyPortalToken(req);
     if (!session) {
       res.status(401).json({ error: 'Invalid or expired portal session.' });
@@ -1302,7 +1325,7 @@ async function startServer(): Promise<void> {
             },
           ];
 
-    const activeStudents = ['teacher', 'staff'].includes(session.role) ? snap.students || [] : [];
+    const activeStudents = snap.students || [];
     const directoryTeachers = (snap.teachers || []).map((t) => ({
       id: t.id,
       teacherCode: t.teacherCode,
@@ -1330,11 +1353,8 @@ async function startServer(): Promise<void> {
       teachers: myTeacher,
       peerTeachers: directoryTeachers,
       qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid),
-      attendance:
-        session.role === 'teacher'
-          ? snap.attendance || []
-          : (snap.attendance || []).filter((a) => a.studentId === rid),
-      evaluations: session.role === 'teacher' ? snap.evaluations || [] : [],
+      attendance: snap.attendance || [],
+      evaluations: snap.evaluations || [],
       examMarks: [],
       fees: [],
       notices: allNotices,
@@ -1350,11 +1370,11 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Credential-authenticated Teacher submits daily evaluation
+  // Credential-authenticated Teacher or Staff submits daily evaluation
   app.post('/api/portal/teacher-eval', async (req: Request, res: Response) => {
     const session = verifyPortalToken(req);
-    if (!session || !['teacher', 'head_teacher', 'school_admin', 'super_admin'].includes(session.role)) {
-      res.status(403).json({ error: 'Teacher portal session required.' });
+    if (!session || session.role === 'student') {
+      res.status(403).json({ error: 'Teacher or staff portal session required.' });
       return;
     }
     const items = Array.isArray(req.body?.items) ? (req.body.items as { docId: string; payload: Record<string, unknown> }[]) : [];
@@ -1471,11 +1491,11 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, count: items.length });
   });
 
-  // Credential-authenticated Teacher confirms class attendance & triggers absent guardian alerts
+  // Credential-authenticated Teacher or Staff confirms class attendance & triggers absent guardian alerts
   app.post('/api/portal/teacher-attendance', async (req: Request, res: Response) => {
     const session = verifyPortalToken(req);
-    if (!session || !['teacher', 'head_teacher', 'school_admin', 'super_admin'].includes(session.role)) {
-      res.status(403).json({ error: 'Teacher portal session required.' });
+    if (!session || session.role === 'student') {
+      res.status(403).json({ error: 'Teacher or staff portal session required.' });
       return;
     }
 
@@ -1746,6 +1766,7 @@ async function startServer(): Promise<void> {
       '[{subject}] {body} — {sender}';
     const schoolName = String(snap.settings?.nameBn || '');
 
+    let waSentCount = 0;
     for (let idx = 0; idx < targets.length; idx += 1) {
       const target = targets[idx];
       let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp && target.recipientPhone ? 'Pending' : 'None';
@@ -1780,7 +1801,12 @@ async function startServer(): Promise<void> {
                 }),
               }
             );
-            whatsappStatus = waResp.ok ? 'Sent' : 'Failed';
+            if (waResp.ok) {
+              whatsappStatus = 'Sent';
+              waSentCount += 1;
+            } else {
+              whatsappStatus = 'Failed';
+            }
           } catch {
             whatsappStatus = 'Failed';
           }
@@ -1806,7 +1832,7 @@ async function startServer(): Promise<void> {
       };
 
       pending.push({
-        id: `pmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: `pmsg_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
         kind: 'message',
         docId,
         payload,
@@ -1821,7 +1847,7 @@ async function startServer(): Promise<void> {
       messages: [...newMsgs, ...(snap.messages || [])],
     });
 
-    res.json({ ok: true, count: newMsgs.length, whatsappStatus: lastWhatsappStatus });
+    res.json({ ok: true, count: newMsgs.length, waSentCount, whatsappStatus: lastWhatsappStatus });
   });
 
   // Library PDF Upload (Staff/Teacher/Admin only, magic-byte verified, path confined)
@@ -1949,6 +1975,10 @@ async function startServer(): Promise<void> {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
     res.sendFile(targetPath);
+  });
+
+  app.all('/api/*', (req: Request, res: Response) => {
+    res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
   });
 
   if (process.env.NODE_ENV !== 'production') {

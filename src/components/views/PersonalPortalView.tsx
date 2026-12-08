@@ -53,7 +53,7 @@ interface PersonalPortalViewProps {
   isOffline?: boolean;
   onPendingChanged?: () => void;
   onStartDailyEval?: (subject?: string, classSection?: string, date?: string) => void;
-  onPortalMessageSent?: () => void;
+  onPortalMessageSent?: () => void | Promise<void>;
 }
 
 const DEFAULT_CLASSES = ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
@@ -106,8 +106,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   const [msgError, setMsgError] = useState<string | null>(null);
 
   const isStaffOrTeacher = !['student', 'parent'].includes(user.role);
-  const canConfirmAttendance =
-    isStaffOrTeacher && ['teacher', 'head_teacher', 'super_admin', 'school_admin'].includes(user.role);
+  const canConfirmAttendance = isStaffOrTeacher;
 
   const primaryStudent = !isStaffOrTeacher
     ? myStudents.find((s) => s.id === user.linkedStudentId) || myStudents[0]
@@ -434,7 +433,10 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         const absentAlerts = attSendAbsentAlert
           ? absentStudents.map((stu) => ({
               studentId: stu.id,
-              recipientName: (lang === 'bn' ? stu.nameBn : stu.nameEn || 'Student').slice(0, 160),
+              recipientName:
+                ((lang === 'bn' ? stu.nameBn || stu.nameEn : stu.nameEn || stu.nameBn) || stu.studentCode || 'Student')
+                  .trim()
+                  .slice(0, 160) || 'Student',
               recipientPhone: (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40),
               recipientUid: (stu.ownerUid || stu.parentUid || '').slice(0, 128),
               subject: cleanSubject,
@@ -478,7 +480,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
           throw new Error(errJson.error || `Server error (${resp.status})`);
         }
-        onPortalMessageSent?.();
+        await onPortalMessageSent?.();
       } else if (isOffline || !navigator.onLine) {
         for (const stu of attClassStudents) {
           const isPresent = attChecked[stu.id] !== false;
@@ -869,7 +871,23 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
             const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
             throw new Error(errJson.error || `Server error (${resp.status})`);
           }
-          onPortalMessageSent?.();
+          const respJson = (await resp.json().catch(() => ({}))) as {
+            count?: number;
+            waSentCount?: number;
+          };
+          await onPortalMessageSent?.();
+          setMsgSubject('');
+          setMsgBody('');
+          setMsgFeedback(
+            lang === 'bn'
+              ? `${msgStudentClass} শ্রেণির সকল শিক্ষার্থীকে (${respJson.count || recipients.length} জন) বার্তা পাঠানো হয়েছে${
+                  msgSendWa && respJson.waSentCount
+                    ? ` (WhatsApp পাঠানো হয়েছে ${respJson.waSentCount}টি)`
+                    : '।'
+                }`
+              : `Message sent to all ${respJson.count || recipients.length} students of ${msgStudentClass}.`
+          );
+          return;
         } else {
           if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
             throw new Error(
@@ -1077,7 +1095,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
           throw new Error(errJson.error || `Server error (${resp.status})`);
         }
-        onPortalMessageSent?.();
+        await onPortalMessageSent?.();
       } else {
         if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
           throw new Error(

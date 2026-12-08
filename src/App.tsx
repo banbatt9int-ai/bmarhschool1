@@ -834,24 +834,58 @@ function SchoolAppContent() {
           const batch = writeBatch(db);
           const now = serverTimestamp();
           if (item.kind === 'evaluation') {
-            batch.set(doc(db, 'daily_evaluations', item.docId), {
-              ...item.payload,
-              teacherUid: firebaseUser.uid,
-              createdAt: now,
-              updatedAt: now,
-            });
+            const evalRef = doc(db, 'daily_evaluations', item.docId);
+            const existingSnap = await getDoc(evalRef).catch(() => null);
+            if (existingSnap && existingSnap.exists()) {
+              batch.update(evalRef, {
+                homeworkStatus: item.payload.homeworkStatus,
+                classworkStatus: item.payload.classworkStatus,
+                participation: item.payload.participation,
+                behavior: item.payload.behavior,
+                comment: String(item.payload.comment || '').slice(0, 400),
+                operationId: String(item.payload.operationId || item.docId).slice(0, 128),
+                updatedAt: now,
+              });
+            } else {
+              batch.set(evalRef, {
+                ...item.payload,
+                teacherUid: firebaseUser.uid,
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
           } else if (item.kind === 'message') {
             batch.set(doc(db, 'messages', item.docId), {
               ...item.payload,
               senderUid: firebaseUser.uid,
+              senderName: String(item.payload.senderName || userAccount.displayName || 'Teacher').slice(0, 160) || 'Teacher',
+              senderRole: String(item.payload.senderRole || userAccount.role || 'teacher').slice(0, 60) || 'teacher',
+              recipientName: String(item.payload.recipientName || 'Recipient').slice(0, 160) || 'Recipient',
+              recipientPhone: String(item.payload.recipientPhone || '').slice(0, 40),
               createdAt: now,
             });
           } else if (item.kind === 'attendance') {
-            batch.set(doc(db, 'attendance_events', item.docId), {
-              ...item.payload,
-              recordedBy: firebaseUser.uid,
-              createdAt: now,
-            });
+            const attRef = doc(db, 'attendance_events', item.docId);
+            const existingSnap = await getDoc(attRef).catch(() => null);
+            if (existingSnap && existingSnap.exists()) {
+              batch.update(attRef, {
+                eventType: item.payload.eventType,
+                timeLabel: String(item.payload.timeLabel || '').slice(0, 20),
+                subject: String(item.payload.subject || '').slice(0, 100),
+                deviceId: String(item.payload.deviceId || 'profile_attendance').slice(0, 128),
+                deviceName: String(item.payload.deviceName || 'Class Attendance').slice(0, 120),
+                operationId: String(item.payload.operationId || item.docId).slice(0, 128),
+                isLate: Boolean(item.payload.isLate),
+                isEarlyExit: Boolean(item.payload.isEarlyExit),
+                recordedBy: firebaseUser.uid,
+              });
+            } else {
+              batch.set(attRef, {
+                ...item.payload,
+                recordedBy: firebaseUser.uid,
+                createdAt: now,
+              });
+            }
           }
           await batch.commit();
           ackIds.push(item.id);
@@ -880,6 +914,7 @@ function SchoolAppContent() {
 
   const fetchPortalData = useCallback(async (token: string) => {
     const resp = await fetch('/api/portal/data', {
+      cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) return;
@@ -1142,9 +1177,9 @@ function SchoolAppContent() {
           initialDate={evalContext.date}
           fromProfile={evalContext.fromProfile}
           portalToken={portalSession?.token || null}
-          onPortalEvalSuccess={() => {
-            if (portalSession) void fetchPortalData(portalSession.token);
-          }}
+          onPortalEvalSuccess={() =>
+            portalSession ? fetchPortalData(portalSession.token) : Promise.resolve()
+          }
         />
       )}
 
@@ -1246,9 +1281,9 @@ function SchoolAppContent() {
           onStartDailyEval={(subject, classSection, date) =>
             handleStartDailyEval(subject, classSection, date, true)
           }
-          onPortalMessageSent={() => {
-            if (portalSession) void fetchPortalData(portalSession.token);
-          }}
+          onPortalMessageSent={() =>
+            portalSession ? fetchPortalData(portalSession.token) : Promise.resolve()
+          }
         />
       )}
     </WorkspaceShell>

@@ -34,7 +34,7 @@ interface DailyEvaluationViewProps {
   initialDate?: string;
   fromProfile?: boolean;
   portalToken?: string | null;
-  onPortalEvalSuccess?: () => void;
+  onPortalEvalSuccess?: () => void | Promise<void>;
 }
 
 interface DraftRow {
@@ -354,9 +354,12 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           },
           body: JSON.stringify({ items, headAlerts }),
         });
-        if (!resp.ok) throw new Error('Failed to submit evaluation');
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `Server error (${resp.status})`);
+        }
         clearCommentDrafts();
-        onPortalEvalSuccess?.();
+        await onPortalEvalSuccess?.();
         setFeedback(
           lang === 'bn'
             ? `${presentStudents.length} জন উপস্থিত শিক্ষার্থীর দৈনিক মূল্যায়ন সংরক্ষিত হয়েছে${headAlerts.length > 0 ? ' এবং প্রধান শিক্ষককে এলার্ট পাঠানো হয়েছে।' : '।'}`
