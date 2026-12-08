@@ -1257,7 +1257,58 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     await writePortalSnapshot(env, { ...snap, evaluations: evals });
     return jsonResponse({ ok: true, count: items.length });
   }
+// 12b. Portal Teacher Attendance
+if (method === 'POST' && route === '/portal/teacher-attendance') {
+  const session = await verifyPortalToken(request, env);
+  if (!session || (session.role !== 'teacher' && session.role !== 'staff')) {
+    return jsonResponse({ error: 'Teacher or staff portal session required.' }, 403);
+  }
+  if (!env.SCHOOL_KV) return kvMissingResponse();
 
+  const body = await parseJsonBody(request);
+  const items = Array.isArray(body.items)
+    ? (body.items as { docId?: string; id?: string; payload?: Record<string, unknown> }[])
+    : [];
+
+  if (items.length === 0) {
+    return jsonResponse({ error: 'Attendance items required.' }, 400);
+  }
+
+  const snap = await readPortalSnapshot(env);
+  const attendanceList = [...(snap.attendance || [])];
+  let savedCount = 0;
+
+  for (const item of items.slice(0, 150)) {
+    const rawId = String(item.docId || item.id || '').trim();
+    const safeId =
+      rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) ||
+      `tatt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const payloadObj = item.payload && typeof item.payload === 'object' ? item.payload : (item as Record<string, unknown>);
+    const record: Record<string, unknown> = {
+      ...payloadObj,
+      id: safeId,
+      recordedByUid: session.uid,
+      recordedByName: session.displayName,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const existingIdx = attendanceList.findIndex((a) => a.id === safeId);
+    if (existingIdx >= 0) {
+      attendanceList[existingIdx] = record;
+    } else {
+      attendanceList.unshift(record);
+    }
+    savedCount += 1;
+  }
+
+  await writePortalSnapshot(env, {
+    ...snap,
+    attendance: attendanceList,
+  });
+
+  return jsonResponse({ ok: true, count: savedCount });
+}
   // 13. Portal Messages
   if (method === 'POST' && route === '/portal/messages') {
     const session = await verifyPortalToken(request, env);
