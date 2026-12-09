@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Save, AlertTriangle, Ban } from 'lucide-react';
+import { CheckCircle2, CheckSquare, Clock, Save, AlertTriangle, Ban } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
@@ -7,6 +7,7 @@ import { pickValidPhone } from '../../lib/phone';
 import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
+import { ClassAttendanceConfirmationPanel } from '../ClassAttendanceConfirmationPanel';
 import type {
   AttendanceEvent,
   DailyEvaluation,
@@ -85,6 +86,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   const t = useT(lang);
   const perms = permissions || resolveUserPermissions(user, settings);
   const canEvaluate = hasPermission(perms, 'daily_evaluation');
+  const canConfirmAttendance = hasPermission(perms, 'confirm_attendance');
   const classOptions = useMemo(() => {
     const set = new Set<string>(DEFAULT_CLASSES);
     students.forEach((s) => {
@@ -98,6 +100,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   const [subject, setSubject] = useState(initialSubject || 'বাংলা');
   const [customSubjectMode, setCustomSubjectMode] = useState(false);
   const [date, setDate] = useState(initialDate || new Date().toISOString().slice(0, 10));
+  const [attOpen, setAttOpen] = useState(false);
   const [sendImmediateAlert, setSendImmediateAlert] = useState(true);
   const [drafts, setDrafts] = useState<Record<string, DraftRow>>({});
   const [saving, setSaving] = useState(false);
@@ -137,7 +140,10 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     const secs = Array.from(
       new Set(
         students
-          .filter((s) => s.status === 'Active' && s.className === selectedClass)
+          .filter(
+            (s) =>
+              s.status === 'Active' && s.className.toLowerCase() === selectedClass.toLowerCase()
+          )
           .map((s) => s.section)
           .filter(Boolean)
       )
@@ -150,7 +156,9 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     const secs = Array.from(
       new Set(
         students
-          .filter((s) => s.status === 'Active' && s.className === nextClass)
+          .filter(
+            (s) => s.status === 'Active' && s.className.toLowerCase() === nextClass.toLowerCase()
+          )
           .map((s) => s.section)
           .filter(Boolean)
       )
@@ -166,7 +174,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         .filter(
           (s) =>
             s.status === 'Active' &&
-            s.className === selectedClass &&
+            s.className.toLowerCase() === selectedClass.toLowerCase() &&
             s.section.toLowerCase() === selectedSection.toLowerCase()
         )
         .sort((a, b) => {
@@ -705,15 +713,31 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={!canEvaluate || saving || classStudents.length === 0}
-          onClick={handleBulkSave}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
-        >
-          <Save className="w-4 h-4" />
-          {saving ? '...' : t('saveEvaluations')}
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {canConfirmAttendance && (
+            <button
+              type="button"
+              onClick={() => setAttOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap border ${
+                attOpen
+                  ? 'bg-amber-700 text-white border-amber-700 hover:bg-amber-800'
+                  : 'bg-white dark:bg-slate-900 text-emerald-900 dark:text-emerald-300 border-emerald-700 hover:bg-emerald-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <CheckSquare className="w-4 h-4" />
+              {lang === 'bn' ? 'উপস্থিতি নিশ্চিত করোন' : 'Confirm Attendance'}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!canEvaluate || saving || classStudents.length === 0}
+            onClick={handleBulkSave}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Save className="w-4 h-4" />
+            {saving ? '...' : t('saveEvaluations')}
+          </button>
+        </div>
       </div>
 
       {/* Selector Bar */}
@@ -812,6 +836,33 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           />
         </div>
       </div>
+
+      {canConfirmAttendance && attOpen && (
+        <ClassAttendanceConfirmationPanel
+          lang={lang}
+          user={user}
+          settings={settings}
+          students={students}
+          teachers={teachers}
+          attendance={attendance}
+          evaluations={evaluations}
+          examMarks={examMarks}
+          portalToken={portalToken}
+          isOffline={isOffline}
+          onPendingChanged={onPendingChanged}
+          onSaved={onPortalEvalSuccess}
+          onClose={() => setAttOpen(false)}
+          controlledClass={selectedClass}
+          controlledSection={selectedSection}
+          controlledSubject={subject}
+          controlledDate={date}
+          onControlledClassChange={handleClassChange}
+          onControlledSectionChange={setSelectedSection}
+          onControlledSubjectChange={setSubject}
+          onControlledDateChange={setDate}
+          hideSelectors
+        />
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
