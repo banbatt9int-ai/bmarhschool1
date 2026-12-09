@@ -11,11 +11,18 @@ import {
   Users,
   User,
   AlertTriangle,
+  ShieldCheck,
 } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
+import {
+  ALL_PERMISSION_META,
+  formatRoleLabel,
+  hasPermission,
+  resolveUserPermissions,
+} from '../../lib/permissions';
 import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
@@ -26,6 +33,7 @@ import type {
   ExamMark,
   Language,
   Notice,
+  PermissionKey,
   QrToken,
   SchoolMessage,
   SchoolSettings,
@@ -38,6 +46,7 @@ import type {
 interface PersonalPortalViewProps {
   lang: Language;
   user: UserAccount;
+  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   myStudents: StudentPrivateRecord[];
   myTeachers: TeacherPrivateRecord[];
@@ -73,6 +82,7 @@ function toSubjectKey(subject: string): string {
 export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   lang,
   user,
+  permissions,
   settings,
   myStudents,
   myTeachers,
@@ -91,6 +101,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   onPortalMessageSent,
 }) => {
   const t = useT(lang);
+  const perms = permissions || resolveUserPermissions(user, settings);
   const [qrDataUrl, setQrDataUrl] = useState('');
 
   // Messaging state
@@ -105,8 +116,30 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   const [msgFeedback, setMsgFeedback] = useState<string | null>(null);
   const [msgError, setMsgError] = useState<string | null>(null);
 
-  const isStaffOrTeacher = !['student', 'parent'].includes(user.role);
-  const canConfirmAttendance = isStaffOrTeacher;
+  const isStaffOrTeacher = !['student', 'parent', 'scanner_device'].includes(user.role);
+  const canConfirmAttendance = hasPermission(perms, 'confirm_attendance');
+  const canDailyEval = hasPermission(perms, 'daily_evaluation');
+  const canMessageGuardians =
+    hasPermission(perms, 'guardian_communication') || hasPermission(perms, 'manage_students');
+  const canMessageStaff =
+    canMessageGuardians ||
+    hasPermission(perms, 'manage_teachers') ||
+    canConfirmAttendance;
+
+  useEffect(() => {
+    if (!canMessageGuardians && msgTargetMode !== 'staff') {
+      setMsgTargetMode('staff');
+    }
+  }, [canMessageGuardians, msgTargetMode]);
+
+  const grantedPermissions = useMemo(
+    () => ALL_PERMISSION_META.filter((m) => perms.has(m.key)),
+    [perms]
+  );
+  const restrictedPermissions = useMemo(
+    () => ALL_PERMISSION_META.filter((m) => !perms.has(m.key)),
+    [perms]
+  );
 
   const primaryStudent = !isStaffOrTeacher
     ? myStudents.find((s) => s.id === user.linkedStudentId) || myStudents[0]
@@ -1023,7 +1056,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
       }
 
       // Single student or staff/all_staff message
-      let recipientType: 'teacher' | 'staff' | 'student' | 'all_staff' = 'teacher';
+      let recipientType: SchoolMessage['recipientType'] = 'teacher';
       let recipientId = '';
       let recipientUid = '';
       let recipientName = '';
@@ -1192,20 +1225,24 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           <h1 className="text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
             {isStaffOrTeacher
               ? lang === 'bn'
-                ? 'শিক্ষক ও কর্মচারী প্রোফাইল'
-                : 'Faculty & Staff Profile'
-              : lang === 'bn'
-                ? 'ব্যক্তিগত শিক্ষার্থী পোর্টাল'
-                : 'Personal Academic Portal'}
+                ? `${formatRoleLabel(user.role, 'bn')} প্রোফাইল ও কর্মক্ষেত্র`
+                : `${formatRoleLabel(user.role, 'en')} Profile`
+              : user.role === 'parent'
+                ? lang === 'bn'
+                  ? 'অভিভাবক ও শিক্ষার্থীর পোর্টাল'
+                  : 'Parent & Student Portal'
+                : lang === 'bn'
+                  ? 'ব্যক্তিগত শিক্ষার্থী পোর্টাল'
+                  : 'Personal Academic Portal'}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            {user.displayName} ({user.role})
+            {user.displayName} ({formatRoleLabel(user.role, lang)})
           </p>
         </div>
 
-        {canConfirmAttendance && (
+        {(canConfirmAttendance || (canDailyEval && onStartDailyEval)) && (
           <div className="flex flex-wrap items-center gap-2.5">
-            {onStartDailyEval && (
+            {canDailyEval && onStartDailyEval && (
               <button
                 type="button"
                 onClick={() =>
@@ -1220,21 +1257,23 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 {lang === 'bn' ? 'প্রোফাইল থেকে দৈনিক মূল্যায়ন শুরু করুন' : 'Start Daily Evaluation from Profile'}
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setAttOpen((prev) => !prev);
-                setAttFeedback(null);
-              }}
-              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap border ${
-                attOpen
-                  ? 'bg-amber-700 text-white border-amber-700 hover:bg-amber-800'
-                  : 'bg-white dark:bg-slate-900 text-emerald-900 dark:text-emerald-300 border-emerald-700 hover:bg-emerald-50 dark:hover:bg-slate-800'
-              }`}
-            >
-              <CheckSquare className="w-4 h-4" />
-              {lang === 'bn' ? 'উপস্থিতি নিশ্চিত করোন' : 'Confirm Attendance'}
-            </button>
+            {canConfirmAttendance && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAttOpen((prev) => !prev);
+                  setAttFeedback(null);
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap border ${
+                  attOpen
+                    ? 'bg-amber-700 text-white border-amber-700 hover:bg-amber-800'
+                    : 'bg-white dark:bg-slate-900 text-emerald-900 dark:text-emerald-300 border-emerald-700 hover:bg-emerald-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <CheckSquare className="w-4 h-4" />
+                {lang === 'bn' ? 'উপস্থিতি নিশ্চিত করোন' : 'Confirm Attendance'}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1751,9 +1790,9 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
         </div>
       )}
 
-      {/* Messaging Section (Inbox + Send Message for Staff/Teachers) */}
+      {/* Messaging Section (Inbox + Send Message for Permitted Roles) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 no-print">
-        <div className={`${isStaffOrTeacher ? 'lg:col-span-6' : 'lg:col-span-12'} p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs`}>
+        <div className={`${canMessageStaff ? 'lg:col-span-6' : 'lg:col-span-12'} p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs`}>
           <h3 className="text-sm font-semibold flex items-center gap-2">
             <Mail className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
             <span>{t('messages')}</span>
@@ -1778,17 +1817,17 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           </div>
         </div>
 
-        {isStaffOrTeacher && (
+        {canMessageStaff && (
           <form
             onSubmit={handleSendPortalMessage}
             className="lg:col-span-6 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
           >
             <h3 className="text-sm font-semibold">
-              {lang === 'bn' ? 'নতুন বার্তা পাঠান (শিক্ষক ও কর্মচারী)' : 'Send Message'}
+              {lang === 'bn' ? 'নতুন বার্তা পাঠান' : 'Send Message'}
             </h3>
 
             {/* Recipient Category Toggle */}
-            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+            <div className={`grid ${canMessageGuardians ? 'grid-cols-3' : 'grid-cols-1'} gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800`}>
               <button
                 type="button"
                 onClick={() => {
@@ -1805,39 +1844,43 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 <UserCheck className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{lang === 'bn' ? 'শিক্ষক/কর্মচারী' : 'Staff'}</span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMsgTargetMode('student');
-                  setMsgStudentId('');
-                  setMsgFeedback(null);
-                  setMsgError(null);
-                }}
-                className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1 ${
-                  msgTargetMode === 'student'
-                    ? 'bg-emerald-900 text-white'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <User className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{lang === 'bn' ? 'নির্দিষ্ট শিক্ষার্থী' : 'Student'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMsgTargetMode('class_students');
-                  setMsgFeedback(null);
-                  setMsgError(null);
-                }}
-                className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1 ${
-                  msgTargetMode === 'class_students'
-                    ? 'bg-emerald-900 text-white'
-                    : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <Users className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{lang === 'bn' ? 'শ্রেণির সকল' : 'Whole Class'}</span>
-              </button>
+              {canMessageGuardians && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMsgTargetMode('student');
+                      setMsgStudentId('');
+                      setMsgFeedback(null);
+                      setMsgError(null);
+                    }}
+                    className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1 ${
+                      msgTargetMode === 'student'
+                        ? 'bg-emerald-900 text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <User className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{lang === 'bn' ? 'নির্দিষ্ট শিক্ষার্থী' : 'Student'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMsgTargetMode('class_students');
+                      setMsgFeedback(null);
+                      setMsgError(null);
+                    }}
+                    className={`py-1.5 px-2 rounded-md font-medium flex items-center justify-center gap-1 ${
+                      msgTargetMode === 'class_students'
+                        ? 'bg-emerald-900 text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{lang === 'bn' ? 'শ্রেণির সকল' : 'Whole Class'}</span>
+                  </button>
+                </>
+              )}
             </div>
 
             {msgTargetMode === 'staff' && (
@@ -1968,6 +2011,62 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
             )}
           </form>
         )}
+      </div>
+
+      {/* Active Permissions & Restrictions Summary */}
+      <div className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs no-print-during-cr80">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold flex items-center gap-2 text-slate-900 dark:text-white">
+            <ShieldCheck className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
+            <span>
+              {lang === 'bn'
+                ? 'সক্রিয় অনুমতি ও সীমাবদ্ধতা (Permissions & Restrictions)'
+                : 'Active Permissions & Restrictions'}
+            </span>
+          </h3>
+          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+            {formatRoleLabel(user.role, lang)} · {grantedPermissions.length}/{ALL_PERMISSION_META.length}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="space-y-1.5">
+            <p className="font-semibold text-emerald-800 dark:text-emerald-300">
+              {lang === 'bn' ? 'অনুমোদিত কাজ (Allowed):' : 'Allowed Actions:'}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {grantedPermissions.map((p) => (
+                <span
+                  key={p.key}
+                  className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300"
+                >
+                  {lang === 'bn' ? p.labelBn : p.labelEn}
+                </span>
+              ))}
+            </div>
+          </div>
+          {restrictedPermissions.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="font-semibold text-rose-700 dark:text-rose-400">
+                {lang === 'bn' ? 'সীমাবদ্ধ কাজ (Restricted):' : 'Restricted:'}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {restrictedPermissions.slice(0, 10).map((p) => (
+                  <span
+                    key={p.key}
+                    className="px-2 py-0.5 rounded-md bg-rose-50/70 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300"
+                  >
+                    {lang === 'bn' ? p.labelBn : p.labelEn}
+                  </span>
+                ))}
+                {restrictedPermissions.length > 10 && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-500">
+                    +{restrictedPermissions.length - 10} {lang === 'bn' ? 'আরও' : 'more'}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Notices */}

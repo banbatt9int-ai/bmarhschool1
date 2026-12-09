@@ -6,6 +6,13 @@ import { promisify } from 'node:util';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
+import {
+  formatRoleLabel,
+  normalizePortalRole,
+  resolveUserPermissions,
+  sanitizePermissionList,
+} from './src/lib/permissions.ts';
+import type { PermissionKey, SchoolSettings, UserRole } from './src/types/school.ts';
 
 dotenv.config();
 
@@ -31,6 +38,25 @@ const STAFF_ROLES = new Set([
   'teacher',
   'accountant',
   'receptionist',
+]);
+
+type CredentialRole =
+  | 'student'
+  | 'teacher'
+  | 'accountant'
+  | 'receptionist'
+  | 'parent'
+  | 'scanner_device'
+  | 'staff';
+
+const VALID_CREDENTIAL_ROLES = new Set<CredentialRole>([
+  'student',
+  'teacher',
+  'accountant',
+  'receptionist',
+  'parent',
+  'scanner_device',
+  'staff',
 ]);
 
 const ALLOWED_CLOUDINARY_FOLDERS = new Set([
@@ -225,9 +251,10 @@ async function verifySuperAdmin(req: Request): Promise<{
   email: string;
 } | null> {
   const authUser = await verifyAuthenticatedUser(req);
-  if (!authUser || !authUser.emailVerified) return null;
+  if (!authUser) return null;
 
   if (authUser.email === BOOTSTRAP_ADMIN_EMAIL) {
+    if (!authUser.emailVerified) return null;
     return { uid: authUser.uid, email: authUser.email };
   }
 
@@ -259,9 +286,10 @@ async function verifyStaffOrAdmin(req: Request): Promise<{
   role: string;
 } | null> {
   const authUser = await verifyAuthenticatedUser(req);
-  if (!authUser || !authUser.emailVerified) return null;
+  if (!authUser) return null;
 
   if (authUser.email === BOOTSTRAP_ADMIN_EMAIL) {
+    if (!authUser.emailVerified) return null;
     return { uid: authUser.uid, email: authUser.email, role: 'super_admin' };
   }
 
@@ -290,12 +318,16 @@ async function verifyStaffOrAdmin(req: Request): Promise<{
 
 interface PortalCredentialRecord {
   userId: string;
-  role: 'student' | 'teacher' | 'staff';
+  email?: string;
+  role: CredentialRole;
   recordId: string;
+  linkedStudentId?: string;
   displayName: string;
   className?: string;
   section?: string;
   subject?: string;
+  customPermissions?: PermissionKey[];
+  customRestrictions?: PermissionKey[];
   salt: string;
   passwordHash: string;
   updatedAt: string;
@@ -305,8 +337,9 @@ interface PortalCredentialRecord {
 interface PortalSessionPayload {
   uid: string;
   userId: string;
-  role: 'student' | 'teacher' | 'staff';
+  role: CredentialRole;
   recordId: string;
+  linkedStudentId?: string;
   displayName: string;
   className?: string;
   section?: string;
@@ -320,10 +353,12 @@ interface PortalSnapshot {
   students?: Record<string, unknown>[];
   teachers?: Record<string, unknown>[];
   qrTokens?: Record<string, unknown>[];
+  scanners?: Record<string, unknown>[];
   attendance?: Record<string, unknown>[];
   evaluations?: Record<string, unknown>[];
   examMarks?: Record<string, unknown>[];
   fees?: Record<string, unknown>[];
+  ledger?: Record<string, unknown>[];
   messages?: Record<string, unknown>[];
   libraryBooks?: Record<string, unknown>[];
   syncedAt?: string;
@@ -331,7 +366,20 @@ interface PortalSnapshot {
 
 interface PendingPortalWrite {
   id: string;
-  kind: 'evaluation' | 'message' | 'attendance';
+  kind:
+    | 'evaluation'
+    | 'message'
+    | 'attendance'
+    | 'exam_mark'
+    | 'student'
+    | 'student_public'
+    | 'teacher'
+    | 'teacher_public'
+    | 'qr_token'
+    | 'fee'
+    | 'ledger'
+    | 'scanner_device'
+    | 'notification';
   docId: string;
   payload: Record<string, unknown>;
   createdAt: string;
@@ -504,6 +552,25 @@ function verifyPortalToken(req: Request): PortalSessionPayload | null {
   }
 }
 
+interface ResolvedActor {
+  source: 'firebase' | 'portal';
+  uid: string;
+  email: string;
+  role: UserRole;
+  displayName: string;
+  recordId?: string;
+  linkedStudentId?: string;
+  permissions: Set<PermissionKey>;
+  session?: PortalSessionPayload;
+  liveCred?: PortalCredentialRecord;
+}
+
+function sanitizeDocId(raw: unknown, prefix = 'doc'): string {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  if (cleaned) return cleaned;
+  return `${prefix}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
 function readPortalSnapshot(): PortalSnapshot {
   if (cachedPortalSnapshot) return cachedPortalSnapshot;
   try {
@@ -544,6 +611,139 @@ function readPortalPending(): PendingPortalWrite[] {
 function writePortalPending(items: PendingPortalWrite[]): void {
   cachedPortalPending = items;
   atomicWriteFileSync(PORTAL_PENDING_FILE, JSON.stringify(items), 0o600);
+}
+
+function upsertPendingWrite(
+  pending: PendingPortalWrite[],
+  kind: PendingPortalWrite['kind'],
+  docId: string,
+  payload: Record<string, unknown>
+): void {
+  const existingIdx = pending.findIndex((p) => p.kind === kind && p.docId === docId);
+  const entry: PendingPortalWrite = {
+    id: `p_${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    kind,
+    docId,
+    payload,
+    createdAt: new Date().toISOString(),
+  };
+  if (existingIdx >= 0) {
+    pending[existingIdx] = entry;
+  } else {
+    pending.push(entry);
+  }
+}
+
+function upsertSnapshotItem(
+  arr: Record<string, unknown>[],
+  docId: string,
+  item: Record<string, unknown>,
+  prepend = true
+): Record<string, unknown>[] {
+  const copy = [...arr];
+  const idx = copy.findIndex((x) => x.id === docId);
+  if (idx >= 0) copy[idx] = { ...copy[idx], ...item, id: docId };
+  else if (prepend) copy.unshift({ ...item, id: docId });
+  else copy.push({ ...item, id: docId });
+  return copy;
+}
+
+async function resolveActor(req: Request): Promise<ResolvedActor | null> {
+  const snap = readPortalSnapshot();
+  const settings = (snap.settings || null) as Partial<SchoolSettings> | null;
+
+  const portalSession = verifyPortalToken(req);
+  if (portalSession) {
+    const creds = readPortalCredentials();
+    const liveCred = creds[portalSession.userId.toLowerCase()];
+    const rawRole = liveCred?.role || portalSession.role;
+    const role = normalizePortalRole(rawRole);
+    const snapTeacher = (snap.teachers || []).find((t) => t.id === portalSession.recordId);
+    const linkedStudentId =
+      rawRole === 'student'
+        ? portalSession.recordId
+        : rawRole === 'parent'
+          ? liveCred?.linkedStudentId ||
+            portalSession.linkedStudentId ||
+            String(snapTeacher?.linkedStudentId || '')
+          : '';
+    const permissions = resolveUserPermissions(
+      {
+        uid: portalSession.uid,
+        userId: portalSession.userId,
+        role,
+        customPermissions: liveCred?.customPermissions,
+        customRestrictions: liveCred?.customRestrictions,
+      },
+      settings as SchoolSettings | null
+    );
+    return {
+      source: 'portal',
+      uid: portalSession.uid,
+      email: `${portalSession.userId}@portal.local`,
+      role,
+      displayName: liveCred?.displayName || portalSession.displayName,
+      recordId: portalSession.recordId,
+      linkedStudentId,
+      permissions,
+      session: portalSession,
+      liveCred,
+    };
+  }
+
+  const fbUser = await verifyAuthenticatedUser(req);
+  if (!fbUser) return null;
+
+  if (fbUser.email === BOOTSTRAP_ADMIN_EMAIL) {
+    if (!fbUser.emailVerified) return null;
+    const permissions = resolveUserPermissions(
+      { uid: fbUser.uid, role: 'super_admin' },
+      settings as SchoolSettings | null
+    );
+    return {
+      source: 'firebase',
+      uid: fbUser.uid,
+      email: fbUser.email,
+      role: 'super_admin',
+      displayName: fbUser.email,
+      permissions,
+    };
+  }
+
+  const { config } = getActiveFirebaseConfig();
+  const dbId = config.firestoreDatabaseId || '(default)';
+  try {
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      config.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/users/${encodeURIComponent(fbUser.uid)}`;
+    const resp = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${fbUser.idToken}` },
+    });
+    if (!resp.ok) return null;
+    const docJson = (await resp.json()) as {
+      fields?: {
+        role?: { stringValue?: string };
+        displayName?: { stringValue?: string };
+        linkedStudentId?: { stringValue?: string };
+      };
+    };
+    const role = normalizePortalRole(docJson.fields?.role?.stringValue || 'student');
+    const permissions = resolveUserPermissions(
+      { uid: fbUser.uid, role },
+      settings as SchoolSettings | null
+    );
+    return {
+      source: 'firebase',
+      uid: fbUser.uid,
+      email: fbUser.email,
+      role,
+      displayName: docJson.fields?.displayName?.stringValue || fbUser.email,
+      linkedStudentId: docJson.fields?.linkedStudentId?.stringValue || '',
+      permissions,
+    };
+  } catch {
+    return null;
+  }
 }
 
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -741,8 +941,8 @@ async function startServer(): Promise<void> {
 
   // Server-side Cloudinary upload signature generator
   app.post('/api/cloudinary/sign', async (req: Request, res: Response) => {
-    const authUser = await verifyAuthenticatedUser(req);
-    if (!authUser) {
+    const actor = await resolveActor(req);
+    if (!actor) {
       res.status(401).json({ error: 'Authentication required for signed uploads.' });
       return;
     }
@@ -778,9 +978,21 @@ async function startServer(): Promise<void> {
 
   // Server-side Meta WhatsApp Business Cloud API dispatcher
   app.post('/api/whatsapp/dispatch', async (req: Request, res: Response) => {
-    const authUser = await verifyAuthenticatedUser(req);
-    if (!authUser) {
-      res.status(401).json({ error: 'Authentication required to dispatch notifications.' });
+    const actor = await resolveActor(req);
+    if (
+      !actor ||
+      !(
+        actor.permissions.has('guardian_communication') ||
+        actor.permissions.has('manage_students') ||
+        actor.permissions.has('confirm_attendance') ||
+        actor.permissions.has('daily_evaluation') ||
+        actor.permissions.has('qr_scan') ||
+        actor.permissions.has('manage_notices') ||
+        actor.permissions.has('collect_fees') ||
+        ['super_admin', 'school_admin', 'head_teacher'].includes(actor.role)
+      )
+    ) {
+      res.status(403).json({ error: 'Authorization required to dispatch WhatsApp notifications.' });
       return;
     }
 
@@ -974,10 +1186,56 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, verified: true });
   });
 
-  // Staff/Admin: Manage Student/Teacher/Staff Portal Login Credentials (salted scrypt hashed on server)
+  // Admin/Head/Permitted Staff: List sanitized portal credential accounts (no hashes/salts returned)
+  app.get('/api/admin/portal-credentials', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (
+      !actor ||
+      !(
+        ['super_admin', 'school_admin', 'head_teacher'].includes(actor.role) ||
+        actor.permissions.has('manage_permissions') ||
+        actor.permissions.has('manage_teachers') ||
+        actor.permissions.has('manage_students')
+      )
+    ) {
+      res.status(403).json({ error: 'Authorization required.' });
+      return;
+    }
+
+    const creds = readPortalCredentials();
+    const list = Object.values(creds)
+      .map((c) => ({
+        userId: c.userId,
+        role: c.role,
+        recordId: c.recordId,
+        linkedStudentId: c.linkedStudentId || '',
+        displayName: c.displayName,
+        className: c.className || '',
+        section: c.section || '',
+        subject: c.subject || '',
+        customPermissions: c.customPermissions || [],
+        customRestrictions: c.customRestrictions || [],
+        updatedAt: c.updatedAt,
+        updatedBy: c.updatedBy,
+      }))
+      .sort((a, b) => a.userId.localeCompare(b.userId));
+
+    res.json({ credentials: list });
+  });
+
+  // Admin/Head/Permitted Staff: Manage Portal Login Credentials (salted scrypt hashed on server)
   app.post('/api/admin/portal-credentials', async (req: Request, res: Response) => {
-    const staff = await verifyStaffOrAdmin(req);
-    if (!staff) {
+    const actor = await resolveActor(req);
+    const canManageTeachers =
+      Boolean(actor) &&
+      (['super_admin', 'school_admin', 'head_teacher'].includes(actor!.role) ||
+        actor!.permissions.has('manage_teachers') ||
+        actor!.permissions.has('manage_permissions'));
+    const canManageStudents =
+      Boolean(actor) &&
+      (canManageTeachers || actor!.permissions.has('manage_students'));
+
+    if (!actor || (!canManageTeachers && !canManageStudents)) {
       res.status(403).json({ error: 'Staff or Admin authorization required.' });
       return;
     }
@@ -985,9 +1243,22 @@ async function startServer(): Promise<void> {
     const body = req.body as Record<string, unknown>;
     const rawUserId = typeof body.userId === 'string' ? body.userId.trim() : '';
     const recordId = typeof body.recordId === 'string' ? body.recordId.trim() : '';
-    const role = body.role === 'teacher' || body.role === 'staff' ? body.role : 'student';
+    const rawRole = typeof body.role === 'string' ? body.role.trim() : 'student';
+    const role: CredentialRole = VALID_CREDENTIAL_ROLES.has(rawRole as CredentialRole)
+      ? (rawRole as CredentialRole)
+      : 'student';
+
+    if (!canManageTeachers && role !== 'student' && role !== 'parent') {
+      res.status(403).json({
+        error: 'Only Admin, Head Teacher, or users with Staff Management permission can manage staff/device credentials.',
+      });
+      return;
+    }
+
     const displayName = typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 160) : '';
     const password = typeof body.password === 'string' ? body.password : '';
+    const linkedStudentId =
+      typeof body.linkedStudentId === 'string' ? body.linkedStudentId.trim().slice(0, 128) : undefined;
     const remove = body.remove === true;
 
     if (!rawUserId || !recordId || rawUserId.length < 3 || rawUserId.length > 80) {
@@ -1013,7 +1284,6 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    // Remove previous old userId for the same recordId if renamed
     for (const [k, v] of Object.entries(creds)) {
       if (v.recordId === recordId && k !== normalizedKey) {
         delete creds[k];
@@ -1042,27 +1312,48 @@ async function startServer(): Promise<void> {
     const subjectVal =
       typeof body.subject === 'string' ? body.subject.trim().slice(0, 120) : existingForKey?.subject;
 
+    const nextCustomPerms =
+      Array.isArray(body.customPermissions)
+        ? sanitizePermissionList(body.customPermissions)
+        : existingForKey?.customPermissions;
+    const nextCustomRestr =
+      Array.isArray(body.customRestrictions)
+        ? sanitizePermissionList(body.customRestrictions)
+        : existingForKey?.customRestrictions;
+
+    const emailVal =
+      typeof body.email === 'string' && body.email.trim()
+        ? body.email.trim().toLowerCase().slice(0, 160)
+        : rawUserId.includes('@')
+          ? rawUserId.toLowerCase().slice(0, 160)
+          : existingForKey?.email;
+
     creds[normalizedKey] = {
       userId: rawUserId,
+      email: emailVal,
       role,
       recordId,
+      linkedStudentId: linkedStudentId ?? existingForKey?.linkedStudentId,
       displayName: displayName || existingForKey?.displayName || rawUserId,
       className: classNameVal,
       section: sectionVal,
       subject: subjectVal,
+      customPermissions: nextCustomPerms,
+      customRestrictions: nextCustomRestr,
       salt,
       passwordHash: hash,
       updatedAt: new Date().toISOString(),
-      updatedBy: staff.email,
+      updatedBy: actor.email,
     };
 
     writePortalCredentials(creds);
 
-    // Ensure portal snapshot immediately reflects newly credentialed profile for instant mobile login
+    // Ensure portal snapshot immediately reflects newly credentialed profile for instant login
     const prevSnap = readPortalSnapshot();
     if (role === 'student') {
       const studentsArr = [...(prevSnap.students || [])];
-      if (!studentsArr.some((s) => s.id === recordId)) {
+      const idx = studentsArr.findIndex((s) => s.id === recordId);
+      if (idx < 0) {
         studentsArr.unshift({
           id: recordId,
           studentCode: rawUserId,
@@ -1079,29 +1370,118 @@ async function startServer(): Promise<void> {
           portalUserId: rawUserId,
           status: 'Active',
         });
-        writePortalSnapshot({ ...prevSnap, students: studentsArr });
+      } else {
+        studentsArr[idx] = { ...studentsArr[idx], portalUserId: rawUserId };
       }
+      writePortalSnapshot({ ...prevSnap, students: studentsArr });
     } else {
       const teachersArr = [...(prevSnap.teachers || [])];
-      if (!teachersArr.some((t) => t.id === recordId)) {
+      const idx = teachersArr.findIndex((t) => t.id === recordId);
+      const roleBn = formatRoleLabel(role, 'bn');
+      const roleEn = formatRoleLabel(role, 'en');
+      if (idx < 0) {
         teachersArr.unshift({
           id: recordId,
           teacherCode: rawUserId,
           roleType: role,
           nameBn: displayName || rawUserId,
           nameEn: displayName || rawUserId,
-          designationBn: role === 'teacher' ? 'শিক্ষক' : 'কর্মচারী',
-          designationEn: role === 'teacher' ? 'Teacher' : 'Staff',
+          designationBn: roleBn,
+          designationEn: roleEn,
           subject: subjectVal || 'General',
           portalUserId: rawUserId,
+          linkedStudentId: linkedStudentId || '',
           phone: '',
           status: 'Active',
         });
-        writePortalSnapshot({ ...prevSnap, teachers: teachersArr });
+      } else {
+        teachersArr[idx] = {
+          ...teachersArr[idx],
+          roleType: role,
+          portalUserId: rawUserId,
+          linkedStudentId: linkedStudentId ?? teachersArr[idx].linkedStudentId ?? '',
+        };
+      }
+      writePortalSnapshot({ ...prevSnap, teachers: teachersArr });
+    }
+
+    res.json({ ok: true, userId: rawUserId, role });
+  });
+
+  // Admin/Head Teacher: Update Dynamic Role Permissions, Per-User Overrides, and Portal Credential Overrides
+  app.post('/api/admin/portal-permissions', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (
+      !actor ||
+      !(
+        ['super_admin', 'school_admin', 'head_teacher'].includes(actor.role) ||
+        actor.permissions.has('manage_permissions')
+      )
+    ) {
+      res.status(403).json({ error: 'Admin or Head Teacher authorization required to manage permissions.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const snap = readPortalSnapshot();
+    const prevSettings = (snap.settings || {}) as Record<string, unknown>;
+    const nextSettings: Record<string, unknown> = { ...prevSettings };
+
+    if (body.rolePermissions && typeof body.rolePermissions === 'object') {
+      const cleanedRolePerms: Record<string, PermissionKey[]> = {};
+      for (const [r, list] of Object.entries(body.rolePermissions as Record<string, unknown>)) {
+        const normRole = normalizePortalRole(r);
+        if (Array.isArray(list)) {
+          cleanedRolePerms[normRole] = sanitizePermissionList(list);
+        }
+      }
+      nextSettings.rolePermissions = cleanedRolePerms;
+    }
+
+    if (body.userPermissionOverrides && typeof body.userPermissionOverrides === 'object') {
+      const cleanedOverrides: Record<string, { allow?: PermissionKey[]; deny?: PermissionKey[] }> = {};
+      for (const [k, ov] of Object.entries(body.userPermissionOverrides as Record<string, unknown>)) {
+        const cleanKey = String(k || '').trim().slice(0, 128);
+        if (!cleanKey || !ov || typeof ov !== 'object') continue;
+        const ovObj = ov as { allow?: unknown; deny?: unknown };
+        const allow = sanitizePermissionList(ovObj.allow);
+        const deny = sanitizePermissionList(ovObj.deny);
+        if (allow.length > 0 || deny.length > 0) {
+          cleanedOverrides[cleanKey] = {
+            ...(allow.length > 0 ? { allow } : {}),
+            ...(deny.length > 0 ? { deny } : {}),
+          };
+        }
+      }
+      nextSettings.userPermissionOverrides = cleanedOverrides;
+    }
+
+    // Also sync per-credential user overrides directly to portal-credentials.enc if provided
+    if (typeof body.portalCredentialUserId === 'string' && body.portalCredentialUserId.trim()) {
+      const credKey = body.portalCredentialUserId.trim().toLowerCase();
+      const creds = readPortalCredentials();
+      if (creds[credKey]) {
+        creds[credKey] = {
+          ...creds[credKey],
+          customPermissions: Array.isArray(body.customPermissions)
+            ? sanitizePermissionList(body.customPermissions)
+            : creds[credKey].customPermissions,
+          customRestrictions: Array.isArray(body.customRestrictions)
+            ? sanitizePermissionList(body.customRestrictions)
+            : creds[credKey].customRestrictions,
+          updatedAt: new Date().toISOString(),
+          updatedBy: actor.email,
+        };
+        writePortalCredentials(creds);
       }
     }
 
-    res.json({ ok: true, userId: rawUserId });
+    writePortalSnapshot({ ...snap, settings: nextSettings });
+    res.json({
+      ok: true,
+      rolePermissions: nextSettings.rolePermissions || null,
+      userPermissionOverrides: nextSettings.userPermissionOverrides || null,
+    });
   });
 
   // Staff/Admin: Sync school snapshot for ID+Password portal sessions
@@ -1114,37 +1494,87 @@ async function startServer(): Promise<void> {
     const body = req.body as PortalSnapshot;
     const prev = readPortalSnapshot();
     const pending = readPortalPending();
+
+    const nextStudents = Array.isArray(body.students) ? [...body.students] : [...(prev.students || [])];
+    const nextTeachers = Array.isArray(body.teachers) ? [...body.teachers] : [...(prev.teachers || [])];
+    const nextQrTokens = Array.isArray(body.qrTokens) ? [...body.qrTokens] : [...(prev.qrTokens || [])];
+    const nextScanners = Array.isArray(body.scanners) ? [...body.scanners] : [...(prev.scanners || [])];
     const nextAttendance = Array.isArray(body.attendance) ? [...body.attendance] : [...(prev.attendance || [])];
     const nextEvaluations = Array.isArray(body.evaluations) ? [...body.evaluations] : [...(prev.evaluations || [])];
+    const nextExamMarks = Array.isArray(body.examMarks) ? [...body.examMarks] : [...(prev.examMarks || [])];
+    const nextFees = Array.isArray(body.fees) ? [...body.fees] : [...(prev.fees || [])];
+    const nextLedger = Array.isArray(body.ledger) ? [...body.ledger] : [...(prev.ledger || [])];
     const nextMessages = Array.isArray(body.messages) ? [...body.messages] : [...(prev.messages || [])];
 
-    // Preserve un-flushed portal-pending items so admin sync never erases recent teacher/staff actions
+    const mergeRecord = (arr: Record<string, unknown>[], docId: string, merged: Record<string, unknown>) => {
+      const idx = arr.findIndex((item) => item.id === docId);
+      if (idx >= 0) arr[idx] = { ...arr[idx], ...merged, id: docId };
+      else arr.unshift(merged);
+    };
+
+    // Preserve un-flushed portal-pending items so admin sync never erases recent portal actions
     for (const p of pending) {
       const merged = { id: p.docId, ...p.payload, createdAt: p.createdAt };
       if (p.kind === 'attendance') {
-        const idx = nextAttendance.findIndex((a) => a.id === p.docId);
-        if (idx >= 0) nextAttendance[idx] = merged;
-        else nextAttendance.unshift(merged);
+        mergeRecord(nextAttendance, p.docId, merged);
       } else if (p.kind === 'evaluation') {
-        const idx = nextEvaluations.findIndex((e) => e.id === p.docId);
-        if (idx >= 0) nextEvaluations[idx] = merged;
-        else nextEvaluations.unshift(merged);
+        mergeRecord(nextEvaluations, p.docId, merged);
       } else if (p.kind === 'message') {
-        const idx = nextMessages.findIndex((m) => m.id === p.docId);
-        if (idx < 0) nextMessages.unshift(merged);
+        if (!nextMessages.some((m) => m.id === p.docId)) nextMessages.unshift(merged);
+      } else if (p.kind === 'student') {
+        if (p.payload._deleted === true) {
+          const idx = nextStudents.findIndex((s) => s.id === p.docId);
+          if (idx >= 0) nextStudents.splice(idx, 1);
+        } else {
+          mergeRecord(nextStudents, p.docId, merged);
+        }
+      } else if (p.kind === 'teacher') {
+        mergeRecord(nextTeachers, p.docId, merged);
+      } else if (p.kind === 'qr_token') {
+        mergeRecord(nextQrTokens, p.docId, merged);
+      } else if (p.kind === 'scanner_device') {
+        mergeRecord(nextScanners, p.docId, merged);
+      } else if (p.kind === 'exam_mark') {
+        if (p.payload._deleted === true) {
+          const idx = nextExamMarks.findIndex((m) => m.id === p.docId);
+          if (idx >= 0) nextExamMarks.splice(idx, 1);
+        } else {
+          mergeRecord(nextExamMarks, p.docId, merged);
+        }
+      } else if (p.kind === 'fee') {
+        mergeRecord(nextFees, p.docId, merged);
+      } else if (p.kind === 'ledger') {
+        if (p.payload._deleted === true) {
+          const idx = nextLedger.findIndex((l) => l.id === p.docId);
+          if (idx >= 0) nextLedger.splice(idx, 1);
+        } else {
+          mergeRecord(nextLedger, p.docId, merged);
+        }
       }
     }
 
+    const mergedSettings = body.settings
+      ? {
+          ...(prev.settings || {}),
+          ...body.settings,
+          rolePermissions: body.settings.rolePermissions ?? prev.settings?.rolePermissions,
+          userPermissionOverrides:
+            body.settings.userPermissionOverrides ?? prev.settings?.userPermissionOverrides,
+        }
+      : prev.settings;
+
     writePortalSnapshot({
-      settings: body.settings ?? prev.settings,
+      settings: mergedSettings,
       notices: Array.isArray(body.notices) ? body.notices : prev.notices || [],
-      students: Array.isArray(body.students) ? body.students : prev.students || [],
-      teachers: Array.isArray(body.teachers) ? body.teachers : prev.teachers || [],
-      qrTokens: Array.isArray(body.qrTokens) ? body.qrTokens : prev.qrTokens || [],
+      students: nextStudents,
+      teachers: nextTeachers,
+      qrTokens: nextQrTokens,
+      scanners: nextScanners,
       attendance: nextAttendance,
       evaluations: nextEvaluations,
-      examMarks: Array.isArray(body.examMarks) ? body.examMarks : prev.examMarks || [],
-      fees: Array.isArray(body.fees) ? body.fees : prev.fees || [],
+      examMarks: nextExamMarks,
+      fees: nextFees,
+      ledger: nextLedger,
       messages: nextMessages,
       libraryBooks: Array.isArray(body.libraryBooks)
         ? body.libraryBooks
@@ -1154,7 +1584,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // Staff/Admin: Fetch & Acknowledge pending writes submitted from ID+Password teacher sessions
+  // Staff/Admin: Fetch & Acknowledge pending writes submitted from ID+Password portal sessions
   app.get('/api/admin/portal-pending', async (req: Request, res: Response) => {
     const staff = await verifyStaffOrAdmin(req);
     if (!staff) {
@@ -1180,7 +1610,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, remaining: remaining.length });
   });
 
-  // Student / Teacher / Staff Login using User ID + Password (async non-blocking for 100+ concurrent logins)
+  // Non-Firebase Portal Login using User ID + Password (supports all roles)
   app.post('/api/portal/login', async (req: Request, res: Response) => {
     const userIdRaw = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -1195,26 +1625,65 @@ async function startServer(): Promise<void> {
     }
 
     if (!userIdRaw || !password) {
-      res.status(400).json({ error: 'User ID and password are required.' });
+      res.status(400).json({ error: 'Email / User ID and password are required.' });
       return;
     }
 
     const creds = readPortalCredentials();
-    const rec = creds[normalizedKey];
-    if (!rec || !(await verifyPortalPassword(password, rec.salt, rec.passwordHash))) {
+    let rec: PortalCredentialRecord | undefined = creds[normalizedKey];
+    let verified = false;
+    if (rec) {
+      verified = await verifyPortalPassword(password, rec.salt, rec.passwordHash);
+    } else if (normalizedKey.includes('@')) {
+      const emailCandidates = Object.values(creds).filter(
+        (c) => (c.email || '').trim().toLowerCase() === normalizedKey
+      );
+      for (const candidate of emailCandidates) {
+        if (await verifyPortalPassword(password, candidate.salt, candidate.passwordHash)) {
+          rec = candidate;
+          verified = true;
+          break;
+        }
+      }
+    }
+
+    if (!rec || !verified) {
       recordFailedLoginAttempt(rateKey);
-      res.status(401).json({ error: 'Invalid User ID or password.' });
+      res.status(401).json({ error: 'Invalid Email / User ID or password.' });
       return;
     }
 
     clearFailedLoginAttempts(rateKey);
 
+    const snap = readPortalSnapshot();
+    const snapTeacher = (snap.teachers || []).find((t) => t.id === rec.recordId);
+    const linkedStudentId =
+      rec.role === 'student'
+        ? rec.recordId
+        : rec.role === 'parent'
+          ? rec.linkedStudentId || String(snapTeacher?.linkedStudentId || '')
+          : '';
+    const linkedTeacherId = rec.role !== 'student' && rec.role !== 'parent' ? rec.recordId : '';
+
     const uid = `cred_${rec.role}_${rec.recordId}`;
+    const normRole = normalizePortalRole(rec.role);
+    const perms = resolveUserPermissions(
+      {
+        uid,
+        userId: rec.userId,
+        role: normRole,
+        customPermissions: rec.customPermissions,
+        customRestrictions: rec.customRestrictions,
+      },
+      (snap.settings || null) as SchoolSettings | null
+    );
+
     const token = signPortalSession({
       uid,
       userId: rec.userId,
       role: rec.role,
       recordId: rec.recordId,
+      linkedStudentId,
       displayName: rec.displayName,
       className: rec.className,
       section: rec.section,
@@ -1228,30 +1697,40 @@ async function startServer(): Promise<void> {
         userId: rec.userId,
         displayName: rec.displayName,
         email: `${rec.userId}@portal.local`,
-        role: rec.role,
-        linkedStudentId: rec.role === 'student' ? rec.recordId : '',
-        linkedTeacherId: rec.role !== 'student' ? rec.recordId : '',
+        role: normRole,
+        linkedStudentId,
+        linkedTeacherId,
+        customPermissions: rec.customPermissions || [],
+        customRestrictions: rec.customRestrictions || [],
       },
+      permissions: Array.from(perms),
       recordId: rec.recordId,
     });
   });
 
-  // Portal Data endpoint (strictly ownership/role filtered by signed HMAC token)
-  app.get('/api/portal/data', (req: Request, res: Response) => {
+  // Portal Data endpoint (dynamically filtered by live RBAC permissions & record ownership)
+  app.get('/api/portal/data', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const session = verifyPortalToken(req);
-    if (!session) {
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal' || !actor.session) {
       res.status(401).json({ error: 'Invalid or expired portal session.' });
       return;
     }
 
+    const session = actor.session;
+    const perms = actor.permissions;
     const snap = readPortalSnapshot();
     const rid = session.recordId;
-    const allNotices = (snap.notices || []).filter((n) => n.status === 'Published');
+    const allNotices = (snap.notices || []).filter(
+      (n) => perms.has('manage_notices') || n.status === 'Published'
+    );
     const allMessages = snap.messages || [];
-    const allBooks = (snap.libraryBooks || []).filter((b) => b.published !== false);
+    const allBooks = (snap.libraryBooks || []).filter(
+      (b) => perms.has('manage_library') || b.published !== false
+    );
 
-    if (session.role === 'student') {
+    // 1. STUDENT PORTAL
+    if (actor.role === 'student' && !perms.has('view_students')) {
       const matchedStudents = (snap.students || []).filter((s) => s.id === rid);
       const stuProfile =
         matchedStudents.length > 0
@@ -1275,24 +1754,34 @@ async function startServer(): Promise<void> {
               },
             ];
       const studentClassName = String(stuProfile[0]?.className || session.className || '');
-      const visibleBooks = allBooks.filter((b) => {
-        const vis = String(b.visibility || 'All');
-        if (vis === 'Public' || vis === 'All' || vis === 'Students') return true;
-        if (vis === 'Specific_Class') {
-          return Boolean(studentClassName) && String(b.targetClass || '') === studentClassName;
-        }
-        return false;
-      });
+      const visibleBooks = perms.has('view_library')
+        ? allBooks.filter((b) => {
+            const vis = String(b.visibility || 'All');
+            if (vis === 'Public' || vis === 'All' || vis === 'Students') return true;
+            if (vis === 'Specific_Class') {
+              return Boolean(studentClassName) && String(b.targetClass || '') === studentClassName;
+            }
+            return false;
+          })
+        : [];
 
       res.json({
+        resolvedPermissions: Array.from(perms),
+        customPermissions: actor.liveCred?.customPermissions || [],
+        customRestrictions: actor.liveCred?.customRestrictions || [],
         settings: snap.settings || null,
         students: stuProfile,
         teachers: [],
+        peerTeachers: [],
         qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid && q.active !== false),
+        scanners: [],
         attendance: (snap.attendance || []).filter((a) => a.studentId === rid),
         evaluations: (snap.evaluations || []).filter((e) => e.studentId === rid),
-        examMarks: (snap.examMarks || []).filter((m) => m.studentId === rid && m.published === true),
+        examMarks: (snap.examMarks || []).filter(
+          (m) => m.studentId === rid && (m.published === true || perms.has('view_exams'))
+        ),
         fees: (snap.fees || []).filter((f) => f.studentId === rid),
+        ledger: perms.has('manage_cashbook') ? snap.ledger || [] : [],
         notices: allNotices.filter((n) =>
           ['All', 'Students', 'Guardians'].includes(String(n.audience || 'All'))
         ),
@@ -1304,7 +1793,149 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    // Teacher or Staff session
+    // 2. PARENT / GUARDIAN PORTAL (Strictly scoped to linked child)
+    if (actor.role === 'parent' && !perms.has('view_students')) {
+      const targetStudentId = actor.linkedStudentId || '';
+      const matchedStudents = targetStudentId
+        ? (snap.students || []).filter((s) => s.id === targetStudentId)
+        : [];
+      const childClassName = String(matchedStudents[0]?.className || session.className || '');
+      const visibleBooks = perms.has('view_library')
+        ? allBooks.filter((b) => {
+            const vis = String(b.visibility || 'All');
+            if (vis === 'Public' || vis === 'All' || vis === 'Students') return true;
+            if (vis === 'Specific_Class') {
+              return Boolean(childClassName) && String(b.targetClass || '') === childClassName;
+            }
+            return false;
+          })
+        : [];
+
+      res.json({
+        resolvedPermissions: Array.from(perms),
+        customPermissions: actor.liveCred?.customPermissions || [],
+        customRestrictions: actor.liveCred?.customRestrictions || [],
+        settings: snap.settings || null,
+        students: matchedStudents,
+        teachers: [],
+        peerTeachers: [],
+        qrTokens: targetStudentId
+          ? (snap.qrTokens || []).filter((q) => q.studentId === targetStudentId && q.active !== false)
+          : [],
+        scanners: [],
+        attendance: targetStudentId
+          ? (snap.attendance || []).filter((a) => a.studentId === targetStudentId)
+          : [],
+        evaluations: targetStudentId
+          ? (snap.evaluations || []).filter((e) => e.studentId === targetStudentId)
+          : [],
+        examMarks: targetStudentId
+          ? (snap.examMarks || []).filter(
+              (m) => m.studentId === targetStudentId && (m.published === true || perms.has('view_exams'))
+            )
+          : [],
+        fees: targetStudentId
+          ? (snap.fees || []).filter((f) => f.studentId === targetStudentId)
+          : [],
+        ledger: [],
+        notices: allNotices.filter((n) =>
+          ['All', 'Students', 'Guardians'].includes(String(n.audience || 'All'))
+        ),
+        messages: allMessages.filter(
+          (m) =>
+            (targetStudentId && m.recipientId === targetStudentId) ||
+            m.recipientId === rid ||
+            m.senderUid === session.uid ||
+            m.recipientUid === session.uid
+        ),
+        libraryBooks: visibleBooks,
+      });
+      return;
+    }
+
+    // 3. SCANNER DEVICE PORTAL (Zero PII unless extra permissions explicitly granted)
+    if (
+      actor.role === 'scanner_device' &&
+      !perms.has('view_students') &&
+      !perms.has('view_teachers') &&
+      !perms.has('view_fees')
+    ) {
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const safeQrTokens = perms.has('qr_scan')
+        ? (snap.qrTokens || []).map((q) => ({
+            id: q.id,
+            token: q.token,
+            holderType: q.holderType || 'student',
+            studentId: q.studentId,
+            studentCode: q.studentCode,
+            nameBn: q.nameBn,
+            nameEn: q.nameEn,
+            className: q.className,
+            section: q.section,
+            roll: q.roll,
+            designationBn: q.designationBn,
+            designationEn: q.designationEn,
+            subject: q.subject,
+            photoUrl: q.photoUrl,
+            active: q.active !== false,
+          }))
+        : [];
+
+      const safeTodayEvals = perms.has('qr_scan')
+        ? (snap.evaluations || [])
+            .filter((e) => e.date === todayStr)
+            .map((e) => ({
+              id: e.id,
+              studentId: e.studentId,
+              date: e.date,
+              subject: e.subject,
+              homeworkStatus: e.homeworkStatus,
+              classworkStatus: e.classworkStatus,
+              participation: e.participation,
+              behavior: e.behavior,
+            }))
+        : [];
+
+      const minimalSettings = snap.settings
+        ? {
+            nameBn: snap.settings.nameBn,
+            nameEn: snap.settings.nameEn,
+            eiin: snap.settings.eiin,
+            academicYear: snap.settings.academicYear,
+            lateEntryTime: snap.settings.lateEntryTime,
+            earlyExitTime: snap.settings.earlyExitTime,
+            duplicateScanWindowSec: snap.settings.duplicateScanWindowSec,
+            whatsappEnabled: snap.settings.whatsappEnabled,
+            whatsappTemplates: snap.settings.whatsappTemplates,
+            rolePermissions: snap.settings.rolePermissions,
+            userPermissionOverrides: snap.settings.userPermissionOverrides,
+          }
+        : null;
+
+      res.json({
+        resolvedPermissions: Array.from(perms),
+        customPermissions: actor.liveCred?.customPermissions || [],
+        customRestrictions: actor.liveCred?.customRestrictions || [],
+        settings: minimalSettings,
+        students: [],
+        teachers: [],
+        peerTeachers: [],
+        qrTokens: safeQrTokens,
+        scanners: perms.has('qr_scan') || perms.has('manage_scanner_devices') ? snap.scanners || [] : [],
+        attendance:
+          perms.has('qr_scan') || perms.has('view_attendance_log') ? snap.attendance || [] : [],
+        evaluations: safeTodayEvals,
+        examMarks: [],
+        fees: [],
+        ledger: [],
+        notices: [],
+        messages: [],
+        libraryBooks: [],
+      });
+      return;
+    }
+
+    // 4. STAFF / TEACHER / ACCOUNTANT / RECEPTIONIST / CUSTOM ROLE
     const matchedTeacher = (snap.teachers || []).filter((t) => t.id === rid);
     const myTeacher =
       matchedTeacher.length > 0
@@ -1316,8 +1947,8 @@ async function startServer(): Promise<void> {
               roleType: session.role,
               nameBn: session.displayName,
               nameEn: session.displayName,
-              designationBn: session.role === 'teacher' ? 'শিক্ষক' : 'কর্মচারী',
-              designationEn: session.role === 'teacher' ? 'Teacher' : 'Staff',
+              designationBn: formatRoleLabel(actor.role, 'bn'),
+              designationEn: formatRoleLabel(actor.role, 'en'),
               subject: session.subject || 'General',
               portalUserId: session.userId,
               phone: '',
@@ -1325,38 +1956,124 @@ async function startServer(): Promise<void> {
             },
           ];
 
-    const activeStudents = snap.students || [];
-    const directoryTeachers = (snap.teachers || []).map((t) => ({
-      id: t.id,
-      teacherCode: t.teacherCode,
-      roleType: t.roleType,
-      nameBn: t.nameBn,
-      nameEn: t.nameEn,
-      designationBn: t.designationBn,
-      designationEn: t.designationEn,
-      subject: t.subject,
-      phone: t.phone,
-    }));
+    const canSeeStudentList =
+      perms.has('view_students') ||
+      perms.has('manage_students') ||
+      perms.has('confirm_attendance') ||
+      perms.has('daily_evaluation') ||
+      perms.has('view_exams') ||
+      perms.has('enter_marks') ||
+      perms.has('view_fees') ||
+      perms.has('collect_fees') ||
+      perms.has('view_dashboard');
+    const canSeeSensitive = perms.has('view_student_sensitive');
+    const canSeePhone =
+      canSeeSensitive ||
+      perms.has('guardian_communication') ||
+      perms.has('manage_students') ||
+      perms.has('confirm_attendance');
 
-    const visibleTeacherBooks = allBooks.filter((b) => {
-      const vis = String(b.visibility || 'All');
-      return vis === 'Public' || vis === 'All' || vis === 'Teachers' || vis === 'Specific_Class';
-    });
+    const scopedStudents = canSeeStudentList
+      ? (snap.students || []).map((s) => ({
+          ...s,
+          ...(canSeeSensitive
+            ? {}
+            : {
+                birthRegNo: '',
+                dob: '',
+                address: '',
+                emergencyContact: '',
+                previousSchool: '',
+                guardianEmail: '',
+              }),
+          ...(canSeePhone
+            ? {}
+            : {
+                guardianPhone: '',
+                guardianWhatsapp: '',
+              }),
+        }))
+      : [];
+
+    const canSeeAllTeachers = perms.has('view_teachers') || perms.has('manage_teachers');
+    const canSeeSalary = perms.has('manage_teachers') || perms.has('manage_cashbook');
+    const teacherSource = canSeeAllTeachers ? snap.teachers || myTeacher : myTeacher;
+    const scopedTeachers = teacherSource.map((t) =>
+      canSeeSalary ? t : { ...t, salaryAmount: undefined, nidNumber: '' }
+    );
+
+    const directoryTeachers = (snap.teachers || [])
+      .filter((t) => !['parent', 'scanner_device'].includes(String(t.roleType || 'teacher')))
+      .map((t) => ({
+        id: t.id,
+        teacherCode: t.teacherCode,
+        roleType: t.roleType,
+        nameBn: t.nameBn,
+        nameEn: t.nameEn,
+        designationBn: t.designationBn,
+        designationEn: t.designationEn,
+        subject: t.subject,
+        phone: t.phone,
+      }));
+
+    const canSeeAllQr =
+      perms.has('qr_scan') ||
+      perms.has('view_students') ||
+      perms.has('manage_students') ||
+      perms.has('view_teachers') ||
+      perms.has('manage_teachers');
+
+    const canSeeAtt =
+      perms.has('view_attendance_log') ||
+      perms.has('confirm_attendance') ||
+      perms.has('daily_evaluation') ||
+      perms.has('qr_scan') ||
+      perms.has('view_dashboard');
+
+    const canSeeEval =
+      perms.has('daily_evaluation') || perms.has('view_students') || perms.has('view_dashboard');
+
+    const canSeeExams =
+      perms.has('view_exams') || perms.has('enter_marks') || perms.has('publish_marks');
+
+    const canSeeFees =
+      perms.has('view_fees') ||
+      perms.has('collect_fees') ||
+      perms.has('view_receipts') ||
+      perms.has('view_dashboard');
+
+    const visibleTeacherBooks = perms.has('view_library')
+      ? allBooks.filter((b) => {
+          if (perms.has('manage_library')) return true;
+          const vis = String(b.visibility || 'All');
+          return vis === 'Public' || vis === 'All' || vis === 'Teachers' || vis === 'Specific_Class';
+        })
+      : [];
 
     const isPortalHead = myTeacher.some((t) =>
       /head|principal|প্রধান/i.test(`${String(t.designationEn || '')} ${String(t.designationBn || '')}`)
     );
 
     res.json({
+      resolvedPermissions: Array.from(perms),
+      customPermissions: actor.liveCred?.customPermissions || [],
+      customRestrictions: actor.liveCred?.customRestrictions || [],
       settings: snap.settings || null,
-      students: activeStudents,
-      teachers: myTeacher,
+      students: scopedStudents,
+      teachers: scopedTeachers,
       peerTeachers: directoryTeachers,
-      qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid),
-      attendance: snap.attendance || [],
-      evaluations: snap.evaluations || [],
-      examMarks: [],
-      fees: [],
+      qrTokens: canSeeAllQr
+        ? snap.qrTokens || []
+        : (snap.qrTokens || []).filter((q) => q.studentId === rid),
+      scanners:
+        perms.has('qr_scan') || perms.has('manage_scanner_devices') || perms.has('view_dashboard')
+          ? snap.scanners || []
+          : [],
+      attendance: canSeeAtt ? snap.attendance || [] : [],
+      evaluations: canSeeEval ? snap.evaluations || [] : [],
+      examMarks: canSeeExams ? snap.examMarks || [] : [],
+      fees: canSeeFees ? snap.fees || [] : [],
+      ledger: perms.has('manage_cashbook') ? snap.ledger || [] : [],
       notices: allNotices,
       messages: allMessages.filter(
         (m) =>
@@ -1370,13 +2087,14 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Credential-authenticated Teacher or Staff submits daily evaluation
+  // Credential-authenticated user submits daily evaluation (permission-enforced)
   app.post('/api/portal/teacher-eval', async (req: Request, res: Response) => {
-    const session = verifyPortalToken(req);
-    if (!session || session.role === 'student') {
-      res.status(403).json({ error: 'Teacher or staff portal session required.' });
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal' || !actor.session || !actor.permissions.has('daily_evaluation')) {
+      res.status(403).json({ error: 'Daily Evaluation permission required.' });
       return;
     }
+    const session = actor.session;
     const items = Array.isArray(req.body?.items) ? (req.body.items as { docId: string; payload: Record<string, unknown> }[]) : [];
     const headAlerts = Array.isArray(req.body?.headAlerts)
       ? (req.body.headAlerts as {
@@ -1491,13 +2209,14 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, count: items.length });
   });
 
-  // Credential-authenticated Teacher or Staff confirms class attendance & triggers absent guardian alerts
+  // Credential-authenticated user confirms class attendance & triggers absent guardian alerts (permission-enforced)
   app.post('/api/portal/teacher-attendance', async (req: Request, res: Response) => {
-    const session = verifyPortalToken(req);
-    if (!session || session.role === 'student') {
-      res.status(403).json({ error: 'Teacher or staff portal session required.' });
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal' || !actor.session || !actor.permissions.has('confirm_attendance')) {
+      res.status(403).json({ error: 'Attendance confirmation permission required.' });
       return;
     }
+    const session = actor.session;
 
     const items = Array.isArray(req.body?.items)
       ? (req.body.items as { docId: string; payload: Record<string, unknown> }[])
@@ -1692,13 +2411,25 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, count: items.length, absentCount: absentAlerts.length, headAlertCount: headAlerts.length, waSentCount });
   });
 
-  // Credential-authenticated Portal User sends message (supports single or bulk class-student recipients)
+  // Credential-authenticated Portal User sends message (permission-enforced)
   app.post('/api/portal/messages', async (req: Request, res: Response) => {
-    const session = verifyPortalToken(req);
-    if (!session || session.role === 'student') {
-      res.status(403).json({ error: 'Teacher or staff portal session required.' });
+    const actor = await resolveActor(req);
+    if (
+      !actor ||
+      actor.source !== 'portal' ||
+      !actor.session ||
+      !(
+        actor.permissions.has('guardian_communication') ||
+        actor.permissions.has('daily_evaluation') ||
+        actor.permissions.has('confirm_attendance') ||
+        actor.permissions.has('manage_students') ||
+        actor.permissions.has('manage_teachers')
+      )
+    ) {
+      res.status(403).json({ error: 'Communication permission required.' });
       return;
     }
+    const session = actor.session;
 
     const body = req.body as Record<string, unknown>;
     const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
@@ -1711,15 +2442,35 @@ async function startServer(): Promise<void> {
     }
 
     type TargetRecipient = {
-      recipientType: 'teacher' | 'staff' | 'student' | 'all_staff';
+      recipientType:
+        | 'teacher'
+        | 'staff'
+        | 'student'
+        | 'all_staff'
+        | 'accountant'
+        | 'receptionist'
+        | 'parent'
+        | 'scanner_device';
       recipientId: string;
       recipientUid: string;
       recipientName: string;
       recipientPhone: string;
     };
 
+    const VALID_RECIP_TYPES = new Set([
+      'teacher',
+      'staff',
+      'student',
+      'all_staff',
+      'accountant',
+      'receptionist',
+      'parent',
+      'scanner_device',
+    ]);
     const normalizeRecipientType = (raw: unknown): TargetRecipient['recipientType'] =>
-      raw === 'teacher' || raw === 'staff' || raw === 'student' || raw === 'all_staff' ? raw : 'teacher';
+      typeof raw === 'string' && VALID_RECIP_TYPES.has(raw)
+        ? (raw as TargetRecipient['recipientType'])
+        : 'teacher';
 
     let targets: TargetRecipient[] = [];
     if (Array.isArray(body.recipients) && body.recipients.length > 0) {
@@ -1850,14 +2601,656 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, count: newMsgs.length, waSentCount, whatsappStatus: lastWhatsappStatus });
   });
 
-  // Library PDF Upload (Staff/Teacher/Admin only, magic-byte verified, path confined)
+  // Portal Mutation: Students (Admissions, Edit, QR Regen, Delete) — Permission-enforced
+  app.post('/api/portal/students', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal') {
+      res.status(403).json({ error: 'Portal session required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action : 'save';
+    const docId = sanitizeDocId(body.docId, 'stu');
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+
+    if (action === 'delete') {
+      if (!actor.permissions.has('delete_students')) {
+        res.status(403).json({ error: 'Permission denied: delete_students required.' });
+        return;
+      }
+      const nextStudents = (snap.students || []).filter((s) => s.id !== docId);
+      upsertPendingWrite(pending, 'student', docId, { _deleted: true });
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, students: nextStudents });
+      res.json({ ok: true, id: docId });
+      return;
+    }
+
+    if (!actor.permissions.has('manage_students')) {
+      res.status(403).json({ error: 'Permission denied: manage_students required.' });
+      return;
+    }
+
+    if (action === 'regen_qr') {
+      const tokenId = sanitizeDocId(body.token || `QR_STU_${docId}`, 'QR_STU');
+      const existingStudent = (snap.students || []).find((s) => s.id === docId) || {};
+      const tokenPayload: Record<string, unknown> = {
+        token: tokenId,
+        holderType: 'student',
+        studentId: docId,
+        studentCode: String(body.studentCode || existingStudent.studentCode || '').slice(0, 40),
+        nameBn: String(body.nameBn || existingStudent.nameBn || 'Student').slice(0, 160),
+        nameEn: String(body.nameEn || existingStudent.nameEn || 'Student').slice(0, 160),
+        className: String(body.className || existingStudent.className || 'Class 6').slice(0, 40),
+        section: String(body.section || existingStudent.section || 'A').slice(0, 40),
+        roll: String(body.roll || existingStudent.roll || '01').slice(0, 20),
+        photoUrl: String(body.photoUrl || existingStudent.photoUrl || '').slice(0, 1000),
+        active: true,
+        createdBy: actor.uid,
+      };
+      const nextTokens = (snap.qrTokens || []).map((t) =>
+        t.studentId === docId && t.id !== tokenId ? { ...t, active: false } : t
+      );
+      const updatedTokens = upsertSnapshotItem(nextTokens, tokenId, tokenPayload);
+      for (const t of nextTokens) {
+        if (t.studentId === docId && t.id !== tokenId) {
+          upsertPendingWrite(pending, 'qr_token', String(t.id), { active: false });
+        }
+      }
+      upsertPendingWrite(pending, 'qr_token', tokenId, tokenPayload);
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, qrTokens: updatedTokens });
+      res.json({ ok: true, token: tokenId });
+      return;
+    }
+
+    const stuPayload = (body.student && typeof body.student === 'object' ? body.student : {}) as Record<
+      string,
+      unknown
+    >;
+    const cleanStu: Record<string, unknown> = {
+      studentCode: String(stuPayload.studentCode || '').trim().slice(0, 40),
+      admissionNo: String(stuPayload.admissionNo || stuPayload.studentCode || '').trim().slice(0, 40),
+      nameBn: String(stuPayload.nameBn || '').trim().slice(0, 160),
+      nameEn: String(stuPayload.nameEn || '').trim().slice(0, 160),
+      className: String(stuPayload.className || '').trim().slice(0, 40),
+      section: String(stuPayload.section || 'A').trim().slice(0, 40),
+      roll: String(stuPayload.roll || '01').trim().slice(0, 20),
+      academicYear: String(stuPayload.academicYear || new Date().getFullYear()).trim().slice(0, 20),
+      guardianName: String(stuPayload.guardianName || '').trim().slice(0, 160),
+      guardianRelation: String(stuPayload.guardianRelation || 'Father').trim().slice(0, 60),
+      guardianPhone: String(stuPayload.guardianPhone || '').trim().slice(0, 40),
+      guardianWhatsapp: String(stuPayload.guardianWhatsapp || '').trim().slice(0, 40),
+      guardianOptIn: Boolean(stuPayload.guardianOptIn),
+      guardianEmail: String(stuPayload.guardianEmail || '').trim().slice(0, 160),
+      emergencyContact: String(stuPayload.emergencyContact || '').trim().slice(0, 40),
+      dob: String(stuPayload.dob || '').trim().slice(0, 20),
+      gender: ['Male', 'Female', 'Other'].includes(String(stuPayload.gender || ''))
+        ? stuPayload.gender
+        : 'Male',
+      bloodGroup: String(stuPayload.bloodGroup || '').trim().slice(0, 10),
+      address: String(stuPayload.address || '').trim().slice(0, 300),
+      previousSchool: String(stuPayload.previousSchool || '').trim().slice(0, 160),
+      birthRegNo: String(stuPayload.birthRegNo || '').trim().slice(0, 80),
+      portalUserId: String(stuPayload.portalUserId || '').trim().slice(0, 80),
+      photoUrl: String(stuPayload.photoUrl || '').trim().slice(0, 1000),
+      cloudinaryPublicId: String(stuPayload.cloudinaryPublicId || '').trim().slice(0, 300),
+      status: ['Active', 'Leave', 'Transferred'].includes(String(stuPayload.status || ''))
+        ? stuPayload.status
+        : 'Active',
+      createdBy: actor.uid,
+    };
+
+    if (!cleanStu.studentCode || !cleanStu.nameBn || !cleanStu.nameEn || !cleanStu.guardianName) {
+      res.status(400).json({ error: 'Required student fields missing.' });
+      return;
+    }
+
+    const publicPayload: Record<string, unknown> = {
+      studentCode: cleanStu.studentCode,
+      nameBn: cleanStu.nameBn,
+      nameEn: cleanStu.nameEn,
+      className: cleanStu.className,
+      section: cleanStu.section,
+      roll: cleanStu.roll,
+      academicYear: cleanStu.academicYear,
+      photoUrl: cleanStu.photoUrl,
+      cloudinaryPublicId: cleanStu.cloudinaryPublicId,
+      status: cleanStu.status,
+      updatedBy: actor.uid,
+    };
+
+    const nextStudents = upsertSnapshotItem(snap.students || [], docId, cleanStu);
+    let nextTokens = snap.qrTokens || [];
+    if (typeof body.newQrToken === 'string' && body.newQrToken.trim()) {
+      const tokenId = sanitizeDocId(body.newQrToken, 'QR_STU');
+      const tokenPayload: Record<string, unknown> = {
+        token: tokenId,
+        holderType: 'student',
+        studentId: docId,
+        studentCode: cleanStu.studentCode,
+        nameBn: cleanStu.nameBn,
+        nameEn: cleanStu.nameEn,
+        className: cleanStu.className,
+        section: cleanStu.section,
+        roll: cleanStu.roll,
+        photoUrl: cleanStu.photoUrl,
+        active: true,
+        createdBy: actor.uid,
+      };
+      nextTokens = upsertSnapshotItem(nextTokens, tokenId, tokenPayload);
+      upsertPendingWrite(pending, 'qr_token', tokenId, tokenPayload);
+    }
+
+    upsertPendingWrite(pending, 'student', docId, cleanStu);
+    upsertPendingWrite(pending, 'student_public', docId, publicPayload);
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, students: nextStudents, qrTokens: nextTokens });
+    res.json({ ok: true, id: docId });
+  });
+
+  // Portal Mutation: Teachers / Staff / Devices — Permission-enforced
+  app.post('/api/portal/teachers', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal' || !actor.permissions.has('manage_teachers')) {
+      res.status(403).json({ error: 'Permission denied: manage_teachers required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action : 'save';
+    const docId = sanitizeDocId(body.docId, 'tch');
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+
+    if (action === 'regen_qr') {
+      const tokenId = sanitizeDocId(body.token || `QR_TCH_${docId}`, 'QR_TCH');
+      const existingT = (snap.teachers || []).find((t) => t.id === docId) || {};
+      const holderType = String(body.holderType || existingT.roleType || 'teacher');
+      const tokenPayload: Record<string, unknown> = {
+        token: tokenId,
+        holderType,
+        studentId: docId,
+        studentCode: String(body.teacherCode || existingT.teacherCode || '').slice(0, 40),
+        nameBn: String(body.nameBn || existingT.nameBn || 'Staff').slice(0, 160),
+        nameEn: String(body.nameEn || existingT.nameEn || 'Staff').slice(0, 160),
+        className: 'Staff',
+        section: holderType,
+        roll: String(body.teacherCode || existingT.teacherCode || 'STF').slice(0, 20),
+        designationBn: String(body.designationBn || existingT.designationBn || '').slice(0, 120),
+        designationEn: String(body.designationEn || existingT.designationEn || '').slice(0, 120),
+        subject: String(body.subject || existingT.subject || 'General').slice(0, 120),
+        photoUrl: String(body.photoUrl || existingT.photoUrl || '').slice(0, 1000),
+        active: true,
+        createdBy: actor.uid,
+      };
+      const nextTokens = upsertSnapshotItem(snap.qrTokens || [], tokenId, tokenPayload);
+      upsertPendingWrite(pending, 'qr_token', tokenId, tokenPayload);
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, qrTokens: nextTokens });
+      res.json({ ok: true, token: tokenId });
+      return;
+    }
+
+    const tPayload = (body.teacher && typeof body.teacher === 'object' ? body.teacher : {}) as Record<
+      string,
+      unknown
+    >;
+    const roleTypeRaw = String(tPayload.roleType || 'teacher');
+    const roleType = VALID_CREDENTIAL_ROLES.has(roleTypeRaw as CredentialRole) ? roleTypeRaw : 'teacher';
+    const cleanTch: Record<string, unknown> = {
+      teacherCode: String(tPayload.teacherCode || '').trim().slice(0, 40),
+      roleType,
+      nameBn: String(tPayload.nameBn || '').trim().slice(0, 160),
+      nameEn: String(tPayload.nameEn || '').trim().slice(0, 160),
+      designationBn: String(tPayload.designationBn || formatRoleLabel(roleType, 'bn')).trim().slice(0, 120),
+      designationEn: String(tPayload.designationEn || formatRoleLabel(roleType, 'en')).trim().slice(0, 120),
+      subject: String(tPayload.subject || 'General').trim().slice(0, 120),
+      qualification: String(tPayload.qualification || '').trim().slice(0, 200),
+      experience: String(tPayload.experience || '').trim().slice(0, 200),
+      joiningDate: String(tPayload.joiningDate || '').trim().slice(0, 20),
+      bloodGroup: String(tPayload.bloodGroup || '').trim().slice(0, 10),
+      dob: String(tPayload.dob || '').trim().slice(0, 20),
+      nidNumber: String(tPayload.nidNumber || '').trim().slice(0, 60),
+      address: String(tPayload.address || '').trim().slice(0, 300),
+      bioBn: String(tPayload.bioBn || '').trim().slice(0, 400),
+      bioEn: String(tPayload.bioEn || '').trim().slice(0, 400),
+      portalUserId: String(tPayload.portalUserId || '').trim().slice(0, 80),
+      linkedStudentId: String(tPayload.linkedStudentId || '').trim().slice(0, 128),
+      phone: String(tPayload.phone || '01700000000').trim().slice(0, 40),
+      email: String(tPayload.email || '').trim().slice(0, 160),
+      salaryAmount: Math.max(0, Number(tPayload.salaryAmount || 0)),
+      assignedClasses: Array.isArray(tPayload.assignedClasses)
+        ? tPayload.assignedClasses.slice(0, 10).map((c) => String(c).slice(0, 60))
+        : [],
+      photoUrl: String(tPayload.photoUrl || '').trim().slice(0, 1000),
+      cloudinaryPublicId: String(tPayload.cloudinaryPublicId || '').trim().slice(0, 300),
+      status: ['Active', 'OnLeave', 'Inactive'].includes(String(tPayload.status || ''))
+        ? tPayload.status
+        : 'Active',
+      createdBy: actor.uid,
+    };
+
+    const publicTch: Record<string, unknown> = {
+      teacherCode: cleanTch.teacherCode,
+      roleType,
+      nameBn: cleanTch.nameBn,
+      nameEn: cleanTch.nameEn,
+      designationBn: cleanTch.designationBn,
+      designationEn: cleanTch.designationEn,
+      subject: cleanTch.subject,
+      qualification: cleanTch.qualification,
+      experience: cleanTch.experience,
+      joiningDate: cleanTch.joiningDate,
+      bioBn: cleanTch.bioBn,
+      bioEn: cleanTch.bioEn,
+      assignedClasses: cleanTch.assignedClasses,
+      photoUrl: cleanTch.photoUrl,
+      cloudinaryPublicId: cleanTch.cloudinaryPublicId,
+      status: cleanTch.status,
+      updatedBy: actor.uid,
+    };
+
+    const nextTeachers = upsertSnapshotItem(snap.teachers || [], docId, cleanTch);
+    let nextTokens = snap.qrTokens || [];
+    if (typeof body.newQrToken === 'string' && body.newQrToken.trim()) {
+      const tokenId = sanitizeDocId(body.newQrToken, 'QR_TCH');
+      const tokenPayload: Record<string, unknown> = {
+        token: tokenId,
+        holderType: roleType,
+        studentId: docId,
+        studentCode: cleanTch.teacherCode,
+        nameBn: cleanTch.nameBn,
+        nameEn: cleanTch.nameEn,
+        className: 'Staff',
+        section: roleType,
+        roll: cleanTch.teacherCode,
+        designationBn: cleanTch.designationBn,
+        designationEn: cleanTch.designationEn,
+        subject: cleanTch.subject,
+        photoUrl: cleanTch.photoUrl,
+        active: true,
+        createdBy: actor.uid,
+      };
+      nextTokens = upsertSnapshotItem(nextTokens, tokenId, tokenPayload);
+      upsertPendingWrite(pending, 'qr_token', tokenId, tokenPayload);
+    }
+
+    upsertPendingWrite(pending, 'teacher', docId, cleanTch);
+    upsertPendingWrite(pending, 'teacher_public', docId, publicTch);
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, teachers: nextTeachers, qrTokens: nextTokens });
+    res.json({ ok: true, id: docId });
+  });
+
+  // Portal Mutation: Exam Marks (Entry, Publish, Delete) — Permission-enforced
+  app.post('/api/portal/exam-marks', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal') {
+      res.status(403).json({ error: 'Portal session required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action : 'save';
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+    let nextMarks = [...(snap.examMarks || [])];
+
+    if (action === 'delete') {
+      if (!actor.permissions.has('delete_marks')) {
+        res.status(403).json({ error: 'Permission denied: delete_marks required.' });
+        return;
+      }
+      const docId = sanitizeDocId(body.docId, 'mark');
+      nextMarks = nextMarks.filter((m) => m.id !== docId);
+      upsertPendingWrite(pending, 'exam_mark', docId, { _deleted: true });
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, examMarks: nextMarks });
+      res.json({ ok: true });
+      return;
+    }
+
+    if (action === 'publish_bulk') {
+      if (!actor.permissions.has('publish_marks')) {
+        res.status(403).json({ error: 'Permission denied: publish_marks required.' });
+        return;
+      }
+      const docIds = Array.isArray(body.docIds) ? (body.docIds as string[]) : [];
+      for (const rawId of docIds.slice(0, 200)) {
+        const docId = sanitizeDocId(rawId, 'mark');
+        const idx = nextMarks.findIndex((m) => m.id === docId);
+        if (idx >= 0) {
+          nextMarks[idx] = { ...nextMarks[idx], published: true };
+          upsertPendingWrite(pending, 'exam_mark', docId, { ...nextMarks[idx], published: true });
+        }
+      }
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, examMarks: nextMarks });
+      res.json({ ok: true });
+      return;
+    }
+
+    if (!actor.permissions.has('enter_marks')) {
+      res.status(403).json({ error: 'Permission denied: enter_marks required.' });
+      return;
+    }
+
+    const docId = sanitizeDocId(body.docId, 'mark');
+    const mark = (body.mark && typeof body.mark === 'object' ? body.mark : {}) as Record<string, unknown>;
+    const existingMark = nextMarks.find((m) => m.id === docId);
+    const wantsPublished = Boolean(mark.published);
+    if ((wantsPublished || existingMark?.published === true) && !actor.permissions.has('publish_marks')) {
+      res.status(403).json({ error: 'Permission denied: publish_marks required to publish or edit published marks.' });
+      return;
+    }
+
+    const fullMarks = Math.min(1000, Math.max(1, Number(mark.fullMarks || 100)));
+    const passMarks = Math.min(fullMarks, Math.max(0, Number(mark.passMarks || 33)));
+    const marksObtained = Math.min(fullMarks, Math.max(0, Number(mark.marksObtained || 0)));
+
+    const cleanMark: Record<string, unknown> = {
+      examId: String(mark.examId || 'annual_exam').slice(0, 80),
+      examNameBn: String(mark.examNameBn || '').slice(0, 160),
+      examNameEn: String(mark.examNameEn || '').slice(0, 160),
+      academicYear: String(mark.academicYear || new Date().getFullYear()).slice(0, 20),
+      studentId: String(mark.studentId || '').slice(0, 128),
+      studentCode: String(mark.studentCode || '').slice(0, 40),
+      studentNameBn: String(mark.studentNameBn || '').slice(0, 160),
+      studentNameEn: String(mark.studentNameEn || '').slice(0, 160),
+      className: String(mark.className || '').slice(0, 40),
+      section: String(mark.section || '').slice(0, 40),
+      roll: String(mark.roll || '').slice(0, 20),
+      subject: String(mark.subject || '').slice(0, 100),
+      marksObtained,
+      fullMarks,
+      passMarks,
+      grade: String(mark.grade || 'F').slice(0, 10),
+      gpa: Math.min(5, Math.max(0, Number(mark.gpa || 0))),
+      published: wantsPublished,
+      recordedBy: actor.uid,
+    };
+
+    nextMarks = upsertSnapshotItem(nextMarks, docId, cleanMark);
+    upsertPendingWrite(pending, 'exam_mark', docId, cleanMark);
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, examMarks: nextMarks });
+    res.json({ ok: true, id: docId });
+  });
+
+  // Portal Mutation: Student Fees & Payments — Permission-enforced
+  app.post('/api/portal/fees', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal' || !actor.permissions.has('collect_fees')) {
+      res.status(403).json({ error: 'Permission denied: collect_fees required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const docId = sanitizeDocId(body.docId, 'fee');
+    const fee = (body.fee && typeof body.fee === 'object' ? body.fee : {}) as Record<string, unknown>;
+
+    const amountDue = Math.max(0, Number(fee.amountDue || 0));
+    const discount = Math.max(0, Number(fee.discount || 0));
+    const fine = Math.max(0, Number(fee.fine || 0));
+    const amountPaid = Math.max(0, Number(fee.amountPaid || 0));
+    const netDue = Math.max(0, amountDue - discount + fine);
+    const status = amountPaid >= netDue ? 'Paid' : amountPaid > 0 ? 'Partial' : 'Unpaid';
+
+    const cleanFee: Record<string, unknown> = {
+      studentId: String(fee.studentId || '').slice(0, 128),
+      studentCode: String(fee.studentCode || '').slice(0, 40),
+      studentNameBn: String(fee.studentNameBn || '').slice(0, 160),
+      studentNameEn: String(fee.studentNameEn || '').slice(0, 160),
+      className: String(fee.className || '').slice(0, 40),
+      subject: String(fee.subject || '').slice(0, 100),
+      feeType: ['Admission', 'Monthly_Tuition', 'Exam', 'Session', 'Transport', 'Other'].includes(
+        String(fee.feeType || '')
+      )
+        ? fee.feeType
+        : 'Monthly_Tuition',
+      monthLabel: String(fee.monthLabel || '').slice(0, 40),
+      amountDue,
+      discount,
+      fine,
+      amountPaid,
+      status,
+      receiptNo: String(fee.receiptNo || `RCP-${Date.now().toString().slice(-6)}`).slice(0, 60),
+      paymentMethod: String(fee.paymentMethod || 'Cash').slice(0, 40),
+      paidDate: String(fee.paidDate || new Date().toISOString().slice(0, 10)).slice(0, 20),
+      collectedBy: actor.uid,
+    };
+
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+    const prevFee = (snap.fees || []).find((f) => f.id === docId);
+    const prevPaid = Number(prevFee?.amountPaid || 0);
+    const paymentDelta = Math.max(0, amountPaid - prevPaid);
+
+    const nextFees = upsertSnapshotItem(snap.fees || [], docId, cleanFee);
+    upsertPendingWrite(pending, 'fee', docId, cleanFee);
+
+    let nextLedger = [...(snap.ledger || [])];
+    if (paymentDelta > 0) {
+      const ledgerId = sanitizeDocId(`led_fee_${Date.now()}`, 'led');
+      const ledgerPayload: Record<string, unknown> = {
+        type: 'Income',
+        category: String(cleanFee.feeType || 'Fee Collection'),
+        description: `${cleanFee.studentNameEn} (${cleanFee.studentCode}) - ${cleanFee.monthLabel}`,
+        amount: paymentDelta,
+        accountType: cleanFee.paymentMethod === 'Bank' ? 'Bank' : 'Cash',
+        date: cleanFee.paidDate,
+        referenceNo: cleanFee.receiptNo,
+        recordedBy: actor.uid,
+      };
+      nextLedger = upsertSnapshotItem(nextLedger, ledgerId, ledgerPayload);
+      upsertPendingWrite(pending, 'ledger', ledgerId, ledgerPayload);
+    }
+
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, fees: nextFees, ledger: nextLedger });
+    res.json({ ok: true, id: docId, fee: { id: docId, ...cleanFee } });
+  });
+
+  // Portal Mutation: Finance Cashbook Ledger — Permission-enforced (manage_cashbook)
+  app.post('/api/portal/ledger', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal' || !actor.permissions.has('manage_cashbook')) {
+      res.status(403).json({ error: 'Permission denied: manage_cashbook required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action : 'save';
+    const docId = sanitizeDocId(body.docId, 'led');
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+
+    if (action === 'delete') {
+      const nextLedger = (snap.ledger || []).filter((l) => l.id !== docId);
+      upsertPendingWrite(pending, 'ledger', docId, { _deleted: true });
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, ledger: nextLedger });
+      res.json({ ok: true });
+      return;
+    }
+
+    const entry = (body.entry && typeof body.entry === 'object' ? body.entry : {}) as Record<
+      string,
+      unknown
+    >;
+    const cleanEntry: Record<string, unknown> = {
+      type: entry.type === 'Expense' ? 'Expense' : 'Income',
+      category: String(entry.category || 'General').trim().slice(0, 100),
+      description: String(entry.description || '').trim().slice(0, 400),
+      amount: Math.max(0, Number(entry.amount || 0)),
+      accountType: entry.accountType === 'Bank' ? 'Bank' : 'Cash',
+      date: String(entry.date || new Date().toISOString().slice(0, 10)).slice(0, 20),
+      referenceNo: String(entry.referenceNo || '').slice(0, 60),
+      recordedBy: actor.uid,
+    };
+
+    const nextLedger = upsertSnapshotItem(snap.ledger || [], docId, cleanEntry);
+    upsertPendingWrite(pending, 'ledger', docId, cleanEntry);
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, ledger: nextLedger });
+    res.json({ ok: true, id: docId });
+  });
+
+  // Portal Mutation: QR Scan Attendance Event (Scanner Device / Permitted Staff)
+  app.post('/api/portal/qr-scan', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (!actor || actor.source !== 'portal' || !actor.permissions.has('qr_scan')) {
+      res.status(403).json({ error: 'Permission denied: qr_scan required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const docId = sanitizeDocId(body.docId, 'att');
+    const ev = (body.event && typeof body.event === 'object' ? body.event : {}) as Record<
+      string,
+      unknown
+    >;
+    const cleanEvent: Record<string, unknown> = {
+      personType: String(ev.personType || 'student').slice(0, 40),
+      studentId: String(ev.studentId || '').slice(0, 128),
+      studentCode: String(ev.studentCode || '').slice(0, 40),
+      studentNameBn: String(ev.studentNameBn || '').slice(0, 160),
+      studentNameEn: String(ev.studentNameEn || '').slice(0, 160),
+      className: String(ev.className || 'Staff').slice(0, 40),
+      section: String(ev.section || '-').slice(0, 40),
+      date: String(ev.date || new Date().toISOString().slice(0, 10)).slice(0, 20),
+      timeLabel: String(ev.timeLabel || '').slice(0, 20),
+      eventType: ['Entry', 'Exit', 'Manual_Present', 'Manual_Absent', 'Manual_Late'].includes(
+        String(ev.eventType || '')
+      )
+        ? ev.eventType
+        : 'Entry',
+      subject: String(ev.subject || '').slice(0, 100),
+      deviceId: String(ev.deviceId || actor.recordId || 'scanner_portal').slice(0, 128),
+      deviceName: String(ev.deviceName || actor.displayName || 'Scanner').slice(0, 120),
+      qrToken: String(ev.qrToken || '').slice(0, 128),
+      operationId: String(ev.operationId || docId).slice(0, 128),
+      isLate: Boolean(ev.isLate),
+      isEarlyExit: Boolean(ev.isEarlyExit),
+      recordedBy: actor.uid,
+    };
+
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+    const nextAttendance = upsertSnapshotItem(snap.attendance || [], docId, cleanEvent);
+    upsertPendingWrite(pending, 'attendance', docId, cleanEvent);
+
+    // Dispatch WhatsApp if guardian/staff phone is registered on student/teacher record in server snapshot
+    let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+    const waText = typeof body.whatsappMessage === 'string' ? body.whatsappMessage.trim().slice(0, 1000) : '';
+    if (waText && cleanEvent.studentId) {
+      const targetStu = (snap.students || []).find((s) => s.id === cleanEvent.studentId);
+      const targetTch = (snap.teachers || []).find((t) => t.id === cleanEvent.studentId);
+      const rawPhone =
+        cleanEvent.personType === 'student'
+          ? String(targetStu?.guardianWhatsapp || targetStu?.guardianPhone || '')
+          : String(targetTch?.phone || snap.settings?.headTeacherPhone || '');
+      const digits = rawPhone ? normalizeWhatsappDigits(rawPhone) : '';
+      const eff = getEffectiveIntegrations();
+      if (digits && eff.whatsappCloudToken && eff.whatsappPhoneNumberId) {
+        try {
+          const waResp = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(eff.whatsappPhoneNumberId)}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${eff.whatsappCloudToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                to: digits,
+                type: 'text',
+                text: { body: waText },
+              }),
+            }
+          );
+          waStatus = waResp.ok ? 'Sent' : 'Failed';
+        } catch {
+          waStatus = 'Failed';
+        }
+      } else if (digits) {
+        waStatus = 'Pending';
+      }
+      if (waStatus !== 'None') {
+        const notifId = sanitizeDocId(`notif_${docId}`, 'notif');
+        upsertPendingWrite(pending, 'notification', notifId, {
+          eventId: docId,
+          recipientName: String(targetStu?.guardianName || cleanEvent.studentNameEn || 'Guardian').slice(0, 160),
+          recipientPhone: rawPhone.slice(0, 40),
+          studentId: cleanEvent.studentId,
+          channel: 'WhatsApp',
+          templateType: cleanEvent.eventType === 'Exit' ? 'Attendance_Exit_Evaluation' : 'Attendance_Entry',
+          messageBn: waText,
+          messageEn: waText,
+          status: waStatus,
+          createdBy: actor.uid,
+        });
+      }
+    }
+
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, attendance: nextAttendance });
+    res.json({ ok: true, id: docId, whatsappStatus: waStatus });
+  });
+
+  // Portal Mutation: Scanner Device Status / Management — Permission-enforced
+  app.post('/api/portal/scanner-device', async (req: Request, res: Response) => {
+    const actor = await resolveActor(req);
+    if (
+      !actor ||
+      actor.source !== 'portal' ||
+      !(actor.permissions.has('manage_scanner_devices') || actor.permissions.has('qr_scan'))
+    ) {
+      res.status(403).json({ error: 'Permission denied: scanner permission required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const docId = sanitizeDocId(body.docId, 'dev');
+    const dev = (body.device && typeof body.device === 'object' ? body.device : {}) as Record<
+      string,
+      unknown
+    >;
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+    const existing = (snap.scanners || []).find((s) => s.id === docId) || {};
+
+    const cleanDev: Record<string, unknown> = {
+      deviceCode: String(dev.deviceCode || existing.deviceCode || docId).slice(0, 60),
+      name: String(dev.name || existing.name || 'Scanner Terminal').slice(0, 120),
+      location: String(dev.location || existing.location || 'Main Gate').slice(0, 160),
+      mode: ['Entry', 'Exit', 'General'].includes(String(dev.mode || existing.mode || ''))
+        ? String(dev.mode || existing.mode)
+        : 'General',
+      active: dev.active !== undefined ? Boolean(dev.active) : existing.active !== false,
+      online: dev.online !== undefined ? Boolean(dev.online) : Boolean(existing.online),
+      lastSeenAt: String(dev.lastSeenAt || new Date().toISOString()).slice(0, 40),
+      createdBy: existing.createdBy || actor.uid,
+    };
+
+    const nextScanners = upsertSnapshotItem(snap.scanners || [], docId, cleanDev);
+    upsertPendingWrite(pending, 'scanner_device', docId, cleanDev);
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, scanners: nextScanners });
+    res.json({ ok: true, id: docId, device: { id: docId, ...cleanDev } });
+  });
+
+  // Library PDF Upload (Permitted Staff/Teacher/Admin — magic-byte verified, path confined)
   app.post(
     '/api/library/upload-pdf',
     express.raw({ type: 'application/pdf', limit: '20mb' }),
     async (req: Request, res: Response) => {
-      const staff = await verifyStaffOrAdmin(req);
-      if (!staff) {
-        res.status(403).json({ error: 'Teacher or Admin authorization required to upload PDFs.' });
+      const actor = await resolveActor(req);
+      if (
+        !actor ||
+        !(
+          actor.permissions.has('manage_library') ||
+          ['super_admin', 'school_admin', 'head_teacher', 'teacher'].includes(actor.role)
+        )
+      ) {
+        res.status(403).json({ error: 'Library management authorization required to upload PDFs.' });
         return;
       }
 

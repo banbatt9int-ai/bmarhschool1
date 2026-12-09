@@ -33,25 +33,43 @@ export const StandardIdCard: React.FC<StandardIdCardProps> = ({
   const [downloadingCr80, setDownloadingCr80] = useState(false);
   const [downloadingA4, setDownloadingA4] = useState(false);
 
-  const roleBadge =
-    person.category === 'teacher'
-      ? lang === 'bn'
-        ? 'শিক্ষক আইডি'
-        : 'TEACHER ID'
-      : person.category === 'staff'
-        ? lang === 'bn'
-          ? 'কর্মচারী আইডি'
-          : 'STAFF ID'
-        : lang === 'bn'
-          ? 'শিক্ষার্থী আইডি'
-          : 'STUDENT ID';
+  const roleBadge = (() => {
+    switch (person.category) {
+      case 'teacher':
+        return lang === 'bn' ? 'শিক্ষক আইডি' : 'TEACHER ID';
+      case 'accountant':
+        return lang === 'bn' ? 'হিসাবরক্ষক আইডি' : 'ACCOUNTANT ID';
+      case 'receptionist':
+        return lang === 'bn' ? 'রিসেপশনিস্ট আইডি' : 'RECEPTIONIST ID';
+      case 'parent':
+        return lang === 'bn' ? 'অভিভাবক কার্ড' : 'GUARDIAN ID';
+      case 'scanner_device':
+        return lang === 'bn' ? 'স্ক্যানার টার্মিনাল' : 'SCANNER DEVICE';
+      case 'staff':
+        return lang === 'bn' ? 'কর্মচারী আইডি' : 'STAFF ID';
+      default:
+        return lang === 'bn' ? 'শিক্ষার্থী আইডি' : 'STUDENT ID';
+    }
+  })();
 
-  const roleBgClass =
-    person.category === 'teacher'
-      ? 'bg-blue-700'
-      : person.category === 'staff'
-        ? 'bg-amber-700'
-        : 'bg-emerald-800';
+  const roleBgClass = (() => {
+    switch (person.category) {
+      case 'teacher':
+        return 'bg-blue-700';
+      case 'accountant':
+        return 'bg-teal-700';
+      case 'receptionist':
+        return 'bg-violet-700';
+      case 'parent':
+        return 'bg-sky-700';
+      case 'scanner_device':
+        return 'bg-slate-700';
+      case 'staff':
+        return 'bg-amber-700';
+      default:
+        return 'bg-emerald-800';
+    }
+  })();
 
   const handleDownloadCr80 = async () => {
     setDownloadingCr80(true);

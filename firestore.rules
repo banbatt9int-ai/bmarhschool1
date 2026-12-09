@@ -23,6 +23,10 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isAuthenticatedAccount() {
+      return isSignedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
     function isVerified() {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
@@ -36,34 +40,40 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'banbatt9int@gmail.com' ||
-        (userExists() && userRole() == 'super_admin')
-      );
+      return (isVerified() && request.auth.token.email == 'banbatt9int@gmail.com') ||
+        (isAuthenticatedAccount() && userExists() && userRole() == 'super_admin');
     }
 
     function isAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'banbatt9int@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        (userExists() && userRole() in ['super_admin', 'school_admin'])
-      );
+      return (isVerified() && request.auth.token.email == 'banbatt9int@gmail.com') ||
+        (isAuthenticatedAccount() && (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          (userExists() && userRole() in ['super_admin', 'school_admin'])
+        ));
     }
 
     function isHeadTeacherOrAdmin() {
-      return isAdmin() || (isVerified() && userExists() && userRole() == 'head_teacher');
+      return isAdmin() || (isAuthenticatedAccount() && userExists() && userRole() == 'head_teacher');
     }
 
     function isTeacherOrAbove() {
-      return isAdmin() || (isVerified() && userExists() && userRole() in ['head_teacher', 'teacher']);
+      return isAdmin() || (isAuthenticatedAccount() && userExists() && userRole() in ['head_teacher', 'teacher']);
     }
 
     function isAccountantOrAbove() {
-      return isAdmin() || (isVerified() && userExists() && userRole() in ['head_teacher', 'accountant']);
+      return isAdmin() || (isAuthenticatedAccount() && userExists() && userRole() in ['head_teacher', 'accountant']);
+    }
+
+    function isAccountantOrReceptionist() {
+      return isAccountantOrAbove() || (isAuthenticatedAccount() && userExists() && userRole() == 'receptionist');
     }
 
     function isStaff() {
-      return isAdmin() || (isVerified() && userExists() && userRole() in ['head_teacher', 'teacher', 'accountant', 'receptionist']);
+      return isAdmin() || (isAuthenticatedAccount() && userExists() && userRole() in ['head_teacher', 'teacher', 'accountant', 'receptionist']);
+    }
+
+    function isScannerOrStaff() {
+      return isStaff() || (isAuthenticatedAccount() && userExists() && userRole() == 'scanner_device');
     }
 
     function isValidOptStr(data, field, maxLen) {
@@ -100,14 +110,20 @@ service cloud.firestore {
 
     function isValidUserAccount(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'linkedStudentId', 'linkedTeacherId', 'photoUrl', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'userId', 'displayName', 'email', 'role', 'linkedStudentId', 'linkedTeacherId',
+          'photoUrl', 'customPermissions', 'customRestrictions', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.uid) &&
+        isValidOptStr(data, 'userId', 80) &&
         isValidReqStr(data, 'displayName', 1, 160) &&
         isValidReqStr(data, 'email', 3, 200) &&
-        data.role in ['super_admin', 'school_admin', 'head_teacher', 'teacher', 'accountant', 'receptionist', 'student', 'parent'] &&
+        data.role in ['super_admin', 'school_admin', 'head_teacher', 'teacher', 'accountant', 'receptionist', 'student', 'parent', 'scanner_device'] &&
         isValidOptStr(data, 'linkedStudentId', 128) &&
         isValidOptStr(data, 'linkedTeacherId', 128) &&
         (!('photoUrl' in data) || isValidUrlStr(data.photoUrl)) &&
+        (!('customPermissions' in data) || (data.customPermissions is list && data.customPermissions.size() <= 40)) &&
+        (!('customRestrictions' in data) || (data.customRestrictions is list && data.customRestrictions.size() <= 40)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -119,7 +135,7 @@ service cloud.firestore {
           'website', 'logoUrl', 'headTeacherNameBn', 'headTeacherNameEn', 'headTeacherPhotoUrl',
           'missionBn', 'missionEn', 'aboutBn', 'aboutEn', 'academicYear', 'lateEntryTime', 'earlyExitTime',
           'duplicateScanWindowSec', 'weeklyHolidays', 'holidayDates', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
-          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates', 'updatedBy', 'updatedAt'
+          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates', 'rolePermissions', 'userPermissionOverrides', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
         isValidReqStr(data, 'nameEn', 1, 200) &&
@@ -172,6 +188,8 @@ service cloud.firestore {
           isValidOptStr(data.whatsappTemplates, 'noticeAlertBn', 600) &&
           isValidOptStr(data.whatsappTemplates, 'directMessageBn', 600)
         )) &&
+        (!('rolePermissions' in data) || data.rolePermissions is map) &&
+        (!('userPermissionOverrides' in data) || data.userPermissionOverrides is map) &&
         isValidId(data.updatedBy) &&
         data.updatedAt is timestamp;
     }
@@ -296,7 +314,7 @@ service cloud.firestore {
           'assignedClasses', 'status', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'teacherCode', 1, 40) &&
-        (!('roleType' in data) || data.roleType in ['teacher', 'staff']) &&
+        (!('roleType' in data) || data.roleType in ['teacher', 'accountant', 'receptionist', 'parent', 'scanner_device', 'staff']) &&
         isValidReqStr(data, 'nameBn', 1, 160) &&
         isValidReqStr(data, 'nameEn', 1, 160) &&
         isValidReqStr(data, 'designationBn', 1, 120) &&
@@ -324,11 +342,11 @@ service cloud.firestore {
         data.keys().hasOnly([
           'teacherCode', 'roleType', 'nameBn', 'nameEn', 'designationBn', 'designationEn', 'subject',
           'qualification', 'experience', 'joiningDate', 'bloodGroup', 'address', 'dob', 'nidNumber',
-          'bioBn', 'bioEn', 'portalUserId', 'phone', 'email', 'salaryAmount', 'assignedClasses',
+          'bioBn', 'bioEn', 'portalUserId', 'linkedStudentId', 'phone', 'email', 'salaryAmount', 'assignedClasses',
           'photoUrl', 'cloudinaryPublicId', 'ownerUid', 'status', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'teacherCode', 1, 40) &&
-        data.roleType in ['teacher', 'staff'] &&
+        data.roleType in ['teacher', 'accountant', 'receptionist', 'parent', 'scanner_device', 'staff'] &&
         isValidReqStr(data, 'nameBn', 1, 160) &&
         isValidReqStr(data, 'nameEn', 1, 160) &&
         isValidReqStr(data, 'designationBn', 1, 120) &&
@@ -344,6 +362,7 @@ service cloud.firestore {
         isValidOptStr(data, 'bioBn', 400) &&
         isValidOptStr(data, 'bioEn', 400) &&
         isValidOptStr(data, 'portalUserId', 80) &&
+        isValidOptStr(data, 'linkedStudentId', 128) &&
         isValidReqStr(data, 'phone', 3, 40) &&
         isValidOptStr(data, 'email', 160) &&
         (!('salaryAmount' in data) || (data.salaryAmount is number && data.salaryAmount >= 0)) &&
@@ -369,7 +388,7 @@ service cloud.firestore {
           'active', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.token) &&
-        (!('holderType' in data) || data.holderType in ['student', 'teacher', 'staff']) &&
+        (!('holderType' in data) || data.holderType in ['student', 'teacher', 'accountant', 'receptionist', 'parent', 'scanner_device', 'staff']) &&
         isValidId(data.studentId) &&
         isValidReqStr(data, 'studentCode', 1, 40) &&
         isValidReqStr(data, 'nameBn', 1, 160) &&
@@ -410,7 +429,7 @@ service cloud.firestore {
           'date', 'timeLabel', 'eventType', 'subject', 'deviceId', 'deviceName', 'qrToken', 'operationId',
           'isLate', 'isEarlyExit', 'ownerUid', 'parentUid', 'recordedBy', 'createdAt'
         ]) &&
-        (!('personType' in data) || data.personType in ['student', 'teacher', 'staff']) &&
+        (!('personType' in data) || data.personType in ['student', 'teacher', 'accountant', 'receptionist', 'parent', 'scanner_device', 'staff']) &&
         isValidId(data.studentId) &&
         isValidReqStr(data, 'studentCode', 1, 40) &&
         isValidReqStr(data, 'studentNameBn', 1, 160) &&
@@ -597,7 +616,7 @@ service cloud.firestore {
         isValidId(data.senderUid) &&
         isValidReqStr(data, 'senderName', 1, 160) &&
         isValidReqStr(data, 'senderRole', 1, 60) &&
-        data.recipientType in ['teacher', 'staff', 'student', 'all_staff'] &&
+        data.recipientType in ['teacher', 'staff', 'student', 'all_staff', 'accountant', 'receptionist', 'parent', 'scanner_device'] &&
         isValidReqStr(data, 'recipientId', 1, 128) &&
         isValidOptStr(data, 'recipientUid', 128) &&
         isValidReqStr(data, 'recipientName', 1, 160) &&
@@ -637,9 +656,9 @@ service cloud.firestore {
 
     // 2. Users (Role & Profile Registry)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId));
-      allow list: if isAdmin();
-      allow create: if isVerified() && isValidId(userId) && isValidUserAccount(incoming()) &&
+      allow get: if isValidId(userId) && (isHeadTeacherOrAdmin() || (isSignedIn() && request.auth.uid == userId));
+      allow list: if isHeadTeacherOrAdmin();
+      allow create: if isAuthenticatedAccount() && isValidId(userId) && isValidUserAccount(incoming()) &&
         incoming().uid == userId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
@@ -647,7 +666,7 @@ service cloud.firestore {
           isAdmin() ||
           (request.auth.uid == userId && incoming().role in ['student', 'parent'])
         );
-      allow update: if isVerified() && isValidId(userId) && isValidUserAccount(incoming()) &&
+      allow update: if isAuthenticatedAccount() && isValidId(userId) && isValidUserAccount(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
@@ -675,8 +694,15 @@ service cloud.firestore {
       allow list: if true;
       allow create: if isAdmin() && isValidId(settingId) && isValidSchoolSettings(incoming()) &&
         incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
-      allow update: if isAdmin() && isValidId(settingId) && isValidSchoolSettings(incoming()) &&
-        incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && isValidSchoolSettings(incoming()) &&
+        incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isHeadTeacherOrAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['rolePermissions', 'userPermissionOverrides', 'updatedBy', 'updatedAt'])
+          )
+        );
       allow delete: if false;
     }
 
@@ -796,15 +822,15 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['roleType', 'nameBn', 'nameEn', 'designationBn', 'designationEn', 'subject', 'qualification', 'experience', 'joiningDate', 'bloodGroup', 'address', 'dob', 'nidNumber', 'bioBn', 'bioEn', 'portalUserId', 'phone', 'email', 'assignedClasses', 'photoUrl', 'cloudinaryPublicId', 'status', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['roleType', 'nameBn', 'nameEn', 'designationBn', 'designationEn', 'subject', 'qualification', 'experience', 'joiningDate', 'bloodGroup', 'address', 'dob', 'nidNumber', 'bioBn', 'bioEn', 'portalUserId', 'linkedStudentId', 'phone', 'email', 'assignedClasses', 'photoUrl', 'cloudinaryPublicId', 'status', 'updatedAt'])
         );
       allow delete: if isAdmin() && isValidId(teacherId);
     }
 
     // 8. QR Tokens
     match /qr_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && (isStaff() || (isSignedIn() && existing().ownerUid == request.auth.uid));
-      allow list: if isStaff() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isValidId(tokenId) && (isScannerOrStaff() || (isSignedIn() && existing().ownerUid == request.auth.uid));
+      allow list: if isScannerOrStaff() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
       allow create: if isStaff() && isValidId(tokenId) && isValidQrToken(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
@@ -822,13 +848,13 @@ service cloud.firestore {
 
     // 9. Scanner Devices
     match /scanner_devices/{deviceId} {
-      allow get: if isValidId(deviceId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(deviceId) && isScannerOrStaff();
+      allow list: if isScannerOrStaff();
       allow create: if isAdmin() && isValidId(deviceId) && isValidScannerDevice(incoming()) &&
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isStaff() && isValidId(deviceId) && isValidScannerDevice(incoming()) &&
+      allow update: if isScannerOrStaff() && isValidId(deviceId) && isValidScannerDevice(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
@@ -842,12 +868,12 @@ service cloud.firestore {
     // 10. Attendance Events
     match /attendance_events/{eventId} {
       allow get: if isValidId(eventId) && isSignedIn() && (
-        isStaff() || existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid
+        isScannerOrStaff() || existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid
       );
       allow list: if isSignedIn() && (
-        isStaff() || resource.data.ownerUid == request.auth.uid || resource.data.parentUid == request.auth.uid
+        isScannerOrStaff() || resource.data.ownerUid == request.auth.uid || resource.data.parentUid == request.auth.uid
       );
-      allow create: if isStaff() && isValidId(eventId) && isValidAttendanceEvent(incoming()) &&
+      allow create: if isScannerOrStaff() && isValidId(eventId) && isValidAttendanceEvent(incoming()) &&
         (
           exists(/databases/$(database)/documents/students/$(incoming().studentId)) ||
           exists(/databases/$(database)/documents/teachers/$(incoming().studentId))
@@ -935,17 +961,17 @@ service cloud.firestore {
     // 13. Student Fees
     match /student_fees/{feeId} {
       allow get: if isValidId(feeId) && isSignedIn() && (
-        isAccountantOrAbove() || existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid
+        isAccountantOrReceptionist() || existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid
       );
       allow list: if isSignedIn() && (
-        isAccountantOrAbove() || resource.data.ownerUid == request.auth.uid || resource.data.parentUid == request.auth.uid
+        isAccountantOrReceptionist() || resource.data.ownerUid == request.auth.uid || resource.data.parentUid == request.auth.uid
       );
-      allow create: if isAccountantOrAbove() && isValidId(feeId) && isValidStudentFee(incoming()) &&
+      allow create: if isAccountantOrReceptionist() && isValidId(feeId) && isValidStudentFee(incoming()) &&
         exists(/databases/$(database)/documents/students/$(incoming().studentId)) &&
         incoming().collectedBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isAccountantOrAbove() && isValidId(feeId) && isValidStudentFee(incoming()) &&
+      allow update: if isAccountantOrReceptionist() && isValidId(feeId) && isValidStudentFee(incoming()) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (

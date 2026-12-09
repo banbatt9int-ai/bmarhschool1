@@ -12,6 +12,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { useT } from '../../i18n/translations';
+import { formatRoleLabel, hasPermission } from '../../lib/permissions';
 import type { PendingOperation } from '../../lib/offlineSync';
 import type {
   AttendanceEvent,
@@ -19,6 +20,7 @@ import type {
   Language,
   Notice,
   NotificationQueueItem,
+  PermissionKey,
   ScannerDevice,
   StudentFee,
   StudentPrivateRecord,
@@ -29,6 +31,7 @@ import type {
 interface DashboardViewProps {
   lang: Language;
   user: UserAccount;
+  permissions?: Set<PermissionKey>;
   students: StudentPrivateRecord[];
   teachers: TeacherPrivateRecord[];
   attendance: AttendanceEvent[];
@@ -39,6 +42,7 @@ interface DashboardViewProps {
   notifications: NotificationQueueItem[];
   pendingOps: PendingOperation[];
   isOffline: boolean;
+  isCredentialSession?: boolean;
   syncing: boolean;
   seeding: boolean;
   onSyncNow: () => void;
@@ -49,6 +53,7 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   lang,
   user,
+  permissions,
   students,
   teachers,
   attendance,
@@ -59,6 +64,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   notifications,
   pendingOps,
   isOffline,
+  isCredentialSession = false,
   syncing,
   seeding,
   onSyncNow,
@@ -74,7 +80,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const totalCollected = fees.reduce((sum, f) => sum + (f.amountPaid || 0), 0);
   const pendingNotifs = notifications.filter((n) => n.status === 'Pending' || n.status === 'Failed').length;
 
-  const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
+  const isAdmin = !isCredentialSession && (user.role === 'super_admin' || user.role === 'school_admin');
+  const canStudents = hasPermission(permissions, 'view_students') || hasPermission(permissions, 'manage_students');
+  const canTeachers = hasPermission(permissions, 'view_teachers') || hasPermission(permissions, 'manage_teachers');
+  const canScanner =
+    hasPermission(permissions, 'qr_scan') ||
+    hasPermission(permissions, 'view_attendance_log') ||
+    hasPermission(permissions, 'manage_scanner_devices');
+  const canEval = hasPermission(permissions, 'daily_evaluation');
+  const canFinance =
+    hasPermission(permissions, 'view_fees') ||
+    hasPermission(permissions, 'collect_fees') ||
+    hasPermission(permissions, 'manage_cashbook');
+  const canSettings =
+    hasPermission(permissions, 'manage_settings') || hasPermission(permissions, 'manage_permissions');
 
   return (
     <div className="space-y-8">
@@ -85,8 +104,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
             {lang === 'bn'
-              ? `স্বাগতম, ${user.displayName} (${user.role})`
-              : `Welcome, ${user.displayName} (${user.role})`}
+              ? `স্বাগতম, ${user.displayName} (${formatRoleLabel(user.role, lang)})`
+              : `Welcome, ${user.displayName} (${formatRoleLabel(user.role, lang)})`}
           </p>
         </div>
 
@@ -107,105 +126,119 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            disabled={isOffline || syncing || pendingOps.length === 0}
-            onClick={onSyncNow}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 transition-colors whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            {pendingOps.length > 0
-              ? `${t('syncNow')} (${pendingOps.length})`
-              : t('syncedAll')}
-          </button>
+          {!isCredentialSession && (
+            <button
+              type="button"
+              disabled={isOffline || syncing || pendingOps.length === 0}
+              onClick={onSyncNow}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              {pendingOps.length > 0
+                ? `${t('syncNow')} (${pendingOps.length})`
+                : t('syncedAll')}
+            </button>
+          )}
         </div>
       </div>
 
       {/* Primary KPI Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
-        <button
-          type="button"
-          onClick={() => onNavigate('students')}
-          className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
-        >
-          <div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{t('totalStudents')}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {students.length}
-            </p>
-          </div>
-          <Users className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
-        </button>
+        {canStudents && (
+          <button
+            type="button"
+            onClick={() => onNavigate('students')}
+            className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
+          >
+            <div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t('totalStudents')}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+                {students.length}
+              </p>
+            </div>
+            <Users className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('teachers')}
-          className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
-        >
-          <div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{t('totalTeachers')}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {teachers.length}
-            </p>
-          </div>
-          <BookOpen className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
-        </button>
+        {canTeachers && (
+          <button
+            type="button"
+            onClick={() => onNavigate('teachers')}
+            className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
+          >
+            <div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t('totalTeachers')}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+                {teachers.length}
+              </p>
+            </div>
+            <BookOpen className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('qrScanner')}
-          className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
-        >
-          <div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{t('todayAttendance')}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {todayEntries}
-            </p>
-          </div>
-          <QrCode className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
-        </button>
+        {(canScanner || hasPermission(permissions, 'confirm_attendance')) && (
+          <button
+            type="button"
+            onClick={() => canScanner ? onNavigate('qrScanner') : onNavigate('myPortal')}
+            className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
+          >
+            <div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t('todayAttendance')}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+                {todayEntries}
+              </p>
+            </div>
+            <QrCode className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('dailyEval')}
-          className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
-        >
-          <div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{t('todayEvaluations')}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {todayEvals}
-            </p>
-          </div>
-          <ClipboardCheck className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
-        </button>
+        {canEval && (
+          <button
+            type="button"
+            onClick={() => onNavigate('dailyEval')}
+            className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
+          >
+            <div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t('todayEvaluations')}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+                {todayEvals}
+              </p>
+            </div>
+            <ClipboardCheck className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('finance')}
-          className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
-        >
-          <div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{t('monthlyCollection')}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              ৳{totalCollected.toLocaleString()}
-            </p>
-          </div>
-          <Wallet className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
-        </button>
+        {canFinance && (
+          <button
+            type="button"
+            onClick={() => onNavigate('finance')}
+            className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
+          >
+            <div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t('monthlyCollection')}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+                ৳{totalCollected.toLocaleString()}
+              </p>
+            </div>
+            <Wallet className="w-5 h-5 text-emerald-800 dark:text-emerald-400" />
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('settings')}
-          className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
-        >
-          <div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{t('pendingQueue')}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              {pendingNotifs}
-            </p>
-          </div>
-          <Bell className="w-5 h-5 text-amber-600" />
-        </button>
+        {canSettings && (
+          <button
+            type="button"
+            onClick={() => onNavigate('settings')}
+            className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
+          >
+            <div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t('pendingQueue')}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+                {pendingNotifs}
+              </p>
+            </div>
+            <Bell className="w-5 h-5 text-amber-600" />
+          </button>
+        )}
       </div>
 
       {/* Scanner Devices & Offline Sync Queue */}
@@ -215,13 +248,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <h2 className="text-base font-semibold text-slate-950 dark:text-white">
               {lang === 'bn' ? 'নিবন্ধিত QR স্ক্যানার ডিভাইস' : 'Registered QR Scanner Devices'}
             </h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('qrScanner')}
-              className="text-xs font-medium text-emerald-800 dark:text-emerald-400 hover:underline"
-            >
-              {lang === 'bn' ? 'স্ক্যানার খুলুন' : 'Open Scanner'}
-            </button>
+            {canScanner && (
+              <button
+                type="button"
+                onClick={() => onNavigate('qrScanner')}
+                className="text-xs font-medium text-emerald-800 dark:text-emerald-400 hover:underline"
+              >
+                {lang === 'bn' ? 'স্ক্যানার খুলুন' : 'Open Scanner'}
+              </button>
+            )}
           </div>
 
           {scanners.length === 0 ? (

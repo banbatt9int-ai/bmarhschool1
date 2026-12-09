@@ -1,6 +1,6 @@
 import { jsPDF } from 'jspdf';
 import QRCode from 'qrcode';
-import type { Language, SchoolSettings } from '../types/school';
+import type { Language, SchoolSettings, TeacherStaffCategory } from '../types/school';
 
 // ISO/IEC 7810 ID-1 (CR80) International Standard ID Card dimensions in millimeters
 export const CR80_WIDTH_MM = 85.6;
@@ -9,7 +9,7 @@ export const CR80_HEIGHT_MM = 53.98;
 export type IdCardOrientation = 'portrait' | 'landscape';
 
 export interface IdCardPersonData {
-  category: 'student' | 'teacher' | 'staff';
+  category: 'student' | TeacherStaffCategory;
   code: string;
   nameBn: string;
   nameEn: string;
@@ -159,15 +159,41 @@ function wrapLines(
 }
 
 function getRoleBadgeText(category: IdCardPersonData['category'], lang: Language): string {
-  if (category === 'teacher') return lang === 'bn' ? 'শিক্ষক আইডি' : 'TEACHER ID';
-  if (category === 'staff') return lang === 'bn' ? 'কর্মচারী আইডি' : 'STAFF ID';
-  return lang === 'bn' ? 'শিক্ষার্থী আইডি' : 'STUDENT ID';
+  switch (category) {
+    case 'teacher':
+      return lang === 'bn' ? 'শিক্ষক আইডি' : 'TEACHER ID';
+    case 'accountant':
+      return lang === 'bn' ? 'হিসাবরক্ষক আইডি' : 'ACCOUNTANT ID';
+    case 'receptionist':
+      return lang === 'bn' ? 'রিসেপশনিস্ট আইডি' : 'RECEPTIONIST ID';
+    case 'parent':
+      return lang === 'bn' ? 'অভিভাবক কার্ড' : 'GUARDIAN ID';
+    case 'scanner_device':
+      return lang === 'bn' ? 'স্ক্যানার টার্মিনাল' : 'SCANNER DEVICE';
+    case 'staff':
+      return lang === 'bn' ? 'কর্মচারী আইডি' : 'STAFF ID';
+    default:
+      return lang === 'bn' ? 'শিক্ষার্থী আইডি' : 'STUDENT ID';
+  }
 }
 
 function getRoleAccentColor(category: IdCardPersonData['category']): string {
-  if (category === 'teacher') return '#1D4ED8'; // Royal blue
-  if (category === 'staff') return '#B45309'; // Amber
-  return '#065F46'; // Emerald
+  switch (category) {
+    case 'teacher':
+      return '#1D4ED8';
+    case 'accountant':
+      return '#0F766E';
+    case 'receptionist':
+      return '#7C3AED';
+    case 'parent':
+      return '#0369A1';
+    case 'scanner_device':
+      return '#334155';
+    case 'staff':
+      return '#B45309';
+    default:
+      return '#065F46';
+  }
 }
 
 async function renderCardFrontCanvas(

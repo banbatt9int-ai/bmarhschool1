@@ -20,7 +20,8 @@ import {
 } from 'lucide-react';
 import { useT } from '../i18n/translations';
 import { SCHOOL_IMAGES } from '../lib/defaultSchoolData';
-import type { Language, SchoolSettings, UserAccount } from '../types/school';
+import { formatRoleLabel, hasPermission, resolveUserPermissions } from '../lib/permissions';
+import type { Language, PermissionKey, SchoolSettings, UserAccount } from '../types/school';
 
 export type WorkspaceTab =
   | 'dashboard'
@@ -42,6 +43,7 @@ interface WorkspaceShellProps {
   onToggleDark: () => void;
   user: UserAccount;
   settings: SchoolSettings;
+  permissions?: Set<PermissionKey>;
   activeTab: WorkspaceTab;
   onTabChange: (tab: WorkspaceTab) => void;
   isOffline: boolean;
@@ -59,6 +61,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   onToggleDark,
   user,
   settings,
+  permissions,
   activeTab,
   onTabChange,
   isOffline,
@@ -71,25 +74,85 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   const t = useT(lang);
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const isAdmin = !isCredentialSession && (user.role === 'super_admin' || user.role === 'school_admin');
-  const isHead = !isCredentialSession && (isAdmin || user.role === 'head_teacher');
-  const isTeacher = isHead || user.role === 'teacher';
-  const isAccountant = !isCredentialSession && (isHead || user.role === 'accountant');
-  const isStaff =
-    !isCredentialSession && (isTeacher || isAccountant || user.role === 'receptionist');
+  const perms = permissions ?? resolveUserPermissions(user, settings);
 
   const navItems: { id: WorkspaceTab; label: string; icon: React.ReactNode; visible: boolean }[] = [
-    { id: 'dashboard', label: t('dashboard'), icon: <LayoutDashboard className="w-4 h-4" />, visible: isStaff },
-    { id: 'students', label: t('students'), icon: <Users className="w-4 h-4" />, visible: isStaff },
-    { id: 'teachers', label: t('teachers'), icon: <BookOpen className="w-4 h-4" />, visible: isHead },
-    { id: 'dailyEval', label: t('dailyEval'), icon: <ClipboardCheck className="w-4 h-4" />, visible: isTeacher },
-    { id: 'qrScanner', label: t('qrScanner'), icon: <QrCode className="w-4 h-4" />, visible: isStaff },
-    { id: 'exams', label: t('exams'), icon: <Award className="w-4 h-4" />, visible: !isCredentialSession && isTeacher },
-    { id: 'finance', label: t('finance'), icon: <Wallet className="w-4 h-4" />, visible: isAccountant },
-    { id: 'bannersNotices', label: t('bannersNotices'), icon: <Megaphone className="w-4 h-4" />, visible: isHead },
-    { id: 'settings', label: t('settings'), icon: <Settings className="w-4 h-4" />, visible: isAdmin },
-    { id: 'library', label: t('library'), icon: <Library className="w-4 h-4" />, visible: true },
-    { id: 'myPortal', label: t('myPortal'), icon: <UserCheck className="w-4 h-4" />, visible: true },
+    {
+      id: 'dashboard',
+      label: t('dashboard'),
+      icon: <LayoutDashboard className="w-4 h-4" />,
+      visible: hasPermission(perms, 'view_dashboard'),
+    },
+    {
+      id: 'students',
+      label: t('students'),
+      icon: <Users className="w-4 h-4" />,
+      visible: hasPermission(perms, 'view_students') || hasPermission(perms, 'manage_students'),
+    },
+    {
+      id: 'teachers',
+      label: t('teachers'),
+      icon: <BookOpen className="w-4 h-4" />,
+      visible: hasPermission(perms, 'view_teachers') || hasPermission(perms, 'manage_teachers'),
+    },
+    {
+      id: 'dailyEval',
+      label: t('dailyEval'),
+      icon: <ClipboardCheck className="w-4 h-4" />,
+      visible: hasPermission(perms, 'daily_evaluation'),
+    },
+    {
+      id: 'qrScanner',
+      label: t('qrScanner'),
+      icon: <QrCode className="w-4 h-4" />,
+      visible:
+        hasPermission(perms, 'qr_scan') ||
+        hasPermission(perms, 'view_attendance_log') ||
+        hasPermission(perms, 'manage_scanner_devices'),
+    },
+    {
+      id: 'exams',
+      label: t('exams'),
+      icon: <Award className="w-4 h-4" />,
+      visible:
+        hasPermission(perms, 'view_exams') ||
+        hasPermission(perms, 'enter_marks') ||
+        hasPermission(perms, 'publish_marks'),
+    },
+    {
+      id: 'finance',
+      label: t('finance'),
+      icon: <Wallet className="w-4 h-4" />,
+      visible:
+        hasPermission(perms, 'view_fees') ||
+        hasPermission(perms, 'collect_fees') ||
+        hasPermission(perms, 'manage_cashbook'),
+    },
+    {
+      id: 'bannersNotices',
+      label: t('bannersNotices'),
+      icon: <Megaphone className="w-4 h-4" />,
+      visible: !isCredentialSession && hasPermission(perms, 'manage_notices'),
+    },
+    {
+      id: 'settings',
+      label: t('settings'),
+      icon: <Settings className="w-4 h-4" />,
+      visible:
+        hasPermission(perms, 'manage_settings') || hasPermission(perms, 'manage_permissions'),
+    },
+    {
+      id: 'library',
+      label: t('library'),
+      icon: <Library className="w-4 h-4" />,
+      visible: hasPermission(perms, 'view_library') || hasPermission(perms, 'manage_library'),
+    },
+    {
+      id: 'myPortal',
+      label: t('myPortal'),
+      icon: <UserCheck className="w-4 h-4" />,
+      visible: hasPermission(perms, 'view_my_portal'),
+    },
   ];
 
   const visibleItems = navItems.filter((item) => item.visible);
@@ -223,7 +286,10 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
               </span>
             )}
             <span className="hidden sm:inline text-slate-500">
-              {user.displayName} · <strong className="text-slate-800 dark:text-slate-200">{user.role}</strong>
+              {user.displayName} ·{' '}
+              <strong className="text-slate-800 dark:text-slate-200">
+                {formatRoleLabel(user.role, lang)}
+              </strong>
             </span>
           </div>
         </header>

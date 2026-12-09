@@ -17,6 +17,7 @@ import {
   KeyRound,
   GraduationCap,
   Eye,
+  EyeOff,
   Download,
   Loader2,
 } from 'lucide-react';
@@ -47,7 +48,6 @@ interface PublicPortalProps {
   publicBooks?: LibraryBook[];
   user: UserAccount | null;
   isOffline: boolean;
-  onSignInClick: () => void;
   onCredentialLogin: (userId: string, password: string) => Promise<string | null>;
   onOpenPortal: () => void;
 }
@@ -65,7 +65,6 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   publicBooks = [],
   user,
   isOffline,
-  onSignInClick,
   onCredentialLogin,
   onOpenPortal,
 }) => {
@@ -87,6 +86,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [credUserId, setCredUserId] = useState('');
   const [credPassword, setCredPassword] = useState('');
+  const [showCredPassword, setShowCredPassword] = useState(false);
   const [credLoading, setCredLoading] = useState(false);
   const [credError, setCredError] = useState<string | null>(null);
 
@@ -116,9 +116,12 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
     .sort((a, b) => Number(b.pinned) - Number(a.pinned));
 
   const filteredTeachers = teachersPublic
+    .filter((item) => !['parent', 'scanner_device'].includes(item.roleType || 'teacher'))
     .filter((item) => {
+      const rt = item.roleType || 'teacher';
       if (directoryRoleFilter === 'all') return true;
-      return (item.roleType || 'teacher') === directoryRoleFilter;
+      if (directoryRoleFilter === 'teacher') return rt === 'teacher';
+      return rt !== 'teacher';
     })
     .filter((item) => {
       const q = directorySearch.trim().toLowerCase();
@@ -720,7 +723,22 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 </div>
                 <div className="min-w-0 space-y-1">
                   <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                    {teacher.teacherCode} · {teacher.roleType === 'staff' ? (lang === 'bn' ? 'কর্মচারী' : 'Staff') : (lang === 'bn' ? 'শিক্ষক' : 'Teacher')}
+                    {teacher.teacherCode} ·{' '}
+                    {teacher.roleType === 'accountant'
+                      ? lang === 'bn'
+                        ? 'হিসাবরক্ষক'
+                        : 'Accountant'
+                      : teacher.roleType === 'receptionist'
+                        ? lang === 'bn'
+                          ? 'রিসেপশনিস্ট'
+                          : 'Receptionist'
+                        : teacher.roleType === 'staff'
+                          ? lang === 'bn'
+                            ? 'কর্মচারী'
+                            : 'Staff'
+                          : lang === 'bn'
+                            ? 'শিক্ষক'
+                            : 'Teacher'}
                   </p>
                   <h3 className="text-sm font-bold text-slate-950 dark:text-white truncate">
                     {lang === 'bn' ? teacher.nameBn : teacher.nameEn}
@@ -965,7 +983,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
         </div>
       )}
 
-      {/* Unified Portal Login Modal (Student/Teacher ID+Password OR Google Workspace) */}
+      {/* Unified Portal Login Modal (Email / User ID + Password) */}
       {loginModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
@@ -976,7 +994,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               </h2>
               <button
                 type="button"
-                onClick={() => setLoginModalOpen(false)}
+                onClick={() => {
+                  setShowCredPassword(false);
+                  setLoginModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <X className="w-4 h-4" />
@@ -986,29 +1007,59 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             <form onSubmit={handleCredSubmit} className="space-y-3 text-xs">
               <p className="text-slate-500 dark:text-slate-400">
                 {lang === 'bn'
-                  ? 'শিক্ষার্থী, শিক্ষক ও কর্মচারীরা User ID এবং পাসওয়ার্ড দিয়ে ব্যক্তিগত পোর্টালে প্রবেশ করুন।'
-                  : 'Students, teachers, and staff may sign in with their assigned User ID and Password.'}
+                  ? 'শিক্ষক, হিসাবরক্ষক, রিসেপশনিস্ট, শিক্ষার্থী, অভিভাবক ও স্ক্যানার ডিভাইস নির্ধারিত Email / User ID এবং পাসওয়ার্ড দিয়ে লগইন করুন।'
+                  : 'Sign in using your assigned Email / User ID and Password (supports Teacher, Accountant, Receptionist, Student, Parent/Guardian, Scanner Device & Admin accounts).'}
               </p>
               <div>
-                <label className="block mb-1 font-medium">User ID</label>
+                <label className="block mb-1 font-medium">Email / User ID</label>
                 <input
+                  type="text"
                   required
+                  autoComplete="username"
                   value={credUserId}
                   onChange={(e) => setCredUserId(e.target.value)}
-                  placeholder="STD-2026-001 / TCH-101"
+                  placeholder="email@school.edu / TCH-101 / ACC-101 / STD-2026-001"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>
               <div>
                 <label className="block mb-1 font-medium">Password</label>
-                <input
-                  type="password"
-                  required
-                  value={credPassword}
-                  onChange={(e) => setCredPassword(e.target.value)}
-                  placeholder="••••••"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                />
+                <div className="relative">
+                  <input
+                    type={showCredPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={credPassword}
+                    onChange={(e) => setCredPassword(e.target.value)}
+                    placeholder="••••••"
+                    className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCredPassword((prev) => !prev)}
+                    aria-label={
+                      showCredPassword
+                        ? lang === 'bn'
+                          ? 'পাসওয়ার্ড লুকান'
+                          : 'Hide password'
+                        : lang === 'bn'
+                          ? 'পাসওয়ার্ড দেখুন'
+                          : 'Show password'
+                    }
+                    title={
+                      showCredPassword
+                        ? lang === 'bn'
+                          ? 'পাসওয়ার্ড লুকান'
+                          : 'Hide password'
+                        : lang === 'bn'
+                          ? 'পাসওয়ার্ড দেখুন'
+                          : 'Show password'
+                    }
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    {showCredPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               {credError && (
                 <p className="text-rose-600 dark:text-rose-400 font-medium">{credError}</p>
@@ -1021,25 +1072,6 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 {credLoading ? '...' : t('credentialLogin')}
               </button>
             </form>
-
-            <div className="relative flex py-1 items-center">
-              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-              <span className="shrink mx-3 text-[11px] text-slate-400 uppercase">
-                {lang === 'bn' ? 'অথবা' : 'OR'}
-              </span>
-              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setLoginModalOpen(false);
-                onSignInClick();
-              }}
-              className="w-full py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-            >
-              {t('signInGoogle')}
-            </button>
           </div>
         </div>
       )}

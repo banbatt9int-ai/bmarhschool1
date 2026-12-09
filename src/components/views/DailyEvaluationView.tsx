@@ -6,11 +6,13 @@ import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
 import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
+import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
 import type {
   AttendanceEvent,
   DailyEvaluation,
   ExamMark,
   Language,
+  PermissionKey,
   SchoolSettings,
   StudentPrivateRecord,
   TeacherPrivateRecord,
@@ -20,6 +22,7 @@ import type {
 interface DailyEvaluationViewProps {
   lang: Language;
   user: UserAccount;
+  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   teachers?: TeacherPrivateRecord[];
@@ -62,6 +65,7 @@ function toSubjectKey(subject: string): string {
 export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   lang,
   user,
+  permissions,
   settings,
   students,
   teachers = [],
@@ -79,6 +83,8 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   onPortalEvalSuccess,
 }) => {
   const t = useT(lang);
+  const perms = permissions || resolveUserPermissions(user, settings);
+  const canEvaluate = hasPermission(perms, 'daily_evaluation');
   const classOptions = useMemo(() => {
     const set = new Set<string>(DEFAULT_CLASSES);
     students.forEach((s) => {
@@ -241,6 +247,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   };
 
   const handleBulkSave = async () => {
+    if (!canEvaluate) return;
     const cleanSubject = subject.trim() || 'বাংলা';
     const subjectSlug = toSubjectKey(cleanSubject);
 
@@ -700,7 +707,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
 
         <button
           type="button"
-          disabled={saving || classStudents.length === 0}
+          disabled={!canEvaluate || saving || classStudents.length === 0}
           onClick={handleBulkSave}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
         >

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
-  signInWithPopup,
   signOut,
   type User as FirebaseUser,
 } from 'firebase/auth';
@@ -22,9 +21,9 @@ import {
 import {
   auth,
   db,
-  googleProvider,
   handleFirestoreError,
   OperationType,
+  signInFirebaseEmail,
 } from './lib/firebase';
 import {
   DEFAULT_DEMO_BANNERS,
@@ -43,6 +42,11 @@ import {
   type PendingOperation,
 } from './lib/offlineSync';
 import { useT } from './i18n/translations';
+import {
+  getDefaultLandingTab,
+  hasPermission,
+  resolveUserPermissions,
+} from './lib/permissions';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PublicPortal } from './components/PublicPortal';
 import { WorkspaceShell, type WorkspaceTab } from './components/WorkspaceShell';
@@ -69,6 +73,7 @@ import {
   type LibraryBook,
   type Notice,
   type NotificationQueueItem,
+  type PermissionKey,
   type QrToken,
   type ScannerDevice,
   type SchoolMessage,
@@ -96,6 +101,9 @@ function SchoolAppContent() {
     token: string;
     user: UserAccount;
   } | null>(null);
+  const [resolvedPortalPermissions, setResolvedPortalPermissions] = useState<PermissionKey[] | null>(
+    null
+  );
 
   const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
   const [banners, setBanners] = useState<HomeBanner[]>(DEFAULT_DEMO_BANNERS);
@@ -144,11 +152,69 @@ function SchoolAppContent() {
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
   const isCredentialSession = Boolean(portalSession);
+  const userPerms: Set<PermissionKey> = activeUser
+    ? isCredentialSession && resolvedPortalPermissions
+      ? new Set<PermissionKey>(resolvedPortalPermissions)
+      : resolveUserPermissions(activeUser, settings)
+    : new Set<PermissionKey>();
 
   const historyReadyRef = useRef(false);
   const skipHistoryPushRef = useRef(false);
   const hasUserRef = useRef(false);
   hasUserRef.current = Boolean(activeUser);
+
+  useEffect(() => {
+    if (mode !== 'workspace' || !activeUser) return;
+    const isTabAllowed = (tab: WorkspaceTab): boolean => {
+      switch (tab) {
+        case 'dashboard':
+          return hasPermission(userPerms, 'view_dashboard');
+        case 'students':
+          return hasPermission(userPerms, 'view_students') || hasPermission(userPerms, 'manage_students');
+        case 'teachers':
+          return hasPermission(userPerms, 'view_teachers') || hasPermission(userPerms, 'manage_teachers');
+        case 'dailyEval':
+          return hasPermission(userPerms, 'daily_evaluation');
+        case 'qrScanner':
+          return (
+            hasPermission(userPerms, 'qr_scan') ||
+            hasPermission(userPerms, 'view_attendance_log') ||
+            hasPermission(userPerms, 'manage_scanner_devices')
+          );
+        case 'exams':
+          return (
+            hasPermission(userPerms, 'view_exams') ||
+            hasPermission(userPerms, 'enter_marks') ||
+            hasPermission(userPerms, 'publish_marks')
+          );
+        case 'finance':
+          return (
+            hasPermission(userPerms, 'view_fees') ||
+            hasPermission(userPerms, 'collect_fees') ||
+            hasPermission(userPerms, 'manage_cashbook')
+          );
+        case 'bannersNotices':
+          return !isCredentialSession && hasPermission(userPerms, 'manage_notices');
+        case 'settings':
+          return (
+            hasPermission(userPerms, 'manage_settings') ||
+            hasPermission(userPerms, 'manage_permissions')
+          );
+        case 'library':
+          return hasPermission(userPerms, 'view_library') || hasPermission(userPerms, 'manage_library');
+        case 'myPortal':
+          return hasPermission(userPerms, 'view_my_portal');
+        default:
+          return false;
+      }
+    };
+    if (!isTabAllowed(activeTab)) {
+      const next = getDefaultLandingTab(userPerms, activeUser.role);
+      if (next !== activeTab) {
+        setActiveTab(next);
+      }
+    }
+  }, [mode, activeUser, userPerms, isCredentialSession, activeTab]);
 
   useEffect(() => {
     document.title = 'School Management System';
@@ -354,15 +420,9 @@ function SchoolAppContent() {
           }
           setUserAccount(account);
           setPortalSession(null);
-          const isStaff = [
-            'super_admin',
-            'school_admin',
-            'head_teacher',
-            'teacher',
-            'accountant',
-            'receptionist',
-          ].includes(account.role);
-          setActiveTab(isStaff ? 'dashboard' : 'myPortal');
+          setResolvedPortalPermissions(null);
+          const computedPerms = resolveUserPermissions(account, settings);
+          setActiveTab(getDefaultLandingTab(computedPerms, account.role));
         } else {
           const initialRole = isBootstrapAdmin ? 'super_admin' : 'student';
           const newAccount: UserAccount = {
@@ -386,7 +446,9 @@ function SchoolAppContent() {
           }
           setUserAccount(newAccount);
           setPortalSession(null);
-          setActiveTab(isBootstrapAdmin ? 'dashboard' : 'myPortal');
+          setResolvedPortalPermissions(null);
+          const computedPerms = resolveUserPermissions(newAccount, settings);
+          setActiveTab(getDefaultLandingTab(computedPerms, initialRole));
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.GET, `users/${fbUser.uid}`);
@@ -512,11 +574,37 @@ function SchoolAppContent() {
     const isHead = isAdmin || role === 'head_teacher';
     const isTeacher = isHead || role === 'teacher';
     const isAccountant = isHead || role === 'accountant';
-    const isStaff = isTeacher || isAccountant || role === 'receptionist';
+    const isReceptionist = role === 'receptionist';
+    const isStaff = isTeacher || isAccountant || isReceptionist;
+    const isScanner = role === 'scanner_device';
     const isParent = role === 'parent';
     const ownershipField = isParent ? 'parentUid' : 'ownerUid';
 
     const unsubs: (() => void)[] = [];
+
+    // Scanner-device Firebase user only listens to scanner/QR/attendance
+    if (isScanner) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'qr_tokens'), limit(80)),
+          (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
+        ),
+        onSnapshot(
+          query(collection(db, 'scanner_devices'), limit(20)),
+          (s) => setScanners(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ScannerDevice)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'scanner_devices')
+        ),
+        onSnapshot(
+          query(collection(db, 'attendance_events'), limit(100)),
+          (s) => setAttendance(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AttendanceEvent)),
+          (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
+        )
+      );
+      return () => {
+        unsubs.forEach((fn) => fn());
+      };
+    }
 
     // Students
     const stuQ = isStaff
@@ -572,10 +660,11 @@ function SchoolAppContent() {
     );
 
     // Fees
-    if (isAccountant || !isStaff) {
-      const feesQ = isAccountant
-        ? query(collection(db, 'student_fees'), limit(80))
-        : query(collection(db, 'student_fees'), where(ownershipField, '==', uid), limit(30));
+    if (isAccountant || isReceptionist || !isStaff) {
+      const feesQ =
+        isAccountant || isReceptionist
+          ? query(collection(db, 'student_fees'), limit(80))
+          : query(collection(db, 'student_fees'), where(ownershipField, '==', uid), limit(30));
       unsubs.push(
         onSnapshot(
           feesQ,
@@ -712,10 +801,10 @@ function SchoolAppContent() {
       );
     }
 
-    if (isAdmin) {
+    if (isHead) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'users'), limit(80)),
+          query(collection(db, 'users'), limit(120)),
           (s) => setUsersList(s.docs.map((d) => d.data() as UserAccount)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'users')
         )
@@ -771,10 +860,12 @@ function SchoolAppContent() {
             students,
             teachers: isHead ? teachers : undefined,
             qrTokens,
+            scanners,
             attendance,
             evaluations,
             examMarks: isTeacher ? examMarks : undefined,
-            fees: isAccountant ? fees : undefined,
+            fees: isAccountant || role === 'receptionist' ? fees : undefined,
+            ledger: isAccountant ? ledger : undefined,
             messages,
             libraryBooks,
           }),
@@ -795,20 +886,27 @@ function SchoolAppContent() {
     students,
     teachers,
     qrTokens,
+    scanners,
     attendance,
     evaluations,
     examMarks,
     fees,
+    ledger,
     messages,
     libraryBooks,
   ]);
 
   const flushPortalPending = useCallback(async () => {
     if (!firebaseUser || !userAccount || portalSession || isOffline) return;
-    const isTeacher = ['super_admin', 'school_admin', 'head_teacher', 'teacher'].includes(
-      userAccount.role
-    );
-    if (!isTeacher) return;
+    const isStaff = [
+      'super_admin',
+      'school_admin',
+      'head_teacher',
+      'teacher',
+      'accountant',
+      'receptionist',
+    ].includes(userAccount.role);
+    if (!isStaff) return;
 
     try {
       const idToken = await firebaseUser.getIdToken().catch(() => null);
@@ -820,7 +918,20 @@ function SchoolAppContent() {
       const data = (await resp.json()) as {
         items?: {
           id: string;
-          kind: 'evaluation' | 'message' | 'attendance';
+          kind:
+            | 'evaluation'
+            | 'message'
+            | 'attendance'
+            | 'exam_mark'
+            | 'student'
+            | 'student_public'
+            | 'teacher'
+            | 'teacher_public'
+            | 'qr_token'
+            | 'fee'
+            | 'ledger'
+            | 'scanner_device'
+            | 'notification';
           docId: string;
           payload: Record<string, unknown>;
         }[];
@@ -886,11 +997,154 @@ function SchoolAppContent() {
                 createdAt: now,
               });
             }
+          } else if (item.kind === 'student') {
+            const stuRef = doc(db, 'students', item.docId);
+            if (item.payload._deleted === true) {
+              batch.delete(stuRef);
+              batch.delete(doc(db, 'student_public_profiles', item.docId));
+            } else {
+              const existingSnap = await getDoc(stuRef).catch(() => null);
+              if (existingSnap && existingSnap.exists()) {
+                const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
+                void _cb;
+                void _ca;
+                batch.update(stuRef, { ...rest, updatedAt: now });
+              } else {
+                batch.set(stuRef, {
+                  ...item.payload,
+                  createdBy: firebaseUser.uid,
+                  createdAt: now,
+                  updatedAt: now,
+                });
+              }
+            }
+          } else if (item.kind === 'student_public') {
+            batch.set(
+              doc(db, 'student_public_profiles', item.docId),
+              {
+                ...item.payload,
+                updatedBy: firebaseUser.uid,
+                updatedAt: now,
+              },
+              { merge: true }
+            );
+          } else if (item.kind === 'teacher') {
+            const tchRef = doc(db, 'teachers', item.docId);
+            const existingSnap = await getDoc(tchRef).catch(() => null);
+            if (existingSnap && existingSnap.exists()) {
+              const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
+              void _cb;
+              void _ca;
+              batch.update(tchRef, { ...rest, updatedAt: now });
+            } else {
+              batch.set(tchRef, {
+                ...item.payload,
+                createdBy: firebaseUser.uid,
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
+          } else if (item.kind === 'teacher_public') {
+            batch.set(
+              doc(db, 'teacher_public_profiles', item.docId),
+              {
+                ...item.payload,
+                updatedBy: firebaseUser.uid,
+                updatedAt: now,
+              },
+              { merge: true }
+            );
+          } else if (item.kind === 'qr_token') {
+            const qrRef = doc(db, 'qr_tokens', item.docId);
+            const existingSnap = await getDoc(qrRef).catch(() => null);
+            if (existingSnap && existingSnap.exists()) {
+              const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
+              void _cb;
+              void _ca;
+              batch.update(qrRef, { ...rest, updatedAt: now });
+            } else {
+              batch.set(qrRef, {
+                ...item.payload,
+                createdBy: firebaseUser.uid,
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
+          } else if (item.kind === 'exam_mark') {
+            const markRef = doc(db, 'exam_marks', item.docId);
+            if (item.payload._deleted === true) {
+              batch.delete(markRef);
+            } else {
+              const existingSnap = await getDoc(markRef).catch(() => null);
+              if (existingSnap && existingSnap.exists()) {
+                const { recordedBy: _rb, createdAt: _ca, ...rest } = item.payload;
+                void _rb;
+                void _ca;
+                batch.update(markRef, { ...rest, updatedAt: now });
+              } else {
+                batch.set(markRef, {
+                  ...item.payload,
+                  recordedBy: firebaseUser.uid,
+                  createdAt: now,
+                  updatedAt: now,
+                });
+              }
+            }
+          } else if (item.kind === 'fee') {
+            const feeRef = doc(db, 'student_fees', item.docId);
+            const existingSnap = await getDoc(feeRef).catch(() => null);
+            if (existingSnap && existingSnap.exists()) {
+              const { collectedBy: _cb, createdAt: _ca, ...rest } = item.payload;
+              void _cb;
+              void _ca;
+              batch.update(feeRef, { ...rest, updatedAt: now });
+            } else {
+              batch.set(feeRef, {
+                ...item.payload,
+                collectedBy: firebaseUser.uid,
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
+          } else if (item.kind === 'ledger') {
+            const ledRef = doc(db, 'finance_ledger', item.docId);
+            if (item.payload._deleted === true) {
+              batch.delete(ledRef);
+            } else {
+              batch.set(ledRef, {
+                ...item.payload,
+                recordedBy: firebaseUser.uid,
+                createdAt: now,
+              });
+            }
+          } else if (item.kind === 'scanner_device') {
+            const devRef = doc(db, 'scanner_devices', item.docId);
+            const existingSnap = await getDoc(devRef).catch(() => null);
+            if (existingSnap && existingSnap.exists()) {
+              const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
+              void _cb;
+              void _ca;
+              batch.update(devRef, { ...rest, updatedAt: now });
+            } else {
+              batch.set(devRef, {
+                ...item.payload,
+                createdBy: firebaseUser.uid,
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
+          } else if (item.kind === 'notification') {
+            batch.set(doc(db, 'notification_queue', item.docId), {
+              ...item.payload,
+              createdBy: firebaseUser.uid,
+              createdAt: now,
+              updatedAt: now,
+            });
           }
           await batch.commit();
           ackIds.push(item.id);
         } catch {
-          // skip failed item and continue
+          // skip item if current user lacks Firestore permission for this doc kind
         }
       }
       if (ackIds.length > 0) {
@@ -912,67 +1166,136 @@ function SchoolAppContent() {
     void flushPortalPending();
   }, [flushPortalPending]);
 
-  const fetchPortalData = useCallback(async (token: string) => {
+  const fetchPortalData = useCallback(async (token: string): Promise<PermissionKey[] | null> => {
     const resp = await fetch('/api/portal/data', {
       cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!resp.ok) return;
+    if (!resp.ok) return null;
     const data = (await resp.json()) as {
+      resolvedPermissions?: PermissionKey[];
+      customPermissions?: PermissionKey[];
+      customRestrictions?: PermissionKey[];
       settings?: SchoolSettings | null;
       students?: StudentPrivateRecord[];
       teachers?: TeacherPrivateRecord[];
       peerTeachers?: TeacherPrivateRecord[];
       qrTokens?: QrToken[];
+      scanners?: ScannerDevice[];
       attendance?: AttendanceEvent[];
       evaluations?: DailyEvaluation[];
       examMarks?: ExamMark[];
       fees?: StudentFee[];
+      ledger?: FinanceLedgerEntry[];
       notices?: Notice[];
       messages?: SchoolMessage[];
       libraryBooks?: LibraryBook[];
     };
+    if (Array.isArray(data.resolvedPermissions)) {
+      setResolvedPortalPermissions(data.resolvedPermissions);
+    }
+    if (Array.isArray(data.customPermissions) || Array.isArray(data.customRestrictions)) {
+      setPortalSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              user: {
+                ...prev.user,
+                customPermissions: data.customPermissions ?? prev.user.customPermissions,
+                customRestrictions: data.customRestrictions ?? prev.user.customRestrictions,
+              },
+            }
+          : prev
+      );
+    }
     if (data.settings) setSettings(data.settings);
     if (Array.isArray(data.students)) setStudents(data.students);
     if (Array.isArray(data.teachers)) setTeachers(data.teachers);
     if (Array.isArray(data.peerTeachers)) setPeerTeachers(data.peerTeachers);
     if (Array.isArray(data.qrTokens)) setQrTokens(data.qrTokens);
+    if (Array.isArray(data.scanners)) setScanners(data.scanners);
     if (Array.isArray(data.attendance)) setAttendance(data.attendance);
     if (Array.isArray(data.evaluations)) setEvaluations(data.evaluations);
     if (Array.isArray(data.examMarks)) setExamMarks(data.examMarks);
     if (Array.isArray(data.fees)) setFees(data.fees);
+    if (Array.isArray(data.ledger)) setLedger(data.ledger);
     if (Array.isArray(data.notices) && data.notices.length > 0) setNotices(data.notices);
     if (Array.isArray(data.messages)) setMessages(data.messages);
     if (Array.isArray(data.libraryBooks)) setLibraryBooks(data.libraryBooks);
+    return data.resolvedPermissions || null;
   }, []);
 
   const handleCredentialLogin = async (
-    userId: string,
+    identifierRaw: string,
     password: string
   ): Promise<string | null> => {
     if (!navigator.onLine) {
       return t('noInternetLogin');
     }
+    const identifier = identifierRaw.trim();
+    if (!identifier || !password) {
+      return lang === 'bn'
+        ? 'Email / User ID এবং পাসওয়ার্ড দিন।'
+        : 'Email / User ID and password are required.';
+    }
+
+    let firebaseErrCode = '';
+    if (identifier.includes('@')) {
+      try {
+        await signInFirebaseEmail(identifier, password);
+        setAuthBannerMsg(null);
+        setPortalSession(null);
+        setResolvedPortalPermissions(null);
+        setMode('workspace');
+        return null;
+      } catch (err) {
+        firebaseErrCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: string }).code || '')
+            : '';
+        if (firebaseErrCode === 'auth/too-many-requests') {
+          return lang === 'bn'
+            ? 'অতিরিক্ত ভুল চেষ্টার কারণে সাময়িকভাবে লগইন বন্ধ রয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+            : 'Too many failed attempts. Please wait a moment and try again.';
+        }
+      }
+    }
+
     try {
       const resp = await fetch('/api/portal/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId, password }),
+        body: JSON.stringify({ userId: identifier, password }),
       });
       const data = (await resp.json()) as {
         token?: string;
         user?: UserAccount;
+        permissions?: PermissionKey[];
         error?: string;
       };
       if (!resp.ok || !data.token || !data.user) {
+        if (firebaseErrCode === 'auth/operation-not-allowed') {
+          return lang === 'bn'
+            ? 'Firebase Console-এ Email/Password লগইন চালু করা নেই অথবা প্রদত্ত ইমেইল ও পাসওয়ার্ড সঠিক নয়।'
+            : 'Email/Password sign-in is not enabled in Firebase Console, or credentials are invalid.';
+        }
         return (
           data.error ||
-          (lang === 'bn' ? 'ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।' : 'Invalid User ID or password.')
+          (lang === 'bn'
+            ? 'Email / User ID বা পাসওয়ার্ড সঠিক নয়।'
+            : 'Invalid Email / User ID or password.')
         );
       }
+      setAuthBannerMsg(null);
       setPortalSession({ token: data.token, user: data.user });
-      await fetchPortalData(data.token);
-      setActiveTab('myPortal');
+      if (Array.isArray(data.permissions)) {
+        setResolvedPortalPermissions(data.permissions);
+      }
+      const latestPerms = await fetchPortalData(data.token);
+      const permSet = new Set<PermissionKey>(
+        latestPerms || data.permissions || Array.from(resolveUserPermissions(data.user, settings))
+      );
+      setActiveTab(getDefaultLandingTab(permSet, data.user.role));
       setMode('workspace');
       return null;
     } catch {
@@ -980,32 +1303,20 @@ function SchoolAppContent() {
     }
   };
 
-  const handleSignIn = async () => {
-    setAuthBannerMsg(null);
-    if (!navigator.onLine) {
-      setAuthBannerMsg(t('noInternetLogin'));
-      return;
-    }
-    try {
-      await signInWithPopup(auth, googleProvider);
-      setPortalSession(null);
-      setMode('workspace');
-    } catch (err) {
-      setAuthBannerMsg(err instanceof Error ? err.message : 'Sign-in cancelled.');
-    }
-  };
-
   const handleSignOut = async () => {
     if (portalSession) {
       setPortalSession(null);
+      setResolvedPortalPermissions(null);
       setStudents([]);
       setTeachers([]);
       setPeerTeachers([]);
+      setScanners([]);
       setMessages([]);
       setAttendance([]);
       setEvaluations([]);
       setExamMarks([]);
       setFees([]);
+      setLedger([]);
       setLibraryBooks([]);
       setMode('public');
       return;
@@ -1085,13 +1396,38 @@ function SchoolAppContent() {
           publicBooks={publicLibraryBooks}
           user={activeUser}
           isOffline={isOffline}
-          onSignInClick={() => void handleSignIn()}
           onCredentialLogin={handleCredentialLogin}
           onOpenPortal={() => setMode('workspace')}
         />
       </>
     );
   }
+
+  const canOpenStudents =
+    hasPermission(userPerms, 'view_students') || hasPermission(userPerms, 'manage_students');
+  const canOpenTeachers =
+    hasPermission(userPerms, 'view_teachers') || hasPermission(userPerms, 'manage_teachers');
+  const canOpenDailyEval = hasPermission(userPerms, 'daily_evaluation');
+  const canOpenQrScanner =
+    hasPermission(userPerms, 'qr_scan') ||
+    hasPermission(userPerms, 'view_attendance_log') ||
+    hasPermission(userPerms, 'manage_scanner_devices');
+  const canOpenExams =
+    hasPermission(userPerms, 'view_exams') ||
+    hasPermission(userPerms, 'enter_marks') ||
+    hasPermission(userPerms, 'publish_marks');
+  const canOpenFinance =
+    hasPermission(userPerms, 'view_fees') ||
+    hasPermission(userPerms, 'collect_fees') ||
+    hasPermission(userPerms, 'manage_cashbook');
+  const canOpenSettings =
+    hasPermission(userPerms, 'manage_settings') || hasPermission(userPerms, 'manage_permissions');
+  const canOpenLibrary =
+    hasPermission(userPerms, 'view_library') || hasPermission(userPerms, 'manage_library');
+  const canOpenMyPortal = hasPermission(userPerms, 'view_my_portal');
+
+  const onPortalRefresh = () =>
+    portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
 
   return (
     <WorkspaceShell
@@ -1101,6 +1437,7 @@ function SchoolAppContent() {
       onToggleDark={() => setDarkMode((d) => !d)}
       user={activeUser}
       settings={settings}
+      permissions={userPerms}
       activeTab={activeTab}
       onTabChange={setActiveTab}
       isOffline={isOffline}
@@ -1109,10 +1446,11 @@ function SchoolAppContent() {
       onBackToPublic={() => setMode('public')}
       onSignOut={() => void handleSignOut()}
     >
-      {activeTab === 'dashboard' && !isCredentialSession && (
+      {activeTab === 'dashboard' && hasPermission(userPerms, 'view_dashboard') && (
         <DashboardView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           students={students}
           teachers={teachers}
           attendance={attendance}
@@ -1123,6 +1461,7 @@ function SchoolAppContent() {
           notifications={notifications}
           pendingOps={pendingOps}
           isOffline={isOffline}
+          isCredentialSession={isCredentialSession}
           syncing={syncing}
           seeding={seeding}
           onSyncNow={() => void handleSyncNow()}
@@ -1131,10 +1470,11 @@ function SchoolAppContent() {
         />
       )}
 
-      {activeTab === 'students' && !isCredentialSession && (
+      {activeTab === 'students' && canOpenStudents && (
         <StudentsView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           students={students}
           qrTokens={qrTokens}
@@ -1142,27 +1482,34 @@ function SchoolAppContent() {
           evaluations={evaluations}
           examMarks={examMarks}
           fees={fees}
+          portalToken={portalSession?.token || null}
+          onPortalRefresh={onPortalRefresh}
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
 
-      {activeTab === 'teachers' && !isCredentialSession && (
+      {activeTab === 'teachers' && canOpenTeachers && (
         <TeachersView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           teachers={teachers}
+          students={students}
           qrTokens={qrTokens}
           messages={messages}
+          portalToken={portalSession?.token || null}
+          onPortalRefresh={onPortalRefresh}
           onOpenSettings={() => setActiveTab('settings')}
           onStartDailyEval={handleStartDailyEval}
         />
       )}
 
-      {activeTab === 'dailyEval' && (
+      {activeTab === 'dailyEval' && canOpenDailyEval && (
         <DailyEvaluationView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           students={students}
           teachers={fallbackPeerTeachers}
@@ -1177,16 +1524,15 @@ function SchoolAppContent() {
           initialDate={evalContext.date}
           fromProfile={evalContext.fromProfile}
           portalToken={portalSession?.token || null}
-          onPortalEvalSuccess={() =>
-            portalSession ? fetchPortalData(portalSession.token) : Promise.resolve()
-          }
+          onPortalEvalSuccess={onPortalRefresh}
         />
       )}
 
-      {activeTab === 'qrScanner' && !isCredentialSession && (
+      {activeTab === 'qrScanner' && canOpenQrScanner && (
         <QrScannerView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           students={students}
           teachers={teachers}
@@ -1195,46 +1541,57 @@ function SchoolAppContent() {
           attendance={attendance}
           evaluations={evaluations}
           isOffline={isOffline}
+          portalToken={portalSession?.token || null}
+          onPortalRefresh={onPortalRefresh}
           onPendingChanged={() => void refreshPending()}
         />
       )}
 
-      {activeTab === 'exams' && !isCredentialSession && (
+      {activeTab === 'exams' && canOpenExams && (
         <ExamsResultsView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           students={students}
           examMarks={examMarks}
+          portalToken={portalSession?.token || null}
+          onPortalRefresh={onPortalRefresh}
         />
       )}
 
-      {activeTab === 'finance' && !isCredentialSession && (
+      {activeTab === 'finance' && canOpenFinance && (
         <FinanceView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           students={students}
           fees={fees}
           ledger={ledger}
+          portalToken={portalSession?.token || null}
+          onPortalRefresh={onPortalRefresh}
         />
       )}
 
-      {activeTab === 'bannersNotices' && !isCredentialSession && (
-        <NoticesBannersView
-          lang={lang}
-          user={activeUser}
-          settings={settings}
-          banners={banners}
-          notices={notices}
-          onOpenSettings={() => setActiveTab('settings')}
-        />
-      )}
+      {activeTab === 'bannersNotices' &&
+        !isCredentialSession &&
+        hasPermission(userPerms, 'manage_notices') && (
+          <NoticesBannersView
+            lang={lang}
+            user={activeUser}
+            settings={settings}
+            banners={banners}
+            notices={notices}
+            onOpenSettings={() => setActiveTab('settings')}
+          />
+        )}
 
-      {activeTab === 'settings' && !isCredentialSession && (
+      {activeTab === 'settings' && canOpenSettings && (
         <SettingsAndLogsView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           usersList={usersList}
           students={students}
@@ -1243,14 +1600,17 @@ function SchoolAppContent() {
           notifications={notifications}
           auditLogs={auditLogs}
           serverCapabilities={serverCapabilities}
+          portalToken={portalSession?.token || null}
+          onPortalRefresh={onPortalRefresh}
           onCapabilitiesChange={setServerCapabilities}
         />
       )}
 
-      {activeTab === 'library' && (
+      {activeTab === 'library' && canOpenLibrary && (
         <LibraryView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           books={libraryBooks}
           myStudents={students}
@@ -1260,10 +1620,11 @@ function SchoolAppContent() {
         />
       )}
 
-      {activeTab === 'myPortal' && (
+      {activeTab === 'myPortal' && canOpenMyPortal && (
         <PersonalPortalView
           lang={lang}
           user={activeUser}
+          permissions={userPerms}
           settings={settings}
           myStudents={students}
           myTeachers={teachers}
@@ -1281,9 +1642,7 @@ function SchoolAppContent() {
           onStartDailyEval={(subject, classSection, date) =>
             handleStartDailyEval(subject, classSection, date, true)
           }
-          onPortalMessageSent={() =>
-            portalSession ? fetchPortalData(portalSession.token) : Promise.resolve()
-          }
+          onPortalMessageSent={onPortalRefresh}
         />
       )}
     </WorkspaceShell>

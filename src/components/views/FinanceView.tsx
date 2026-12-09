@@ -18,10 +18,12 @@ import { GoogleAuthProvider, reauthenticateWithPopup, signInWithPopup } from 'fi
 import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { downloadFeeReceiptPdf } from '../../lib/pdfReceipt';
+import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
 import { useT } from '../../i18n/translations';
 import type {
   FinanceLedgerEntry,
   Language,
+  PermissionKey,
   SchoolSettings,
   StudentFee,
   StudentPrivateRecord,
@@ -31,24 +33,46 @@ import type {
 interface FinanceViewProps {
   lang: Language;
   user: UserAccount;
+  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   fees: StudentFee[];
   ledger: FinanceLedgerEntry[];
+  portalToken?: string | null;
+  onPortalRefresh?: () => Promise<void>;
 }
 
 export const FinanceView: React.FC<FinanceViewProps> = ({
   lang,
   user,
+  permissions,
   settings,
   students,
   fees,
   ledger,
+  portalToken,
+  onPortalRefresh,
 }) => {
   const t = useT(lang);
+  const perms = permissions || resolveUserPermissions(user, settings);
+  const canViewFees = hasPermission(perms, 'view_fees') || hasPermission(perms, 'collect_fees');
+  const canCollectFees = hasPermission(perms, 'collect_fees');
+  const canViewReceipts = hasPermission(perms, 'view_receipts') || canCollectFees;
+  const canManageCashbook = hasPermission(perms, 'manage_cashbook');
+  const usePortalProxy = Boolean(portalToken && !auth.currentUser);
   const isSuperAdmin = user.role === 'super_admin';
   const isAdmin = isSuperAdmin || user.role === 'school_admin';
-  const [tab, setTab] = useState<'fees' | 'ledger'>('fees');
+  const [tab, setTab] = useState<'fees' | 'ledger'>(
+    !canViewFees && canManageCashbook ? 'ledger' : 'fees'
+  );
+
+  useEffect(() => {
+    if (tab === 'fees' && !canViewFees && canManageCashbook) {
+      setTab('ledger');
+    } else if (tab === 'ledger' && !canManageCashbook && canViewFees) {
+      setTab('fees');
+    }
+  }, [tab, canViewFees, canManageCashbook]);
 
   const classOptions = Array.from(
     new Set([
@@ -337,6 +361,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
   const handleCollectFee = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canCollectFees) return;
     setFeedback(null);
 
     const stu = students.find((s) => s.id === studentId);
@@ -370,7 +395,6 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
     setSaving(true);
     try {
-      const now = serverTimestamp();
       const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const feeId = `fee_${uniqueSuffix}`;
       const receiptNo = `RCP-${Date.now().toString().slice(-6)}`;
@@ -379,6 +403,56 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         cleanPaid >= netDue ? 'Paid' : cleanPaid > 0 ? 'Partial' : 'Unpaid';
       const todayStr = new Date().toISOString().slice(0, 10);
 
+      if (usePortalProxy && portalToken) {
+        const resp = await fetch('/api/portal/fees', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: feeId,
+            fee: {
+              studentId: stu.id,
+              studentCode: (stu.studentCode || stu.id).slice(0, 40),
+              studentNameBn: (stu.nameBn || stu.nameEn || 'Student').slice(0, 160),
+              studentNameEn: (stu.nameEn || stu.nameBn || 'Student').slice(0, 160),
+              className: (stu.className || 'Class 9').slice(0, 40),
+              subject: subject.trim().slice(0, 100),
+              feeType,
+              monthLabel: cleanMonth,
+              amountDue: cleanDue,
+              discount: cleanDiscount,
+              fine: 0,
+              amountPaid: cleanPaid,
+              receiptNo: receiptNo.slice(0, 60),
+              paymentMethod: (paymentMethod || 'Cash').slice(0, 40),
+              paidDate: todayStr,
+            },
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          fee?: StudentFee;
+        };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to record fee.');
+        }
+        await onPortalRefresh?.();
+        if (data.fee) {
+          setActiveReceipt(data.fee);
+        }
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `ফি সংগ্রহ সফল হয়েছে! রসিদ নং ${data.fee?.receiptNo || receiptNo} — ${stu.nameBn} (৳${cleanPaid})`
+              : `Fee recorded successfully! Receipt ${data.fee?.receiptNo || receiptNo} — ${stu.nameEn} (৳${cleanPaid})`,
+        });
+        return;
+      }
+
+      const now = serverTimestamp();
       const feeDocPayload = {
         studentId: stu.id,
         studentCode: (stu.studentCode || stu.id).slice(0, 40),
@@ -457,7 +531,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             ? `ফি সংরক্ষণ ব্যর্থ হয়েছে: ${msg}`
             : `Failed to record fee: ${msg}`,
       });
-      if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+      if (!usePortalProxy && (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient'))) {
         handleFirestoreError(err, OperationType.WRITE, 'student_fees');
       }
     } finally {
@@ -476,7 +550,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
   const handleSaveEditFee = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingFee) return;
+    if (!editingFee || !canCollectFees) return;
     const actorUid = auth.currentUser?.uid || user.uid;
     if (!actorUid) return;
 
@@ -492,6 +566,50 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
     setSaving(true);
     try {
+      if (usePortalProxy && portalToken) {
+        const resp = await fetch('/api/portal/fees', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: editingFee.id,
+            fee: {
+              studentId: editingFee.studentId,
+              studentCode: editingFee.studentCode,
+              studentNameBn: editingFee.studentNameBn,
+              studentNameEn: editingFee.studentNameEn,
+              className: editingFee.className,
+              subject: editingFee.subject || '',
+              feeType: editingFee.feeType,
+              monthLabel: editingFee.monthLabel,
+              amountDue: cleanDue,
+              discount: cleanDiscount,
+              fine: editingFee.fine || 0,
+              amountPaid: nextTotalPaid,
+              receiptNo: receiptNo.slice(0, 60),
+              paymentMethod: (editFeeMethod || 'Cash').slice(0, 40),
+              paidDate: todayStr,
+            },
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to update fee.');
+        }
+        await onPortalRefresh?.();
+        setEditingFee(null);
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `ফি ও বকেয়া আপডেট হয়েছে (মোট পরিশোধিত: ৳${nextTotalPaid}, স্ট্যাটাস: ${nextStatus})`
+              : `Fee updated (Total paid: ৳${nextTotalPaid}, Status: ${nextStatus})`,
+        });
+        return;
+      }
+
       const now = serverTimestamp();
       const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const batch = writeBatch(db);
@@ -546,14 +664,18 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
             : `Fee updated (Total paid: ৳${nextTotalPaid}, Status: ${nextStatus})`,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `student_fees/${editingFee.id}`);
+      if (usePortalProxy) {
+        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Update failed.' });
+      } else {
+        handleFirestoreError(err, OperationType.UPDATE, `student_fees/${editingFee.id}`);
+      }
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeleteFee = async (fee: StudentFee) => {
-    if (!isAdmin) return;
+    if (!isAdmin || usePortalProxy) return;
     setSaving(true);
     try {
       await deleteDoc(doc(db, 'student_fees', fee.id));
@@ -575,6 +697,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
   const handleAddLedger = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageCashbook) return;
     setFeedback(null);
     if (!ledgerDescription.trim()) return;
     const actorUid = auth.currentUser?.uid || user.uid;
@@ -582,13 +705,10 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
     setSaving(true);
     try {
-      const now = serverTimestamp();
       const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const entryId = `led_${uniqueSuffix}`;
       const cleanAmt = Number.isFinite(Number(ledgerAmount)) ? Math.max(0, Number(ledgerAmount)) : 0;
-
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'finance_ledger', entryId), {
+      const cleanEntry = {
         type: ledgerType,
         category: (ledgerCategory.trim() || 'General').slice(0, 100),
         description: ledgerDescription.trim().slice(0, 400),
@@ -596,6 +716,41 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         accountType,
         date: new Date().toISOString().slice(0, 10),
         referenceNo: `TXN-${Date.now().toString().slice(-5)}`,
+      };
+
+      if (usePortalProxy && portalToken) {
+        const resp = await fetch('/api/portal/ledger', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            action: 'save',
+            docId: entryId,
+            entry: cleanEntry,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to save cashbook entry.');
+        }
+        await onPortalRefresh?.();
+        setLedgerDescription('');
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `${ledgerType === 'Income' ? 'আয়' : 'ব্যয়'} এন্ট্রি সফলভাবে সংরক্ষিত হয়েছে।`
+              : `${ledgerType} entry recorded successfully.`,
+        });
+        return;
+      }
+
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'finance_ledger', entryId), {
+        ...cleanEntry,
         recordedBy: actorUid,
         createdAt: now,
       });
@@ -611,7 +766,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback({ type: 'err', text: msg });
-      if (msg.toLowerCase().includes('permission')) {
+      if (!usePortalProxy && msg.toLowerCase().includes('permission')) {
         handleFirestoreError(err, OperationType.WRITE, 'finance_ledger');
       }
     } finally {
@@ -632,7 +787,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
 
   const handleSaveEditLedger = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingLedger) return;
+    if (!editingLedger || !canManageCashbook) return;
     const actorUid = auth.currentUser?.uid || user.uid;
     if (!actorUid) return;
 
@@ -641,8 +796,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       const cleanAmt = Number.isFinite(Number(editLedgerAmount))
         ? Math.max(0, Number(editLedgerAmount))
         : 0;
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'finance_ledger', editingLedger.id), {
+      const entryPatch = {
         type: editLedgerType,
         category: (editLedgerCategory.trim() || 'General').slice(0, 100),
         description: editLedgerDescription.trim().slice(0, 400),
@@ -650,7 +804,36 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         accountType: editLedgerAccount,
         date: (editLedgerDate.trim() || editingLedger.date).slice(0, 20),
         referenceNo: editLedgerRef.trim().slice(0, 60),
-      });
+      };
+
+      if (usePortalProxy && portalToken) {
+        const resp = await fetch('/api/portal/ledger', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            action: 'save',
+            docId: editingLedger.id,
+            entry: entryPatch,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to update cashbook entry.');
+        }
+        await onPortalRefresh?.();
+        setEditingLedger(null);
+        setFeedback({
+          type: 'ok',
+          text: lang === 'bn' ? 'দৈনিক ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated.',
+        });
+        return;
+      }
+
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'finance_ledger', editingLedger.id), entryPatch);
       batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
         action: 'UPDATE_LEDGER_ENTRY',
         module: 'finance_ledger',
@@ -668,17 +851,47 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         text: lang === 'bn' ? 'দৈনিক ক্যাশবুক এন্ট্রি আপডেট হয়েছে।' : 'Cashbook entry updated.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `finance_ledger/${editingLedger.id}`);
+      if (usePortalProxy) {
+        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Update failed.' });
+      } else {
+        handleFirestoreError(err, OperationType.UPDATE, `finance_ledger/${editingLedger.id}`);
+      }
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeleteLedger = async (entry: FinanceLedgerEntry) => {
+    if (!canManageCashbook) return;
     const actorUid = auth.currentUser?.uid || user.uid;
     if (!actorUid) return;
     setSaving(true);
     try {
+      if (usePortalProxy && portalToken) {
+        const resp = await fetch('/api/portal/ledger', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            action: 'delete',
+            docId: entry.id,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to delete cashbook entry.');
+        }
+        await onPortalRefresh?.();
+        setConfirmDeleteLedgerId(null);
+        setFeedback({
+          type: 'ok',
+          text: lang === 'bn' ? 'ক্যাশবুক এন্ট্রি মুছে ফেলা হয়েছে।' : 'Cashbook entry deleted.',
+        });
+        return;
+      }
+
       const batch = writeBatch(db);
       batch.delete(doc(db, 'finance_ledger', entry.id));
       batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
@@ -698,7 +911,11 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         text: lang === 'bn' ? 'ক্যাশবুক এন্ট্রি মুছে ফেলা হয়েছে।' : 'Cashbook entry deleted.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `finance_ledger/${entry.id}`);
+      if (usePortalProxy) {
+        setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
+      } else {
+        handleFirestoreError(err, OperationType.DELETE, `finance_ledger/${entry.id}`);
+      }
     } finally {
       setSaving(false);
     }
@@ -889,14 +1106,16 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={exportFinanceCsv}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium min-h-[40px]"
-            >
-              <Download className="w-3.5 h-3.5" />
-              {t('exportCsv')}
-            </button>
+            {canManageCashbook && (
+              <button
+                type="button"
+                onClick={exportFinanceCsv}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium min-h-[40px]"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {t('exportCsv')}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => window.print()}
@@ -905,7 +1124,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               <Printer className="w-3.5 h-3.5" />
               {t('print')}
             </button>
-            {isSuperAdmin && (
+            {isSuperAdmin && !usePortalProxy && (
               <button
                 type="button"
                 onClick={() => void openPurgeModal()}
@@ -934,7 +1153,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               )}
               <span className="font-medium">{feedback.text}</span>
             </div>
-            {feedback.type === 'ok' && activeReceipt && (
+            {feedback.type === 'ok' && activeReceipt && canViewReceipts && (
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -950,54 +1169,61 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         )}
 
         {/* Balance Summary */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 no-print">
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-            <p className="text-xs text-slate-500">{lang === 'bn' ? 'মোট আয়' : 'Total Income'}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-              ৳{totalIncome.toLocaleString()}
-            </p>
+        {canManageCashbook && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 no-print">
+            <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <p className="text-xs text-slate-500">{lang === 'bn' ? 'মোট আয়' : 'Total Income'}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                ৳{totalIncome.toLocaleString()}
+              </p>
+            </div>
+            <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <p className="text-xs text-slate-500">{lang === 'bn' ? 'মোট ব্যয়' : 'Total Expense'}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-rose-700 dark:text-rose-400">
+                ৳{totalExpense.toLocaleString()}
+              </p>
+            </div>
+            <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <p className="text-xs text-slate-500">{lang === 'bn' ? 'নিট ব্যালেন্স' : 'Net Cash / Bank Balance'}</p>
+              <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
+                ৳{(totalIncome - totalExpense).toLocaleString()}
+              </p>
+            </div>
           </div>
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-            <p className="text-xs text-slate-500">{lang === 'bn' ? 'মোট ব্যয়' : 'Total Expense'}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-rose-700 dark:text-rose-400">
-              ৳{totalExpense.toLocaleString()}
-            </p>
-          </div>
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-            <p className="text-xs text-slate-500">{lang === 'bn' ? 'নিট ব্যালেন্স' : 'Net Cash / Bank Balance'}</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-950 dark:text-white">
-              ৳{(totalIncome - totalExpense).toLocaleString()}
-            </p>
-          </div>
-        </div>
+        )}
 
         <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 no-print">
-          <button
-            type="button"
-            onClick={() => setTab('fees')}
-            className={`px-3.5 py-1.5 rounded-md text-xs font-medium ${
-              tab === 'fees'
-                ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {t('collectFee')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('ledger')}
-            className={`px-3.5 py-1.5 rounded-md text-xs font-medium ${
-              tab === 'ledger'
-                ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {lang === 'bn' ? 'দৈনিক ক্যাশবুক ও আয়-ব্যয়' : t('addExpense')}
-          </button>
+          {canViewFees && (
+            <button
+              type="button"
+              onClick={() => setTab('fees')}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-medium ${
+                tab === 'fees'
+                  ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {canCollectFees ? t('collectFee') : lang === 'bn' ? 'ফি ও রসিদ' : 'Fees & Receipts'}
+            </button>
+          )}
+          {canManageCashbook && (
+            <button
+              type="button"
+              onClick={() => setTab('ledger')}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-medium ${
+                tab === 'ledger'
+                  ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {lang === 'bn' ? 'দৈনিক ক্যাশবুক ও আয়-ব্যয়' : t('addExpense')}
+            </button>
+          )}
         </div>
 
-        {tab === 'fees' ? (
+        {tab === 'fees' && canViewFees ? (
           <div className="space-y-6">
+            {canCollectFees && (
             <form
               onSubmit={handleCollectFee}
               className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs no-print"
@@ -1146,6 +1372,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                 </button>
               </div>
             </form>
+            )}
 
             {/* Class-wise Consolidated Fee Filter & Summary Strip */}
             <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 text-xs no-print">
@@ -1299,7 +1526,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                                 : `View All (${acct.fees.length})`}
                             </span>
                           </button>
-                          {acct.latestFee && (
+                          {acct.latestFee && canViewReceipts && (
                             <button
                               type="button"
                               onClick={() => void handleDownloadPdf(acct.latestFee!)}
@@ -1409,7 +1636,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                             0,
                             (f.amountDue || 0) - (f.discount || 0) + (f.fine || 0) - (f.amountPaid || 0)
                           );
-                          const canEditFee = isAdmin || f.status !== 'Paid';
+                          const canEditFee = canCollectFees && (isAdmin || f.status !== 'Paid');
                           return (
                             <tr key={f.id}>
                               <td className="py-2.5 px-3 font-mono">{f.receiptNo || '-'}</td>
@@ -1441,23 +1668,27 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                               </td>
                               <td className="py-2.5 px-3 text-right">
                                 <div className="inline-flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleDownloadPdf(f)}
-                                    disabled={downloadingPdfId === f.id}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 text-[11px] font-medium disabled:opacity-50"
-                                  >
-                                    <Download className="w-3 h-3" />
-                                    <span>{downloadingPdfId === f.id ? '...' : 'PDF'}</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setActiveReceipt(f)}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
-                                  >
-                                    <FileText className="w-3 h-3" />
-                                    <span>{lang === 'bn' ? 'প্রিন্ট' : 'Receipt'}</span>
-                                  </button>
+                                  {canViewReceipts && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDownloadPdf(f)}
+                                        disabled={downloadingPdfId === f.id}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 text-[11px] font-medium disabled:opacity-50"
+                                      >
+                                        <Download className="w-3 h-3" />
+                                        <span>{downloadingPdfId === f.id ? '...' : 'PDF'}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveReceipt(f)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-medium"
+                                      >
+                                        <FileText className="w-3 h-3" />
+                                        <span>{lang === 'bn' ? 'প্রিন্ট' : 'Receipt'}</span>
+                                      </button>
+                                    </>
+                                  )}
                                   {canEditFee && (
                                     <button
                                       type="button"
@@ -1468,7 +1699,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
                                       <span>{balance > 0 ? (lang === 'bn' ? 'বকেয়া' : 'Pay') : t('edit')}</span>
                                     </button>
                                   )}
-                                  {isAdmin &&
+                                  {isAdmin && !usePortalProxy &&
                                     (confirmDeleteFeeId === f.id ? (
                                       <div className="inline-flex items-center gap-1">
                                         <button
@@ -1518,7 +1749,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               </div>
             )}
           </div>
-        ) : (
+        ) : canManageCashbook ? (
           <div className="space-y-6">
             <form
               onSubmit={handleAddLedger}
@@ -1670,7 +1901,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
               </table>
             </div>
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* Collect Partial Payment / Edit Student Fee Modal */}

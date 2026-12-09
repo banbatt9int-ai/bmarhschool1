@@ -22,11 +22,13 @@ import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebas
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { parsePhoneList, pickValidPhone } from '../../lib/phone';
 import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
+import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
   DailyEvaluation,
   Language,
+  PermissionKey,
   QrToken,
   ScannerDevice,
   SchoolSettings,
@@ -38,6 +40,7 @@ import type {
 interface QrScannerViewProps {
   lang: Language;
   user: UserAccount;
+  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   teachers: TeacherPrivateRecord[];
@@ -46,6 +49,8 @@ interface QrScannerViewProps {
   attendance: AttendanceEvent[];
   evaluations: DailyEvaluation[];
   isOffline: boolean;
+  portalToken?: string | null;
+  onPortalRefresh?: () => Promise<void>;
   onPendingChanged: () => void;
 }
 
@@ -108,6 +113,7 @@ function playTone(type: 'success' | 'error', preset: SoundPreset = 'chime', volu
 export const QrScannerView: React.FC<QrScannerViewProps> = ({
   lang,
   user,
+  permissions,
   settings,
   students,
   teachers,
@@ -116,9 +122,20 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   attendance,
   evaluations,
   isOffline,
+  portalToken,
+  onPortalRefresh,
   onPendingChanged,
 }) => {
   const t = useT(lang);
+  const perms = permissions || resolveUserPermissions(user, settings);
+  const canScan = hasPermission(perms, 'qr_scan');
+  const canViewLog = hasPermission(perms, 'view_attendance_log') || canScan;
+  const canManageDevices =
+    hasPermission(perms, 'manage_scanner_devices') ||
+    user.role === 'super_admin' ||
+    user.role === 'school_admin';
+  const usePortalProxy = Boolean(portalToken && !auth.currentUser);
+  const isScannerRole = user.role === 'scanner_device';
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastScanRef = useRef<{ token: string; ts: number }>({ token: '', ts: 0 });
@@ -194,7 +211,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   interface ConsolidatedDailyAttendanceRow {
     personId: string;
-    personType: 'student' | 'teacher' | 'staff';
+    personType: NonNullable<AttendanceEvent['personType']>;
     code: string;
     nameBn: string;
     nameEn: string;
@@ -441,6 +458,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
   const activeDevice = scanners.find((s) => s.id === selectedDeviceId);
 
   const processQrToken = async (rawToken: string, source: 'camera' | 'manual' = 'camera') => {
+    if (!canScan) return;
     const cleanToken = rawToken.trim();
     if (!cleanToken) return;
 
@@ -665,6 +683,62 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     }
 
     try {
+      if (usePortalProxy && portalToken) {
+        const resp = await fetch('/api/portal/qr-scan', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: eventId,
+            whatsappMessage: settings.whatsappEnabled ? msgBn : '',
+            event: {
+              personType: holderType,
+              studentId: tokenRecord.studentId,
+              studentCode: tokenRecord.studentCode,
+              studentNameBn: tokenRecord.nameBn,
+              studentNameEn: tokenRecord.nameEn,
+              className: tokenRecord.className,
+              section: tokenRecord.section,
+              date: todayStr,
+              timeLabel,
+              eventType: scanMode,
+              deviceId: activeDevice?.id || 'web_scanner',
+              deviceName: activeDevice?.name || 'Web Kiosk Scanner',
+              qrToken: cleanToken,
+              operationId,
+              isLate,
+              isEarlyExit,
+            },
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to record QR scan.');
+        }
+        await onPortalRefresh?.();
+
+        const portalStatusNote =
+          holderType !== 'student'
+            ? lang === 'bn'
+              ? 'স্টাফ উপস্থিতি ইভেন্ট সংরক্ষিত হয়েছে।'
+              : 'Staff attendance event recorded.'
+            : scanMode === 'Exit'
+              ? msgBn
+              : undefined;
+
+        playTone('success', soundPreset, soundVolume);
+        setLastResult({
+          ok: true,
+          title: `${lang === 'bn' ? tokenRecord.nameBn : tokenRecord.nameEn} — ${scanMode}`,
+          detail: `${holderType !== 'student' ? `${tokenRecord.designationBn || holderType} · ` : ''}${tokenRecord.className}-${tokenRecord.section} · ${timeLabel}${isLate ? ' (Late)' : ''}${isEarlyExit ? ' (Early Exit)' : ''}`,
+          photoUrl: tokenRecord.photoUrl,
+          exitSummary: portalStatusNote,
+        });
+        return;
+      }
+
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
@@ -780,13 +854,17 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
       const staffNotifLine =
         holderType !== 'student'
-          ? staffAlertTargets.length > 0
+          ? isScannerRole
             ? lang === 'bn'
-              ? `প্রধান শিক্ষক ও নির্ধারিত নম্বরে এলার্ট পাঠানো হয়েছে: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
-              : `Head Teacher & designated alert queued for: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
-            : lang === 'bn'
-              ? 'প্রধান শিক্ষক / নির্ধারিত এলার্ট নম্বর সেটিংস থেকে যুক্ত করুন।'
-              : 'Add Head Teacher / designated alert phone numbers in Settings to send scan alerts.'
+              ? 'স্টাফ উপস্থিতি এলার্ট প্রেরণ করা হয়েছে।'
+              : 'Staff attendance alert dispatched.'
+            : staffAlertTargets.length > 0
+              ? lang === 'bn'
+                ? `প্রধান শিক্ষক ও নির্ধারিত নম্বরে এলার্ট পাঠানো হয়েছে: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
+                : `Head Teacher & designated alert queued for: ${staffAlertTargets.map((tItem) => `${tItem.name} (${tItem.phone})`).join(', ')}`
+              : lang === 'bn'
+                ? 'প্রধান শিক্ষক / নির্ধারিত এলার্ট নম্বর সেটিংস থেকে যুক্ত করুন।'
+                : 'Add Head Teacher / designated alert phone numbers in Settings to send scan alerts.'
           : undefined;
 
       playTone('success', soundPreset, soundVolume);
@@ -803,7 +881,16 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     } catch (err) {
       recentAcceptedScanRef.current.delete(cleanToken);
       recentAcceptedScanRef.current.delete(tokenRecord.studentId);
-      handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
+      if (usePortalProxy) {
+        playTone('error', soundPreset, soundVolume);
+        setLastResult({
+          ok: false,
+          title: lang === 'bn' ? 'স্ক্যান সংরক্ষণ ব্যর্থ হয়েছে' : 'Failed to Record Scan',
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'attendance_events');
+      }
     }
   };
   processQrTokenRef.current = processQrToken;
@@ -1076,12 +1163,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
   const handleRegisterDevice = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageDevices) return;
     if (!newDeviceName.trim()) return;
     try {
       const id = `scanner_${Date.now()}`;
-      const batch = writeBatch(db);
-      const now = serverTimestamp();
-      batch.set(doc(db, 'scanner_devices', id), {
+      const devicePayload = {
         deviceCode: selectedHardwareCode || `DEV-${Date.now().toString().slice(-4)}`,
         name: newDeviceName.trim().slice(0, 120),
         location: newDeviceLocation.trim().slice(0, 160) || 'Main Gate',
@@ -1089,6 +1175,38 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         active: true,
         online: true,
         lastSeenAt: new Date().toISOString(),
+      };
+
+      if (usePortalProxy && portalToken) {
+        const resp = await fetch('/api/portal/scanner-device', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: id,
+            device: devicePayload,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to register scanner device.');
+        }
+        await onPortalRefresh?.();
+        setSelectedDeviceId(id);
+        setNewDeviceName('');
+        setNewDeviceLocation('');
+        setSelectedHardwareCode('');
+        setScannerSearchNote(null);
+        setScannerSearchOpen(false);
+        return;
+      }
+
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+      batch.set(doc(db, 'scanner_devices', id), {
+        ...devicePayload,
         createdBy: user.uid,
         createdAt: now,
         updatedAt: now,
@@ -1101,7 +1219,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       setScannerSearchNote(null);
       setScannerSearchOpen(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'scanner_devices');
+      if (usePortalProxy) {
+        setScannerSearchNote(err instanceof Error ? err.message : 'Failed to register device.');
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'scanner_devices');
+      }
     }
   };
 
@@ -1119,34 +1241,37 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           </p>
         </div>
 
-        <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800">
-          <button
-            type="button"
-            onClick={() => setScanMode('Entry')}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium ${
-              scanMode === 'Entry'
-                ? 'bg-emerald-900 text-white'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {t('entryMode')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setScanMode('Exit')}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium ${
-              scanMode === 'Exit'
-                ? 'bg-amber-600 text-white'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {t('exitMode')}
-          </button>
-        </div>
+        {canScan && (
+          <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setScanMode('Entry')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium ${
+                scanMode === 'Entry'
+                  ? 'bg-emerald-900 text-white'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {t('entryMode')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setScanMode('Exit')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium ${
+                scanMode === 'Exit'
+                  ? 'bg-amber-600 text-white'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {t('exitMode')}
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Live Camera Kiosk */}
+        {canScan && (
         <div className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <select
@@ -1323,9 +1448,11 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* Right Column: Consolidated Date & Class Attendance Log + Register Device */}
-        <div className="lg:col-span-5 space-y-6">
+        <div className={`${canScan ? 'lg:col-span-5' : 'lg:col-span-12'} space-y-6`}>
+          {canViewLog && (
           <div className="p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-slate-950 dark:text-white">
@@ -1540,8 +1667,9 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               )}
             </div>
           </div>
+          )}
 
-          {(user.role === 'super_admin' || user.role === 'school_admin') && (
+          {canManageDevices && (
             <form
               onSubmit={handleRegisterDevice}
               className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
