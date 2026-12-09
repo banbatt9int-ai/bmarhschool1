@@ -810,22 +810,6 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Authenticated Staff/Admin: Retrieve current workspace firestore.rules for Firebase Console publishing
-  app.get('/api/firebase-rules', async (req: Request, res: Response) => {
-    const staff = await verifyStaffOrAdmin(req);
-    if (!staff) {
-      res.status(403).json({ error: 'Staff or Admin authorization required.' });
-      return;
-    }
-    try {
-      const rulesPath = path.resolve(__dirname, 'firestore.rules');
-      const rules = fs.readFileSync(rulesPath, 'utf8');
-      res.json({ rules });
-    } catch {
-      res.status(404).json({ error: 'firestore.rules file not found.' });
-    }
-  });
-
   // Super Admin: Get masked integration configuration
   app.get('/api/admin/integrations', async (req: Request, res: Response) => {
     const admin = await verifySuperAdmin(req);

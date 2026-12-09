@@ -3,7 +3,6 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
-  sendEmailVerification,
   signInWithEmailAndPassword,
   signOut as firebaseSignOut,
   type Auth,
@@ -75,19 +74,6 @@ export async function signInFirebaseEmail(
   return signInWithEmailAndPassword(auth, email.trim(), password);
 }
 
-export async function sendFirebaseEmailVerification(): Promise<boolean> {
-  if (!auth?.currentUser || auth.currentUser.emailVerified) return false;
-  await sendEmailVerification(auth.currentUser);
-  return true;
-}
-
-export async function refreshFirebaseSession(): Promise<boolean> {
-  if (!auth?.currentUser) return false;
-  await auth.currentUser.reload();
-  await auth.currentUser.getIdToken(true);
-  return Boolean(auth.currentUser.emailVerified);
-}
-
 export async function createFirebaseEmailUser(
   email: string,
   password: string
@@ -100,7 +86,6 @@ export async function createFirebaseEmailUser(
     const cred = await createUserWithEmailAndPassword(tempAuth, email.trim(), password);
     const uid = cred.user.uid;
     const resolvedEmail = cred.user.email || email.trim();
-    await sendEmailVerification(cred.user).catch(() => {});
     await firebaseSignOut(tempAuth).catch(() => {});
     return { uid, email: resolvedEmail };
   } finally {

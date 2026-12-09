@@ -19,13 +19,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
-  activeFirebaseConfig,
   auth,
   db,
   handleFirestoreError,
   OperationType,
-  refreshFirebaseSession,
-  sendFirebaseEmailVerification,
   signInFirebaseEmail,
 } from './lib/firebase';
 import {
@@ -96,11 +93,6 @@ function SchoolAppContent() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
-  const [firestoreRulesBanner, setFirestoreRulesBanner] = useState<{
-    paths: string[];
-    statusMsg?: string;
-  } | null>(null);
-  const [rulesActionBusy, setRulesActionBusy] = useState(false);
 
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -575,23 +567,6 @@ function SchoolAppContent() {
   // Role-gated authenticated listeners
   useEffect(() => {
     if (!authReady || !firebaseUser || !userAccount || portalSession) return;
-    if (firebaseUser.emailVerified) {
-      setFirestoreRulesBanner(null);
-    }
-
-    const reportListenerError = (err: unknown, op: OperationType, path: string) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        !firebaseUser.emailVerified &&
-        (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient'))
-      ) {
-        setFirestoreRulesBanner((prev) => ({
-          paths: prev ? (prev.paths.includes(path) ? prev.paths : [...prev.paths, path]) : [path],
-          statusMsg: prev?.statusMsg,
-        }));
-      }
-      handleFirestoreError(err, op, path);
-    };
 
     const uid = firebaseUser.uid;
     const role = userAccount.role;
@@ -613,17 +588,17 @@ function SchoolAppContent() {
         onSnapshot(
           query(collection(db, 'qr_tokens'), limit(80)),
           (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
-          (e) => reportListenerError(e, OperationType.LIST, 'qr_tokens')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
         ),
         onSnapshot(
           query(collection(db, 'scanner_devices'), limit(20)),
           (s) => setScanners(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ScannerDevice)),
-          (e) => reportListenerError(e, OperationType.LIST, 'scanner_devices')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'scanner_devices')
         ),
         onSnapshot(
           query(collection(db, 'attendance_events'), limit(100)),
           (s) => setAttendance(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AttendanceEvent)),
-          (e) => reportListenerError(e, OperationType.LIST, 'attendance_events')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
         )
       );
       return () => {
@@ -639,7 +614,7 @@ function SchoolAppContent() {
       onSnapshot(
         stuQ,
         (s) => setStudents(s.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentPrivateRecord)),
-        (e) => reportListenerError(e, OperationType.LIST, 'students')
+        (e) => handleFirestoreError(e, OperationType.LIST, 'students')
       )
     );
 
@@ -651,7 +626,7 @@ function SchoolAppContent() {
       onSnapshot(
         attQ,
         (s) => setAttendance(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AttendanceEvent)),
-        (e) => reportListenerError(e, OperationType.LIST, 'attendance_events')
+        (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
       )
     );
 
@@ -663,7 +638,7 @@ function SchoolAppContent() {
       onSnapshot(
         evalQ,
         (s) => setEvaluations(s.docs.map((d) => ({ id: d.id, ...d.data() }) as DailyEvaluation)),
-        (e) => reportListenerError(e, OperationType.LIST, 'daily_evaluations')
+        (e) => handleFirestoreError(e, OperationType.LIST, 'daily_evaluations')
       )
     );
 
@@ -680,7 +655,7 @@ function SchoolAppContent() {
       onSnapshot(
         marksQ,
         (s) => setExamMarks(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ExamMark)),
-        (e) => reportListenerError(e, OperationType.LIST, 'exam_marks')
+        (e) => handleFirestoreError(e, OperationType.LIST, 'exam_marks')
       )
     );
 
@@ -694,7 +669,7 @@ function SchoolAppContent() {
         onSnapshot(
           feesQ,
           (s) => setFees(s.docs.map((d) => ({ id: d.id, ...d.data() }) as StudentFee)),
-          (e) => reportListenerError(e, OperationType.LIST, 'student_fees')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'student_fees')
         )
       );
     }
@@ -709,12 +684,12 @@ function SchoolAppContent() {
             setQrTokens(list);
             void cacheCoreSchoolData({ qrTokens: list });
           },
-          (e) => reportListenerError(e, OperationType.LIST, 'qr_tokens')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
         ),
         onSnapshot(
           query(collection(db, 'scanner_devices'), limit(20)),
           (s) => setScanners(s.docs.map((d) => ({ id: d.id, ...d.data() }) as ScannerDevice)),
-          (e) => reportListenerError(e, OperationType.LIST, 'scanner_devices')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'scanner_devices')
         ),
         onSnapshot(
           query(collection(db, 'notification_queue'), limit(80)),
@@ -722,7 +697,7 @@ function SchoolAppContent() {
             setNotifications(
               s.docs.map((d) => ({ id: d.id, ...d.data() }) as NotificationQueueItem)
             ),
-          (e) => reportListenerError(e, OperationType.LIST, 'notification_queue')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'notification_queue')
         )
       );
     } else if (!isParent) {
@@ -730,7 +705,7 @@ function SchoolAppContent() {
         onSnapshot(
           query(collection(db, 'qr_tokens'), where('ownerUid', '==', uid), limit(10)),
           (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
-          (e) => reportListenerError(e, OperationType.LIST, 'qr_tokens')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
         )
       );
     }
@@ -742,12 +717,12 @@ function SchoolAppContent() {
           query(collection(db, 'teachers'), limit(80)),
           (s) =>
             setTeachers(s.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPrivateRecord)),
-          (e) => reportListenerError(e, OperationType.LIST, 'teachers')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'teachers')
         ),
         onSnapshot(
           query(collection(db, 'audit_logs'), limit(100)),
           (s) => setAuditLogs(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog)),
-          (e) => reportListenerError(e, OperationType.LIST, 'audit_logs')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'audit_logs')
         )
       );
     } else if (isStaff) {
@@ -756,7 +731,7 @@ function SchoolAppContent() {
           query(collection(db, 'teachers'), where('ownerUid', '==', uid), limit(5)),
           (s) =>
             setTeachers(s.docs.map((d) => ({ id: d.id, ...d.data() }) as TeacherPrivateRecord)),
-          (e) => reportListenerError(e, OperationType.LIST, 'teachers')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'teachers')
         )
       );
     }
@@ -767,7 +742,7 @@ function SchoolAppContent() {
         onSnapshot(
           query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(150)),
           (s) => setMessages(s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
-          (e) => reportListenerError(e, OperationType.LIST, 'messages')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
         )
       );
     } else {
@@ -784,12 +759,12 @@ function SchoolAppContent() {
         onSnapshot(
           query(collection(db, 'messages'), where('recipientUid', '==', uid), limit(30)),
           (s) => mergeMsgs('rec', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
-          (e) => reportListenerError(e, OperationType.LIST, 'messages')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
         ),
         onSnapshot(
           query(collection(db, 'messages'), where('senderUid', '==', uid), limit(30)),
           (s) => mergeMsgs('snd', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
-          (e) => reportListenerError(e, OperationType.LIST, 'messages')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
         )
       );
       if (isStaff) {
@@ -797,7 +772,7 @@ function SchoolAppContent() {
           onSnapshot(
             query(collection(db, 'messages'), where('recipientType', '==', 'all_staff'), limit(30)),
             (s) => mergeMsgs('all', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
-            (e) => reportListenerError(e, OperationType.LIST, 'messages')
+            (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
           )
         );
       } else if (userAccount.linkedStudentId) {
@@ -809,7 +784,7 @@ function SchoolAppContent() {
               limit(30)
             ),
             (s) => mergeMsgs('stu', s.docs.map((d) => ({ id: d.id, ...d.data() }) as SchoolMessage)),
-            (e) => reportListenerError(e, OperationType.LIST, 'messages')
+            (e) => handleFirestoreError(e, OperationType.LIST, 'messages')
           )
         );
       }
@@ -821,7 +796,7 @@ function SchoolAppContent() {
           query(collection(db, 'finance_ledger'), limit(80)),
           (s) =>
             setLedger(s.docs.map((d) => ({ id: d.id, ...d.data() }) as FinanceLedgerEntry)),
-          (e) => reportListenerError(e, OperationType.LIST, 'finance_ledger')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'finance_ledger')
         )
       );
     }
@@ -831,7 +806,7 @@ function SchoolAppContent() {
         onSnapshot(
           query(collection(db, 'users'), limit(120)),
           (s) => setUsersList(s.docs.map((d) => d.data() as UserAccount)),
-          (e) => reportListenerError(e, OperationType.LIST, 'users')
+          (e) => handleFirestoreError(e, OperationType.LIST, 'users')
         )
       );
     }
@@ -849,7 +824,7 @@ function SchoolAppContent() {
       onSnapshot(
         libQ,
         (s) => setLibraryBooks(s.docs.map((d) => ({ id: d.id, ...d.data() }) as LibraryBook)),
-        (e) => reportListenerError(e, OperationType.LIST, 'library_books')
+        (e) => handleFirestoreError(e, OperationType.LIST, 'library_books')
       )
     );
 
@@ -1329,7 +1304,6 @@ function SchoolAppContent() {
   };
 
   const handleSignOut = async () => {
-    setFirestoreRulesBanner(null);
     if (portalSession) {
       setPortalSession(null);
       setResolvedPortalPermissions(null);
@@ -1350,116 +1324,6 @@ function SchoolAppContent() {
     setLibraryBooks([]);
     await signOut(auth);
     setMode('public');
-  };
-
-  const handleCopyFirestoreRules = async () => {
-    if (!firebaseUser) return;
-    setRulesActionBusy(true);
-    try {
-      const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch('/api/firebase-rules', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      if (!resp.ok) {
-        setFirestoreRulesBanner((prev) =>
-          prev
-            ? {
-                ...prev,
-                statusMsg:
-                  lang === 'bn'
-                    ? 'ফাইল থেকে firestore.rules কপি করে Firebase Console -> Firestore -> Rules-এ Publish করুন।'
-                    : 'Copy firestore.rules from the project and publish it in Firebase Console -> Firestore -> Rules.',
-              }
-            : null
-        );
-        return;
-      }
-      const data = (await resp.json()) as { rules?: string };
-      if (data.rules && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(data.rules);
-        setFirestoreRulesBanner((prev) =>
-          prev
-            ? {
-                ...prev,
-                statusMsg:
-                  lang === 'bn'
-                    ? 'firestore.rules ক্লিপবোর্ডে কপি হয়েছে! Firebase Console -> Firestore Database -> Rules-এ পেস্ট করে Publish করুন।'
-                    : 'Copied firestore.rules! Paste and Publish it in Firebase Console -> Firestore Database -> Rules.',
-              }
-            : null
-        );
-      }
-    } catch {
-      setFirestoreRulesBanner((prev) =>
-        prev
-          ? {
-              ...prev,
-              statusMsg:
-                lang === 'bn'
-                  ? 'ক্লিপবোর্ডে কপি করা যায়নি। প্রজেক্টের firestore.rules ফাইলটি ব্যবহার করুন।'
-                  : 'Unable to access clipboard; copy directly from the firestore.rules file.',
-            }
-          : null
-      );
-    } finally {
-      setRulesActionBusy(false);
-    }
-  };
-
-  const handleSendVerificationEmail = async () => {
-    setRulesActionBusy(true);
-    try {
-      const sent = await sendFirebaseEmailVerification();
-      setFirestoreRulesBanner((prev) =>
-        prev
-          ? {
-              ...prev,
-              statusMsg: sent
-                ? lang === 'bn'
-                  ? 'ভেরিফিকেশন ইমেইল পাঠানো হয়েছে। ইমেইলের লিংকে ক্লিক করে "Refresh Session" চাপুন।'
-                  : 'Verification email sent. Click the link in your inbox, then click Refresh Session.'
-                : lang === 'bn'
-                  ? 'ইমেইল ইতিমধ্যেই যাচাইকৃত অথবা পাঠানো সম্ভব হয়নি।'
-                  : 'Email is already verified or unavailable.',
-            }
-          : null
-      );
-    } catch (err) {
-      setFirestoreRulesBanner((prev) =>
-        prev
-          ? {
-              ...prev,
-              statusMsg: err instanceof Error ? err.message : 'Failed to send verification email.',
-            }
-          : null
-      );
-    } finally {
-      setRulesActionBusy(false);
-    }
-  };
-
-  const handleRefreshVerifiedSession = async () => {
-    setRulesActionBusy(true);
-    try {
-      const verified = await refreshFirebaseSession();
-      if (verified) {
-        window.location.reload();
-      } else {
-        setFirestoreRulesBanner((prev) =>
-          prev
-            ? {
-                ...prev,
-                statusMsg:
-                  lang === 'bn'
-                    ? 'ইমেইল এখনও যাচাইকৃত নয়। অথবা Firebase Console-এ firestore.rules Publish করুন।'
-                    : 'Email is still unverified. Publish firestore.rules in Firebase Console to allow unverified Email/Password login.',
-              }
-            : null
-        );
-      }
-    } finally {
-      setRulesActionBusy(false);
-    }
   };
 
   const handleSeedDemo = async () => {
@@ -1566,59 +1430,7 @@ function SchoolAppContent() {
     portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
 
   return (
-    <>
-      {firestoreRulesBanner && !isCredentialSession && (
-        <div className="bg-amber-50 dark:bg-amber-950/90 border-b border-amber-300 dark:border-amber-800 px-4 sm:px-6 py-3 text-xs text-amber-950 dark:text-amber-100">
-          <div className="max-w-7xl mx-auto flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="space-y-1">
-              <p className="font-semibold">
-                {lang === 'bn'
-                  ? `Firebase (${activeFirebaseConfig.projectId}) Security Rules আপডেট প্রয়োজন (${firestoreRulesBanner.paths.join(', ')})`
-                  : `Firestore Security Rules update required on ${activeFirebaseConfig.projectId} (${firestoreRulesBanner.paths.join(', ')})`}
-              </p>
-              <p className="text-amber-800 dark:text-amber-200">
-                {lang === 'bn'
-                  ? `আপনি Email/Password (${firebaseUser?.email || ''}, emailVerified: false) দিয়ে লগইন করেছেন। লাইভ Firebase প্রজেক্টে আপডেট করা firestore.rules Publish করুন অথবা ইমেইল ভেরিফাই করুন।`
-                  : `Signed in via Email/Password (${firebaseUser?.email || ''}, emailVerified: false). Publish the updated firestore.rules in Firebase Console -> Firestore Database -> Rules, or verify your email.`}
-              </p>
-              {firestoreRulesBanner.statusMsg && (
-                <p className="font-medium text-emerald-800 dark:text-emerald-300">
-                  {firestoreRulesBanner.statusMsg}
-                </p>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {isHeadOrAdmin && (
-                <button
-                  type="button"
-                  disabled={rulesActionBusy}
-                  onClick={() => void handleCopyFirestoreRules()}
-                  className="px-3 py-1.5 rounded-lg bg-amber-900 text-white font-semibold hover:bg-amber-800 disabled:opacity-50"
-                >
-                  {lang === 'bn' ? 'firestore.rules কপি করুন' : 'Copy firestore.rules'}
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={rulesActionBusy}
-                onClick={() => void handleSendVerificationEmail()}
-                className="px-3 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/60 disabled:opacity-50"
-              >
-                {lang === 'bn' ? 'ভেরিফিকেশন ইমেইল পাঠান' : 'Send Verification Email'}
-              </button>
-              <button
-                type="button"
-                disabled={rulesActionBusy}
-                onClick={() => void handleRefreshVerifiedSession()}
-                className="px-3 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/60 disabled:opacity-50"
-              >
-                {lang === 'bn' ? 'সেশন রিফ্রেশ' : 'Refresh Session'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-      <WorkspaceShell
+    <WorkspaceShell
       lang={lang}
       onLangChange={setLang}
       darkMode={darkMode}
@@ -1834,7 +1646,6 @@ function SchoolAppContent() {
         />
       )}
     </WorkspaceShell>
-    </>
   );
 }
 
