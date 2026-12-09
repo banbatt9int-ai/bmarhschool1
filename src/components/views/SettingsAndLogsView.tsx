@@ -18,6 +18,7 @@ import {
   Calendar,
   Plus,
   Shield,
+  Copy,
 } from 'lucide-react';
 import { deleteDoc, doc, getDoc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import {
@@ -689,6 +690,37 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         text: err instanceof Error ? err.message : 'Failed to reset Firebase config.',
       });
       setSaving(false);
+    }
+  };
+
+  const handleCopyRulesFile = async () => {
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      if (!idToken) return;
+      const resp = await fetch('/api/firebase-rules', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!resp.ok) throw new Error('Unable to load firestore.rules');
+      const data = (await resp.json()) as { rules?: string };
+      if (!data.rules || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(data.rules);
+      setStatusMessage({
+        ok: true,
+        text:
+          lang === 'bn'
+            ? 'firestore.rules ক্লিপবোর্ডে কপি হয়েছে! Firebase Console -> Firestore Database -> Rules-এ পেস্ট করে Publish করুন।'
+            : 'Copied firestore.rules! Paste and Publish it in Firebase Console -> Firestore Database -> Rules.',
+      });
+    } catch {
+      setStatusMessage({
+        ok: false,
+        text:
+          lang === 'bn'
+            ? 'ক্লিপবোর্ডে কপি করা যায়নি। প্রজেক্টের firestore.rules ফাইলটি ব্যবহার করুন।'
+            : 'Could not copy automatically. Copy directly from firestore.rules in the project.',
+      });
     }
   };
 
@@ -2410,6 +2442,15 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 {lang === 'bn' ? 'ডিফল্ট Firebase ফিরিয়ে আনুন' : 'Reset to Default Firebase'}
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => void handleCopyRulesFile()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              {lang === 'bn' ? 'firestore.rules কপি করুন' : 'Copy firestore.rules'}
+            </button>
           </div>
         </form>
       )}
@@ -2927,19 +2968,29 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 </span>
               </div>
               {isAdmin && !usePortalProxy && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreateFbUserError(null);
-                    setShowCreateFbUser((v) => !v);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>
-                    {lang === 'bn' ? 'নতুন Firebase ইউজার' : 'New Firebase User'}
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyRulesFile()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'firestore.rules কপি' : 'Copy Rules'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateFbUserError(null);
+                      setShowCreateFbUser((v) => !v);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>
+                      {lang === 'bn' ? 'নতুন Firebase ইউজার' : 'New Firebase User'}
+                    </span>
+                  </button>
+                </div>
               )}
             </div>
 
