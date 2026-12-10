@@ -16,7 +16,11 @@ import {
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
-import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
+import {
+  formatWhatsappTemplate,
+  getAllConfiguredSubjects,
+  isWhatsappTemplateEnabled,
+} from '../../lib/whatsappTemplates';
 import {
   getCategoryLabel,
   hasPermission,
@@ -596,8 +600,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         return;
       }
 
-      let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = msgSendWa ? 'Pending' : 'None';
-      if (msgSendWa && selectedTeacher.phone && settings.whatsappEnabled) {
+      const waAllowed = isWhatsappTemplateEnabled('directMessageBn', settings);
+      let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
+        msgSendWa && waAllowed ? 'Pending' : 'None';
+      if (msgSendWa && selectedTeacher.phone && waAllowed) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
           const waResp = await fetch('/api/whatsapp/dispatch', {
@@ -1016,11 +1022,17 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 </label>
                 <input
                   required={form.roleType === 'teacher'}
+                  list="teacher-subject-suggestions"
                   value={form.subject}
                   onChange={(e) => setForm({ ...form, subject: e.target.value })}
                   placeholder="যেমন: গণিত ও পদার্থবিজ্ঞান"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
                 />
+                <datalist id="teacher-subject-suggestions">
+                  {getAllConfiguredSubjects(settings).map((subj) => (
+                    <option key={subj} value={subj} />
+                  ))}
+                </datalist>
               </div>
               <div>
                 <label className="block mb-1 font-medium">

@@ -22,7 +22,11 @@ import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebas
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone, parsePhoneList } from '../../lib/phone';
 import { hasPermission } from '../../lib/permissions';
-import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
+import {
+  formatWhatsappTemplate,
+  getSchoolClassOptions,
+  isWhatsappTemplateEnabled,
+} from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
@@ -192,13 +196,10 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
     localStorage.setItem('provati_scanner_volume', String(soundVolume));
   }, [soundVolume]);
 
-  const classOptions = useMemo(() => {
-    const set = new Set<string>(['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10']);
-    students.forEach((s) => {
-      if (s.className) set.add(s.className);
-    });
-    return Array.from(set).sort();
-  }, [students]);
+  const classOptions = useMemo(
+    () => getSchoolClassOptions(settings, students).sort(),
+    [settings, students]
+  );
 
   interface ConsolidatedDailyAttendanceRow {
     personId: string;
@@ -672,6 +673,14 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       return;
     }
 
+    const waTemplateKey =
+      holderType === 'student'
+        ? scanMode === 'Entry'
+          ? 'studentEntryBn'
+          : 'studentExitBn'
+        : 'staffScanBn';
+    const waTemplateAllowed = isWhatsappTemplateEnabled(waTemplateKey, settings);
+
     try {
       if (portalToken) {
         const resp = await fetch('/api/portal/qr-scan', {
@@ -687,7 +696,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             deviceName: activeDevice?.name || 'Web Kiosk Scanner',
             isLate,
             isEarlyExit,
-            sendWhatsapp: Boolean(holderType === 'student' && settings.whatsappEnabled && student?.guardianOptIn),
+            sendWhatsapp: Boolean(holderType === 'student' && waTemplateAllowed && student?.guardianOptIn),
             whatsappMessage: msgBn,
           }),
         });
@@ -749,7 +758,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
 
       const queuedNotifs: { id: string; phone: string; message: string }[] = [];
 
-      if (holderType === 'student' && settings.whatsappEnabled && student?.guardianOptIn) {
+      if (holderType === 'student' && waTemplateAllowed && student?.guardianOptIn) {
         const notifId = `notif_${operationId}`;
         batch.set(doc(db, 'notification_queue', notifId), {
           eventId: operationId,
@@ -772,7 +781,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
         if (studentGuardianPhone) {
           queuedNotifs.push({ id: notifId, phone: studentGuardianPhone, message: msgBn });
         }
-      } else if (holderType !== 'student' && staffAlertTargets.length > 0) {
+      } else if (holderType !== 'student' && waTemplateAllowed && staffAlertTargets.length > 0) {
         staffAlertTargets.forEach((target, idx) => {
           const notifId = `notif_${operationId}_${idx}`;
           batch.set(doc(db, 'notification_queue', notifId), {

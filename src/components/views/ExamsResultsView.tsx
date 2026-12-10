@@ -13,6 +13,11 @@ import {
 import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import {
+  getConfiguredSubjectsEntry,
+  getSchoolClassOptions,
+  getSubjectsForClass,
+} from '../../lib/whatsappTemplates';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import type {
   ExamMark,
@@ -132,23 +137,25 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     return base;
   }, [yearBn, yearEn, examMarks]);
 
-  const subjectOptions = useMemo(() => {
-    const list = [...STANDARD_SUBJECTS];
-    for (const m of examMarks) {
-      if (m.subject && !list.some((s) => s.value === m.subject)) {
-        list.push({ value: m.subject, label: m.subject });
-      }
-    }
-    return list;
-  }, [examMarks]);
-
-  const classOptions = Array.from(
-    new Set(students.map((s) => s.className).filter(Boolean))
+  const effectiveClasses = useMemo(
+    () => getSchoolClassOptions(settings, students),
+    [settings, students]
   );
-  const effectiveClasses =
-    classOptions.length > 0 ? classOptions : ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
 
   const [selectedClass, setSelectedClass] = useState(effectiveClasses[0] || 'Class 9');
+
+  const subjectOptions = useMemo(() => {
+    const standardLabelMap = new Map(STANDARD_SUBJECTS.map((s) => [s.value, s.label]));
+    const hasConfigured = (getConfiguredSubjectsEntry(settings, selectedClass)?.length ?? 0) > 0;
+    const rawList = hasConfigured
+      ? getSubjectsForClass(settings, selectedClass)
+      : getSubjectsForClass(settings, selectedClass, examMarks.map((m) => m.subject));
+    return rawList.map((val) => ({
+      value: val,
+      label: standardLabelMap.get(val) || val,
+    }));
+  }, [settings, selectedClass, examMarks]);
+
   const classStudents = students.filter((s) => s.className === selectedClass);
 
   const [selectedStudentId, setSelectedStudentId] = useState(
@@ -167,6 +174,13 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
 
   const [subject, setSubject] = useState('গণিত');
   const [customSubjectMode, setCustomSubjectMode] = useState(false);
+
+  useEffect(() => {
+    if (customSubjectMode || subjectOptions.length === 0) return;
+    if (!subjectOptions.some((s) => s.value === subject)) {
+      setSubject(subjectOptions[0].value);
+    }
+  }, [subjectOptions, subject, customSubjectMode]);
 
   const [marksObtained, setMarksObtained] = useState(84);
   const [fullMarks, setFullMarks] = useState(100);
@@ -192,6 +206,10 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     setTableClassFilter(nextClass);
     const firstInClass = students.find((s) => s.className === nextClass);
     setSelectedStudentId(firstInClass?.id || '');
+    const nextConfigured = getConfiguredSubjectsEntry(settings, nextClass);
+    if (!customSubjectMode && nextConfigured && nextConfigured.length > 0 && !nextConfigured.includes(subject)) {
+      setSubject(nextConfigured[0]);
+    }
   };
 
   const handleExamBnSelect = (val: string) => {

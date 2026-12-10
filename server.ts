@@ -1802,6 +1802,15 @@ async function startServer(): Promise<void> {
     });
   });
 
+  function isServerWhatsappTemplateEnabled(
+    settingsObj: Record<string, unknown> | undefined,
+    key: string
+  ): boolean {
+    if (!settingsObj?.whatsappEnabled) return false;
+    const disabledMap = settingsObj.whatsappTemplatesDisabled as Record<string, boolean> | undefined;
+    return !disabledMap?.[key];
+  }
+
   // Credential-authenticated Teacher or Staff submits daily evaluation (with optional attendance fallback)
   app.post('/api/portal/teacher-eval', async (req: Request, res: Response) => {
     const actor = await requireActorPermission(req, ['daily_eval', 'class_attendance']);
@@ -1892,10 +1901,12 @@ async function startServer(): Promise<void> {
       else attArr.unshift(merged);
     }
 
+    const evalAbsentGuardianWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentGuardianBn');
     for (const alert of absentAlerts.slice(0, 150)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
       if (!alert.studentId || !msgText) continue;
-      const whatsappStatus = alert.sendWhatsapp
+      const shouldSendWa = Boolean(alert.sendWhatsapp && evalAbsentGuardianWaOn);
+      const whatsappStatus = shouldSendWa
         ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
         : 'None';
       const msgDocId = `msg_abs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -1910,7 +1921,7 @@ async function startServer(): Promise<void> {
         recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
         subject: `${String(alert.subject || 'Class').slice(0, 80)} — অনুপস্থিতির বার্তা`,
         body: msgText,
-        sendWhatsapp: Boolean(alert.sendWhatsapp),
+        sendWhatsapp: shouldSendWa,
         whatsappStatus,
         read: false,
       };
@@ -1924,6 +1935,7 @@ async function startServer(): Promise<void> {
       msgArr.unshift({ id: msgDocId, ...msgPayload, createdAt: new Date().toISOString() });
     }
 
+    const evalHeadAlertWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentHeadBn');
     for (const alert of headAlerts.slice(0, 80)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
       if (!alert.studentId || !msgText) continue;
@@ -1934,7 +1946,8 @@ async function startServer(): Promise<void> {
         continue;
       }
 
-      const whatsappStatus = alert.sendWhatsapp
+      const shouldSendWa = Boolean(alert.sendWhatsapp && evalHeadAlertWaOn);
+      const whatsappStatus = shouldSendWa
         ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
         : 'None';
 
@@ -1949,7 +1962,7 @@ async function startServer(): Promise<void> {
         recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
         subject: String(alert.subject || 'ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)').slice(0, 160),
         body: msgText,
-        sendWhatsapp: Boolean(alert.sendWhatsapp),
+        sendWhatsapp: shouldSendWa,
         whatsappStatus,
         read: false,
       };
@@ -2035,10 +2048,12 @@ async function startServer(): Promise<void> {
     }
 
     let waSentCount = 0;
+    const attAbsentGuardianWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentGuardianBn');
     for (const alert of absentAlerts.slice(0, 150)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
       if (!alert.studentId || !msgText) continue;
-      const whatsappStatus = alert.sendWhatsapp
+      const shouldSendWa = Boolean(alert.sendWhatsapp && attAbsentGuardianWaOn);
+      const whatsappStatus = shouldSendWa
         ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
         : 'None';
       if (whatsappStatus === 'Sent') waSentCount += 1;
@@ -2055,7 +2070,7 @@ async function startServer(): Promise<void> {
         recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
         subject: `${String(alert.subject || 'Class').slice(0, 80)} — অনুপস্থিতির বার্তা`,
         body: msgText,
-        sendWhatsapp: Boolean(alert.sendWhatsapp),
+        sendWhatsapp: shouldSendWa,
         whatsappStatus,
         read: false,
       };
@@ -2069,6 +2084,7 @@ async function startServer(): Promise<void> {
       msgArr.unshift({ id: msgDocId, ...msgPayload, createdAt: new Date().toISOString() });
     }
 
+    const attHeadAlertWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentHeadBn');
     for (const alert of headAlerts.slice(0, 150)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
       if (!alert.studentId || !msgText) continue;
@@ -2079,7 +2095,8 @@ async function startServer(): Promise<void> {
         continue;
       }
 
-      const whatsappStatus = alert.sendWhatsapp
+      const shouldSendWa = Boolean(alert.sendWhatsapp && attHeadAlertWaOn);
+      const whatsappStatus = shouldSendWa
         ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
         : 'None';
       if (whatsappStatus === 'Sent') waSentCount += 1;
@@ -2095,7 +2112,7 @@ async function startServer(): Promise<void> {
         recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
         subject: String(alert.subject || 'ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)').slice(0, 160),
         body: msgText,
-        sendWhatsapp: Boolean(alert.sendWhatsapp),
+        sendWhatsapp: shouldSendWa,
         whatsappStatus,
         read: false,
       };
@@ -2204,7 +2221,9 @@ async function startServer(): Promise<void> {
 
     const pending = readPortalPending();
     const newMsgs: Record<string, unknown>[] = [];
-    let lastWhatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = sendWhatsapp ? 'Pending' : 'None';
+    const directMsgWaEnabled = isServerWhatsappTemplateEnabled(snap.settings, 'directMessageBn');
+    const allowWaDispatch = Boolean(sendWhatsapp && directMsgWaEnabled);
+    let lastWhatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = allowWaDispatch ? 'Pending' : 'None';
 
     const directTplRaw =
       (snap.settings?.whatsappTemplates as Record<string, string> | undefined)?.directMessageBn ||
@@ -2215,8 +2234,8 @@ async function startServer(): Promise<void> {
     for (let idx = 0; idx < targets.length; idx += 1) {
       const target = targets[idx];
       let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-        sendWhatsapp && target.recipientPhone ? 'Pending' : 'None';
-      if (sendWhatsapp && target.recipientPhone) {
+        allowWaDispatch && target.recipientPhone ? 'Pending' : 'None';
+      if (allowWaDispatch && target.recipientPhone) {
         const waVars: Record<string, string> = {
           subject,
           body: messageBody,
@@ -2248,7 +2267,7 @@ async function startServer(): Promise<void> {
         recipientPhone: target.recipientPhone,
         subject,
         body: messageBody,
-        sendWhatsapp,
+        sendWhatsapp: allowWaDispatch,
         whatsappStatus,
         read: false,
       };
@@ -2855,8 +2874,15 @@ async function startServer(): Promise<void> {
       });
     }
 
+    const qrTplKey =
+      holderType === 'student'
+        ? eventType === 'Exit'
+          ? 'studentExitBn'
+          : 'studentEntryBn'
+        : 'staffScanBn';
+    const qrWaAllowed = isServerWhatsappTemplateEnabled(snap.settings, qrTplKey);
     let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
-    if (req.body?.sendWhatsapp && student && student.guardianOptIn && student.guardianPhone) {
+    if (req.body?.sendWhatsapp && qrWaAllowed && student && student.guardianOptIn && student.guardianPhone) {
       const msg =
         typeof req.body?.whatsappMessage === 'string' && req.body.whatsappMessage.trim()
           ? req.body.whatsappMessage.trim()

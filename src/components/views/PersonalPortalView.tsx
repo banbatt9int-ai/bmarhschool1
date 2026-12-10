@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   ClipboardCheck,
   CheckSquare,
@@ -7,20 +6,27 @@ import {
   Mail,
   CheckCircle2,
   UserCheck,
-  QrCode,
   Users,
   User,
   AlertTriangle,
+  Phone,
+  MapPin,
+  BookOpen,
 } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
-import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
+import {
+  formatWhatsappTemplate,
+  getConfiguredSubjectsEntry,
+  getSchoolClassOptions,
+  getSubjectsForClass,
+  isWhatsappTemplateEnabled,
+} from '../../lib/whatsappTemplates';
 import { getCategoryLabel, hasPermission } from '../../lib/permissions';
 import { useT } from '../../i18n/translations';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
-import { StandardIdCard } from '../StandardIdCard';
 import type {
   AttendanceEvent,
   DailyEvaluation,
@@ -57,8 +63,6 @@ interface PersonalPortalViewProps {
   onPortalMessageSent?: () => void | Promise<void>;
 }
 
-const DEFAULT_CLASSES = ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
-
 function toSubjectKey(subject: string): string {
   const ascii = subject.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 20);
   let hash = 2166136261;
@@ -78,7 +82,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   myStudents,
   myTeachers,
   peerTeachers = [],
-  qrTokens,
+  qrTokens: _qrTokens,
   attendance,
   evaluations,
   examMarks,
@@ -92,7 +96,6 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   onPortalMessageSent,
 }) => {
   const t = useT(lang);
-  const [qrDataUrl, setQrDataUrl] = useState('');
 
   // Messaging state
   const [msgTargetMode, setMsgTargetMode] = useState<'staff' | 'student' | 'class_students'>('staff');
@@ -155,13 +158,10 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
       ) || myTeachers[0]
     : undefined;
 
-  const allClassOptions = useMemo(() => {
-    const set = new Set<string>(DEFAULT_CLASSES);
-    myStudents.forEach((s) => {
-      if (s.className) set.add(s.className);
-    });
-    return Array.from(set);
-  }, [myStudents]);
+  const allClassOptions = useMemo(
+    () => getSchoolClassOptions(settings, myStudents),
+    [settings, myStudents]
+  );
 
   const resolveCanonicalClass = (rawClass: string, options: string[]): string => {
     const trimmed = rawClass.trim();
@@ -192,23 +192,23 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
   const [attError, setAttError] = useState<string | null>(null);
 
   const attSubjectOptions = useMemo(() => {
-    const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
-    if (primaryTeacher?.subject?.trim()) set.add(primaryTeacher.subject.trim());
-    (peerTeachers.length > 0 ? peerTeachers : myTeachers).forEach((tch) => {
-      if (tch.subject?.trim()) set.add(tch.subject.trim());
-    });
-    evaluations.forEach((ev) => {
-      if (ev.subject?.trim()) set.add(ev.subject.trim());
-    });
-    examMarks.forEach((m) => {
-      if (m.subject?.trim()) set.add(m.subject.trim());
-    });
-    attendance.forEach((a) => {
-      if (a.subject?.trim()) set.add(a.subject.trim());
-    });
-    if (attSubject.trim()) set.add(attSubject.trim());
-    return Array.from(set);
-  }, [primaryTeacher, peerTeachers, myTeachers, evaluations, examMarks, attendance, attSubject]);
+    const extras = [
+      primaryTeacher?.subject,
+      ...(peerTeachers.length > 0 ? peerTeachers : myTeachers).map((tch) => tch.subject),
+      ...evaluations.map((ev) => ev.subject),
+      ...examMarks.map((m) => m.subject),
+      ...attendance.map((a) => a.subject),
+    ];
+    return getSubjectsForClass(settings, attClass, extras);
+  }, [settings, attClass, primaryTeacher, peerTeachers, myTeachers, evaluations, examMarks, attendance]);
+
+  useEffect(() => {
+    if (attCustomSubjectMode) return;
+    const configured = getConfiguredSubjectsEntry(settings, attClass);
+    if (configured && configured.length > 0 && !configured.includes(attSubject)) {
+      setAttSubject(configured[0]);
+    }
+  }, [settings, attClass, attSubject, attCustomSubjectMode]);
 
   useEffect(() => {
     if (attOpen) return;
@@ -267,6 +267,11 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
     if (secs.length > 0 && !secs.some((sec) => sec.toLowerCase() === attSection.toLowerCase())) {
       setAttSection(secs[0]);
     }
+    const nextSubjects = getSubjectsForClass(settings, nextClass);
+    if (nextSubjects.length > 0 && !nextSubjects.includes(attSubject)) {
+      setAttSubject(nextSubjects[0]);
+      setAttCustomSubjectMode(false);
+    }
   };
 
   const attClassStudents = useMemo(() => {
@@ -310,21 +315,6 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
     [attClassStudents, attChecked]
   );
   const absentCount = attClassStudents.length - presentCount;
-
-  const activeHolderId = isStaffOrTeacher ? primaryTeacher?.id : primaryStudent?.id;
-  const token = activeHolderId
-    ? qrTokens.find((q) => q.studentId === activeHolderId && q.active)
-    : undefined;
-
-  useEffect(() => {
-    if (!token) {
-      setQrDataUrl('');
-      return;
-    }
-    QRCode.toDataURL(token.token, { width: 380, margin: 2 })
-      .then((u) => setQrDataUrl(u))
-      .catch(() => setQrDataUrl(''));
-  }, [token]);
 
   const recipientCandidates = peerTeachers.length > 0 ? peerTeachers : myTeachers;
 
@@ -486,7 +476,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                   teacher: user.displayName,
                   school: settings.nameBn,
                 }) || `আপনার সন্তান ${stu.nameBn || stu.nameEn} ${attDate} ${cleanSubject} ক্লাশে অনুপস্থিত।`,
-              sendWhatsapp: Boolean(settings.whatsappEnabled),
+              sendWhatsapp: isWhatsappTemplateEnabled('classAbsentGuardianBn', settings),
             }))
           : [];
 
@@ -499,7 +489,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           recipientPhone: htPhone,
           subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
           messageBn,
-          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+          sendWhatsapp: Boolean(isWhatsappTemplateEnabled('classAbsentHeadBn', settings) && htPhone),
         }));
 
         const resp = await fetch('/api/portal/teacher-attendance', {
@@ -691,8 +681,9 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 recipientPhone: targetPhone,
                 subject: `${cleanSubject} — অনুপস্থিতির বার্তা`.slice(0, 160),
                 body: rawMsgBn.slice(0, 1500),
-                sendWhatsapp: Boolean(settings.whatsappEnabled && targetPhone),
-                whatsappStatus: settings.whatsappEnabled && targetPhone ? 'Pending' : 'None',
+                sendWhatsapp: Boolean(isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) && targetPhone),
+                whatsappStatus:
+                  isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) && targetPhone ? 'Pending' : 'None',
                 read: false,
                 createdAt: now,
               });
@@ -730,6 +721,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
                 .replace(/[^a-zA-Z0-9_-]/g, '_')
                 .slice(0, 120);
+              const htWaEnabled = Boolean(isWhatsappTemplateEnabled('classAbsentHeadBn', settings) && htPhone);
               metaBatch.set(doc(db, 'messages', htMsgId), {
                 senderUid: actorUid,
                 senderName: safeSenderName,
@@ -741,14 +733,14 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                 recipientPhone: htPhone.slice(0, 40),
                 subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
                 body: messageBn.slice(0, 1500),
-                sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
-                whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
+                sendWhatsapp: htWaEnabled,
+                whatsappStatus: htWaEnabled ? 'Pending' : 'None',
                 read: false,
                 createdAt: now,
               });
               metaOps += 1;
 
-              if (settings.whatsappEnabled && htPhone) {
+              if (htWaEnabled) {
                 htPendingWaDispatches.push(messageBn);
               }
             }
@@ -769,10 +761,11 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           console.warn('Secondary alert/log write skipped:', metaErr);
         }
 
-        if (settings.whatsappEnabled) {
+        const canSendGuardianWa = isWhatsappTemplateEnabled('classAbsentGuardianBn', settings);
+        if (canSendGuardianWa || htPendingWaDispatches.length > 0) {
           const idToken = await auth.currentUser?.getIdToken().catch(() => null);
           if (idToken) {
-            if (attSendAbsentAlert && absentStudents.length > 0) {
+            if (canSendGuardianWa && attSendAbsentAlert && absentStudents.length > 0) {
               for (const stu of absentStudents) {
                 const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
                 if (targetPhone) {
@@ -898,7 +891,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               recipients,
               subject: subjectText,
               body: bodyText,
-              sendWhatsapp: msgSendWa,
+              sendWhatsapp: Boolean(msgSendWa && isWhatsappTemplateEnabled('directMessageBn', settings)),
             }),
           });
           if (!resp.ok) {
@@ -942,7 +935,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           const waStatuses = new Map<string, 'None' | 'Pending' | 'Sent' | 'Failed'>();
           let waSentCount = 0;
 
-          if (msgSendWa && settings.whatsappEnabled) {
+          if (msgSendWa && isWhatsappTemplateEnabled('directMessageBn', settings)) {
             const idToken = await auth.currentUser.getIdToken().catch(() => null);
             const studentsWithPhone = msgClassStudents.filter((stu) =>
               Boolean(pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone))
@@ -1037,7 +1030,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           setMsgFeedback(
             lang === 'bn'
               ? `${msgStudentClass} শ্রেণির সকল শিক্ষার্থীকে (${msgClassStudents.length} জন) বার্তা পাঠানো হয়েছে${
-                  msgSendWa && settings.whatsappEnabled && waSentCount > 0
+                  msgSendWa && isWhatsappTemplateEnabled('directMessageBn', settings) && waSentCount > 0
                     ? ` (WhatsApp পাঠানো হয়েছে ${waSentCount}টি)`
                     : '।'
                 }`
@@ -1122,7 +1115,7 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
             recipientPhone,
             subject: subjectText,
             body: bodyText,
-            sendWhatsapp: msgSendWa,
+            sendWhatsapp: Boolean(msgSendWa && isWhatsappTemplateEnabled('directMessageBn', settings)),
           }),
         });
         if (!resp.ok) {
@@ -1145,8 +1138,9 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
               : 'Please sign in again to send messages.'
           );
         }
-        let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = msgSendWa && recipientPhone ? 'Pending' : 'None';
-        if (msgSendWa && recipientPhone && settings.whatsappEnabled) {
+        const directWaOn = Boolean(msgSendWa && recipientPhone && isWhatsappTemplateEnabled('directMessageBn', settings));
+        let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = directWaOn ? 'Pending' : 'None';
+        if (directWaOn) {
           const idToken = await auth.currentUser.getIdToken().catch(() => null);
           if (idToken) {
             try {
@@ -1594,44 +1588,119 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
             </p>
             <p className="text-xs text-slate-500">
               {lang === 'bn'
-                ? 'সেটিংস -> ব্যবহারকারী ও অনুমতি থেকে আপনার অ্যাকাউন্টকে শিক্ষক/কর্মচারী প্রোফাইলের সাথে কানেক্ট করলে এখানে QR আইডি কার্ড, বায়োডাটা ও মেসেজিং দেখা যাবে।'
-                : 'Once an admin links your account in Settings -> User Roles, your QR ID Card, biodata, and direct evaluation shortcuts will appear here.'}
+                ? 'সেটিংস -> ব্যবহারকারী ও অনুমতি থেকে আপনার অ্যাকাউন্টকে শিক্ষক/কর্মচারী প্রোফাইলের সাথে কানেক্ট করলে এখানে সম্পূর্ণ প্রোফাইল, বায়োডাটা ও মেসেজিং দেখা যাবে।'
+                : 'Once an admin links your account in Settings -> User Roles, your full profile, biodata, and evaluation shortcuts will appear here.'}
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Left Column: Teacher/Staff CR80 QR ID Card */}
-            <div className="lg:col-span-1 p-4 sm:p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 print:border-0 print:p-0 print:col-span-3">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-400 no-print">
-                <QrCode className="w-4 h-4" />
-                <span>{t('teacherQrCard')}</span>
+            {/* Left Column: Complete Teacher/Staff Profile Details (No ID Card) */}
+            <div className="lg:col-span-1 p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-xs">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-400">
+                <User className="w-4 h-4" />
+                <span>{lang === 'bn' ? 'আমার সম্পূর্ণ প্রোফাইল' : 'My Full Profile'}</span>
               </div>
-              <StandardIdCard
-                lang={lang}
-                settings={settings}
-                compact
-                person={{
-                  category: primaryTeacher.roleType === 'staff' ? 'staff' : 'teacher',
-                  code: primaryTeacher.teacherCode,
-                  nameBn: primaryTeacher.nameBn,
-                  nameEn: primaryTeacher.nameEn,
-                  photoUrl: primaryTeacher.photoUrl,
-                  subtitleBn: primaryTeacher.designationBn || primaryTeacher.designationEn,
-                  subtitleEn: primaryTeacher.designationEn || primaryTeacher.designationBn,
-                  detailLine: primaryTeacher.subject,
-                  bloodGroup: primaryTeacher.bloodGroup,
-                  dob: primaryTeacher.dob,
-                  joiningOrAdmissionDate: primaryTeacher.joiningDate,
-                  phone: primaryTeacher.phone,
-                  address: primaryTeacher.address,
-                  qrToken: token?.token,
-                }}
-                qrDataUrl={qrDataUrl}
-              />
+
+              <div className="flex items-center gap-3.5 pb-4 border-b border-slate-100 dark:border-slate-800">
+                {primaryTeacher.photoUrl ? (
+                  <img
+                    src={primaryTeacher.photoUrl}
+                    alt={primaryTeacher.nameEn || primaryTeacher.nameBn}
+                    className="w-16 h-16 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-xl bg-emerald-900/10 dark:bg-emerald-500/20 text-emerald-900 dark:text-emerald-300 flex items-center justify-center text-lg font-bold shrink-0">
+                    {(primaryTeacher.nameEn || primaryTeacher.nameBn || 'T').slice(0, 2).toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0 space-y-1">
+                  <h2 className="text-base font-bold text-slate-950 dark:text-white leading-tight truncate">
+                    {primaryTeacher.nameBn}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    {primaryTeacher.nameEn}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 font-mono font-semibold text-[11px]">
+                      {primaryTeacher.teacherCode}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium text-[11px]">
+                      {getCategoryLabel(primaryTeacher.roleType, lang)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium text-[11px]">
+                      {primaryTeacher.status}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <dl className="space-y-2.5">
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'পদবি' : 'Designation'}</dt>
+                  <dd className="font-semibold text-right text-slate-900 dark:text-white">
+                    {lang === 'bn'
+                      ? primaryTeacher.designationBn || primaryTeacher.designationEn
+                      : primaryTeacher.designationEn || primaryTeacher.designationBn}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500 flex items-center gap-1">
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'বিষয় / বিভাগ' : 'Subject / Dept'}</span>
+                  </dt>
+                  <dd className="font-semibold text-right">{primaryTeacher.subject || '-'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500 flex items-center gap-1">
+                    <Phone className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'মোবাইল / WhatsApp' : 'Phone / WhatsApp'}</span>
+                  </dt>
+                  <dd className="font-mono text-right">{primaryTeacher.phone || '-'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'ইমেইল' : 'Email'}</dt>
+                  <dd className="font-mono text-right truncate max-w-[190px]">
+                    {primaryTeacher.email || user.email || '-'}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'পোর্টাল ইউজার আইডি' : 'Portal User ID'}</dt>
+                  <dd className="font-mono text-right">{primaryTeacher.portalUserId || user.userId || '-'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'রক্তের গ্রুপ' : 'Blood Group'}</dt>
+                  <dd className="font-semibold text-right">{primaryTeacher.bloodGroup || '-'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'জন্ম তারিখ' : 'Date of Birth'}</dt>
+                  <dd className="font-mono text-right">{primaryTeacher.dob || '-'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'NID / নিবন্ধন নং' : 'NID / Reg No'}</dt>
+                  <dd className="font-mono text-right">{primaryTeacher.nidNumber || '-'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'যোগদানের তারিখ' : 'Joining Date'}</dt>
+                  <dd className="font-mono text-right">{primaryTeacher.joiningDate || '-'}</dd>
+                </div>
+                {typeof primaryTeacher.salaryAmount === 'number' && primaryTeacher.salaryAmount > 0 && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-slate-500">{lang === 'bn' ? 'বেতন (মাসিক)' : 'Monthly Salary'}</dt>
+                    <dd className="font-mono font-semibold text-right">৳{primaryTeacher.salaryAmount.toLocaleString()}</dd>
+                  </div>
+                )}
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                  <dt className="text-slate-500 flex items-center gap-1">
+                    <MapPin className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'ঠিকানা' : 'Address'}</span>
+                  </dt>
+                  <dd className="text-slate-800 dark:text-slate-200">{primaryTeacher.address || '-'}</dd>
+                </div>
+              </dl>
             </div>
 
-            {/* Right 2 Columns: Biodata + Daily Eval History */}
-            <div className="lg:col-span-2 space-y-6 no-print-during-cr80">
+            {/* Right 2 Columns: Biodata + Daily Eval History + Gate Log */}
+            <div className="lg:col-span-2 space-y-6">
               <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
                 <h3 className="text-sm font-semibold flex items-center gap-2">
                   <UserCheck className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
@@ -1654,9 +1723,27 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
                   </div>
                   <div>
                     <p className="text-slate-500">{lang === 'bn' ? 'ফোন / ইমেইল' : 'Phone / Email'}</p>
-                    <p className="font-mono">{primaryTeacher.phone}</p>
+                    <p className="font-mono">
+                      {primaryTeacher.phone || '-'}
+                      {(primaryTeacher.email || user.email) ? ` · ${primaryTeacher.email || user.email}` : ''}
+                    </p>
                   </div>
                 </div>
+                {Array.isArray(primaryTeacher.linkedStudentIds) && primaryTeacher.linkedStudentIds.length > 0 && (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <p className="text-slate-500 mb-1">
+                      {lang === 'bn' ? 'সংযুক্ত শিক্ষার্থী' : 'Linked Students'}
+                    </p>
+                    <p className="font-medium text-slate-800 dark:text-slate-200">
+                      {primaryTeacher.linkedStudentIds
+                        .map((sid) => {
+                          const s = myStudents.find((st) => st.id === sid);
+                          return s ? `${lang === 'bn' ? s.nameBn : s.nameEn} (${s.className}-${s.section})` : sid;
+                        })
+                        .join(', ')}
+                    </p>
+                  </div>
+                )}
                 {(primaryTeacher.bioBn || primaryTeacher.bioEn) && (
                   <p className="pt-2 border-t border-slate-100 dark:border-slate-800 text-slate-600 dark:text-slate-300">
                     {lang === 'bn' ? primaryTeacher.bioBn || primaryTeacher.bioEn : primaryTeacher.bioEn || primaryTeacher.bioBn}
@@ -1698,41 +1785,135 @@ export const PersonalPortalView: React.FC<PersonalPortalViewProps> = ({
           </p>
           <p className="text-xs text-slate-500">
             {lang === 'bn'
-              ? 'স্কুল অ্যাডমিন আপনার অ্যাকাউন্টের সাথে শিক্ষার্থী আইডি যুক্ত করলে এখানে উপস্থিতি, দৈনিক মূল্যায়ন, ফলাফল ও ফি দেখা যাবে।'
-              : 'Once a School Admin links your Student ID or assigns your role, attendance, daily evaluations, results, and fees will appear here.'}
+              ? 'স্কুল অ্যাডমিন আপনার অ্যাকাউন্টের সাথে শিক্ষার্থী আইডি যুক্ত করলে এখানে সম্পূর্ণ প্রোফাইল, উপস্থিতি, দৈনিক মূল্যায়ন, ফলাফল ও ফি দেখা যাবে।'
+              : 'Once a School Admin links your Student ID or assigns your role, your full profile, attendance, daily evaluations, results, and fees will appear here.'}
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="p-4 sm:p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 print:border-0 print:p-0 print:col-span-3">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-400 no-print">
-              <QrCode className="w-4 h-4" />
-              <span>{t('idCard')}</span>
+          {/* Left Column: Full Student & Guardian Profile (No ID Card) */}
+          <div className="lg:col-span-1 p-5 sm:p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-xs">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-400">
+              <User className="w-4 h-4" />
+              <span>{lang === 'bn' ? 'শিক্ষার্থীর সম্পূর্ণ প্রোফাইল' : 'Student Full Profile'}</span>
             </div>
-            <StandardIdCard
-              lang={lang}
-              settings={settings}
-              compact
-              person={{
-                category: 'student',
-                code: primaryStudent.studentCode,
-                nameBn: primaryStudent.nameBn,
-                nameEn: primaryStudent.nameEn,
-                photoUrl: primaryStudent.photoUrl,
-                subtitleBn: `${primaryStudent.className}-${primaryStudent.section} · রোল ${primaryStudent.roll}`,
-                subtitleEn: `${primaryStudent.className}-${primaryStudent.section} · Roll ${primaryStudent.roll}`,
-                bloodGroup: primaryStudent.bloodGroup,
-                dob: primaryStudent.dob,
-                joiningOrAdmissionDate: primaryStudent.admissionDate,
-                phone: primaryStudent.guardianPhone || primaryStudent.guardianWhatsapp,
-                guardianName: primaryStudent.guardianName,
-                guardianPhone: primaryStudent.guardianPhone || primaryStudent.guardianWhatsapp,
-                address: primaryStudent.address,
-                academicYear: primaryStudent.academicYear,
-                qrToken: token?.token,
-              }}
-              qrDataUrl={qrDataUrl}
-            />
+
+            <div className="flex items-center gap-3.5 pb-4 border-b border-slate-100 dark:border-slate-800">
+              {primaryStudent.photoUrl ? (
+                <img
+                  src={primaryStudent.photoUrl}
+                  alt={primaryStudent.nameEn || primaryStudent.nameBn}
+                  className="w-16 h-16 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                />
+              ) : (
+                <div className="w-16 h-16 rounded-xl bg-emerald-900/10 dark:bg-emerald-500/20 text-emerald-900 dark:text-emerald-300 flex items-center justify-center text-lg font-bold shrink-0">
+                  {(primaryStudent.nameEn || primaryStudent.nameBn || 'S').slice(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 space-y-1">
+                <h2 className="text-base font-bold text-slate-950 dark:text-white leading-tight truncate">
+                  {primaryStudent.nameBn}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  {primaryStudent.nameEn}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 font-mono font-semibold text-[11px]">
+                    {primaryStudent.studentCode}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium text-[11px]">
+                    {primaryStudent.className}-{primaryStudent.section} · #{primaryStudent.roll}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium text-[11px]">
+                    {primaryStudent.status}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <dl className="space-y-2">
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">{lang === 'bn' ? 'ভর্তি নম্বর' : 'Admission No'}</dt>
+                <dd className="font-mono font-semibold text-right">{primaryStudent.admissionNo || '-'}</dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">{lang === 'bn' ? 'শিক্ষাবর্ষ' : 'Academic Year'}</dt>
+                <dd className="font-mono text-right">{primaryStudent.academicYear || '-'}</dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">{lang === 'bn' ? 'ভর্তির তারিখ' : 'Admission Date'}</dt>
+                <dd className="font-mono text-right">{primaryStudent.admissionDate || '-'}</dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">{lang === 'bn' ? 'জন্ম তারিখ' : 'Date of Birth'}</dt>
+                <dd className="font-mono text-right">{primaryStudent.dob || '-'}</dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">{lang === 'bn' ? 'লিঙ্গ / রক্তের গ্রুপ' : 'Gender / Blood'}</dt>
+                <dd className="font-medium text-right">
+                  {primaryStudent.gender || '-'} · {primaryStudent.bloodGroup || '-'}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">{lang === 'bn' ? 'জন্ম নিবন্ধন নং' : 'Birth Reg No'}</dt>
+                <dd className="font-mono text-right">{primaryStudent.birthRegNo || '-'}</dd>
+              </div>
+              {primaryStudent.previousSchool && (
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'পূর্ববর্তী স্কুল' : 'Previous School'}</dt>
+                  <dd className="text-right">{primaryStudent.previousSchool}</dd>
+                </div>
+              )}
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">{lang === 'bn' ? 'পোর্টাল ইউজার আইডি' : 'Portal User ID'}</dt>
+                <dd className="font-mono text-right">{primaryStudent.portalUserId || user.userId || '-'}</dd>
+              </div>
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                <p className="font-semibold text-slate-800 dark:text-slate-200">
+                  {lang === 'bn' ? 'অভিভাবকের তথ্য' : 'Guardian Information'}
+                </p>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'নাম ও সম্পর্ক' : 'Name & Relation'}</dt>
+                  <dd className="font-medium text-right">
+                    {primaryStudent.guardianName}
+                    {primaryStudent.guardianRelation ? ` (${primaryStudent.guardianRelation})` : ''}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">{lang === 'bn' ? 'মোবাইল' : 'Phone'}</dt>
+                  <dd className="font-mono text-right">{primaryStudent.guardianPhone || '-'}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">WhatsApp</dt>
+                  <dd className="font-mono text-right">{primaryStudent.guardianWhatsapp || primaryStudent.guardianPhone || '-'}</dd>
+                </div>
+                {primaryStudent.emergencyContact && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-slate-500">{lang === 'bn' ? 'জরুরি যোগাযোগ' : 'Emergency'}</dt>
+                    <dd className="font-mono text-right">{primaryStudent.emergencyContact}</dd>
+                  </div>
+                )}
+                {primaryStudent.guardianEmail && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-slate-500">{lang === 'bn' ? 'অভিভাবক ইমেইল' : 'Guardian Email'}</dt>
+                    <dd className="font-mono text-right truncate max-w-[180px]">{primaryStudent.guardianEmail}</dd>
+                  </div>
+                )}
+                {primaryStudent.parentPortalUserId && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-slate-500">{lang === 'bn' ? 'অভিভাবক ইউজার আইডি' : 'Parent User ID'}</dt>
+                    <dd className="font-mono text-right">{primaryStudent.parentPortalUserId}</dd>
+                  </div>
+                )}
+              </div>
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                <dt className="text-slate-500 flex items-center gap-1">
+                  <MapPin className="w-3.5 h-3.5" />
+                  <span>{lang === 'bn' ? 'ঠিকানা' : 'Address'}</span>
+                </dt>
+                <dd className="text-slate-800 dark:text-slate-200">{primaryStudent.address || '-'}</dd>
+              </div>
+            </dl>
           </div>
 
           <div className="lg:col-span-2 space-y-6 no-print-during-cr80">

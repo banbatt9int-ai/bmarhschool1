@@ -19,6 +19,7 @@ import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/fi
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { downloadFeeReceiptPdf } from '../../lib/pdfReceipt';
 import { hasPermission } from '../../lib/permissions';
+import { getSchoolClassOptions } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import type {
   FinanceLedgerEntry,
@@ -63,8 +64,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       ...fees.map((f) => f.className).filter(Boolean),
     ])
   );
-  const effectiveClasses =
-    classOptions.length > 0 ? classOptions : ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
+  const effectiveClasses = getSchoolClassOptions(settings, students, fees.map((f) => f.className));
 
   const [selectedClass, setSelectedClass] = useState<string>('All');
   const [tableClassFilter, setTableClassFilter] = useState<string>('All');

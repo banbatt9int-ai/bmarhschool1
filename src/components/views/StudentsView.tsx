@@ -15,6 +15,7 @@ import { doc, serverTimestamp, writeBatch, deleteDoc } from 'firebase/firestore'
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { hasPermission } from '../../lib/permissions';
+import { getSchoolClassOptions } from '../../lib/whatsappTemplates';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import { StandardIdCard } from '../StandardIdCard';
@@ -251,7 +252,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       .catch(() => setQrDataUrl(''));
   }, [activeToken]);
 
-  const classes = ['All', ...Array.from(new Set(students.map((s) => s.className)))];
+  const schoolClasses = useMemo(
+    () => getSchoolClassOptions(settings, students),
+    [settings, students]
+  );
+  const classes = ['All', ...schoolClasses];
 
   const filtered = students.filter((s) => {
     if (classFilter !== 'All' && s.className !== classFilter) return false;
@@ -1007,10 +1012,16 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 <label className="block mb-1 font-medium">Class</label>
                 <input
                   required
+                  list="student-class-suggestions"
                   value={form.className}
                   onChange={(e) => setForm({ ...form, className: e.target.value })}
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
                 />
+                <datalist id="student-class-suggestions">
+                  {schoolClasses.map((cls) => (
+                    <option key={cls} value={cls} />
+                  ))}
+                </datalist>
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>

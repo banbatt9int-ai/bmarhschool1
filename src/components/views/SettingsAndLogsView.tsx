@@ -18,14 +18,20 @@ import {
   Calendar,
   Plus,
   Shield,
+  BookOpen,
+  Edit3,
+  UserPlus,
+  Check,
 } from 'lucide-react';
 import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
   activeFirebaseConfig,
   auth,
+  createSecondaryFirebaseUser,
   db,
   handleFirestoreError,
   isCustomFirebaseConfig,
+  normalizePortalIdentifierToEmail,
   OperationType,
   testFirebaseConfigConnection,
   type FirebaseRuntimeConfig,
@@ -47,7 +53,11 @@ import {
   normalizeWhatsappDigits,
 } from '../../lib/phone';
 import {
+  DEFAULT_SCHOOL_CLASSES,
   DEFAULT_WHATSAPP_TEMPLATES,
+  getConfiguredSubjectsEntry,
+  getSchoolClassOptions,
+  STANDARD_SCHOOL_SUBJECTS,
   WHATSAPP_TEMPLATE_META,
 } from '../../lib/whatsappTemplates';
 import {
@@ -61,6 +71,7 @@ import {
   type TeacherPrivateRecord,
   type UserAccount,
   type UserRole,
+  type WhatsAppTemplates,
 } from '../../types/school';
 
 interface PortalCredentialSummary {
@@ -139,10 +150,27 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       ...DEFAULT_WHATSAPP_TEMPLATES,
       ...(settings.whatsappTemplates || {}),
     },
+    whatsappTemplatesDisabled: settings.whatsappTemplatesDisabled || {},
+    classSubjects: settings.classSubjects || {},
   });
   const [newHolidayDate, setNewHolidayDate] = useState<string>(() =>
     new Date().toISOString().slice(0, 10)
   );
+  const [selectedSubjectClass, setSelectedSubjectClass] = useState<string>('Class 9');
+  const [newClassName, setNewClassName] = useState('');
+  const [newSubjectName, setNewSubjectName] = useState('');
+  const [editingSubjectIdx, setEditingSubjectIdx] = useState<number | null>(null);
+  const [editingSubjectVal, setEditingSubjectVal] = useState('');
+
+  const [fbNewIdentifier, setFbNewIdentifier] = useState('');
+  const [fbNewPassword, setFbNewPassword] = useState('');
+  const [fbShowPassword, setFbShowPassword] = useState(false);
+  const [fbNewName, setFbNewName] = useState('');
+  const [fbNewRole, setFbNewRole] = useState<UserRole>('teacher');
+  const [fbNewLink, setFbNewLink] = useState('none');
+  const [fbCreatingUser, setFbCreatingUser] = useState(false);
+  const [fbUserFeedback, setFbUserFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{
     ok: boolean;
@@ -187,6 +215,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         ...DEFAULT_WHATSAPP_TEMPLATES,
         ...(settings.whatsappTemplates || {}),
       },
+      whatsappTemplatesDisabled: settings.whatsappTemplatesDisabled || {},
+      classSubjects: settings.classSubjects || {},
       rolePermissions: settings.rolePermissions || {},
       userPermissionOverrides: settings.userPermissionOverrides || {},
     });
@@ -329,6 +359,25 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         noticeAlertBn: (form.whatsappTemplates?.noticeAlertBn ?? DEFAULT_WHATSAPP_TEMPLATES.noticeAlertBn).trim().slice(0, 600),
         directMessageBn: (form.whatsappTemplates?.directMessageBn ?? DEFAULT_WHATSAPP_TEMPLATES.directMessageBn).trim().slice(0, 600),
       },
+      whatsappTemplatesDisabled: WHATSAPP_TEMPLATE_META.reduce<
+        Partial<Record<keyof WhatsAppTemplates, boolean>>
+      >((acc, meta) => {
+        if (form.whatsappTemplatesDisabled?.[meta.key]) {
+          acc[meta.key] = true;
+        }
+        return acc;
+      }, {}),
+      classSubjects: Object.entries(form.classSubjects || {})
+        .slice(0, 50)
+        .reduce<Record<string, string[]>>((acc, [clsKey, list]) => {
+          const cleanCls = clsKey.trim().slice(0, 40);
+          if (!cleanCls || !Array.isArray(list)) return acc;
+          const cleanSubjects = Array.from(
+            new Set(list.map((s) => String(s || '').trim().slice(0, 100)).filter(Boolean))
+          ).slice(0, 60);
+          acc[cleanCls] = cleanSubjects;
+          return acc;
+        }, {}),
     };
     if (canManageSystem) {
       base.rolePermissions = overridePermissions?.rolePermissions ?? form.rolePermissions ?? {};
@@ -960,6 +1009,148 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       handleFirestoreError(err, OperationType.DELETE, `users/${targetUser.uid}`);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleCreateFirebaseUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin || portalToken || !auth.currentUser) return;
+
+    const cleanId = fbNewIdentifier.trim();
+    const cleanName = fbNewName.trim().slice(0, 160);
+    if (!cleanId || fbNewPassword.length < 6) {
+      setFbUserFeedback({
+        ok: false,
+        text:
+          lang === 'bn'
+            ? 'সঠিক User ID/Email এবং কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।'
+            : 'Enter a valid User ID/Email and a password of at least 6 characters.',
+      });
+      return;
+    }
+
+    if (fbNewRole === 'super_admin' && !isSuperAdmin) {
+      setFbUserFeedback({
+        ok: false,
+        text:
+          lang === 'bn'
+            ? 'শুধুমাত্র Super Admin নতুন Super Admin তৈরি করতে পারেন।'
+            : 'Only Super Admin can create a super_admin user.',
+      });
+      return;
+    }
+
+    setFbCreatingUser(true);
+    setFbUserFeedback(null);
+    try {
+      const displayName = cleanName || cleanId.split('@')[0] || 'School User';
+      const created = await createSecondaryFirebaseUser(cleanId, fbNewPassword, displayName);
+
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+
+      let linkedStudentId = '';
+      let linkedTeacherId = '';
+      if (fbNewLink.startsWith('stu:')) {
+        linkedStudentId = fbNewLink.slice(4);
+        const stu = students.find((s) => s.id === linkedStudentId);
+        if (stu) {
+          if (fbNewRole === 'parent') {
+            batch.update(doc(db, 'students', stu.id), { parentUid: created.uid, updatedAt: now });
+          } else {
+            batch.update(doc(db, 'students', stu.id), { ownerUid: created.uid, updatedAt: now });
+            qrTokens
+              .filter((q) => q.studentId === stu.id && q.active)
+              .forEach((q) => {
+                batch.update(doc(db, 'qr_tokens', q.id), { ownerUid: created.uid, updatedAt: now });
+              });
+          }
+        }
+      } else if (fbNewLink.startsWith('tch:')) {
+        linkedTeacherId = fbNewLink.slice(4);
+        const tch = teachers.find((item) => item.id === linkedTeacherId);
+        if (tch) {
+          batch.update(doc(db, 'teachers', tch.id), { ownerUid: created.uid, updatedAt: now });
+          qrTokens
+            .filter((q) => q.studentId === tch.id && q.active)
+            .forEach((q) => {
+              batch.update(doc(db, 'qr_tokens', q.id), { ownerUid: created.uid, updatedAt: now });
+            });
+        }
+      }
+
+      batch.set(doc(db, 'users', created.uid), {
+        uid: created.uid,
+        userId: (created.userId || cleanId).slice(0, 80),
+        displayName,
+        email: created.email.slice(0, 200),
+        role: fbNewRole,
+        linkedStudentId,
+        linkedTeacherId,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      if (fbNewRole === 'school_admin' || fbNewRole === 'super_admin') {
+        batch.set(doc(db, 'admins', created.uid), {
+          uid: created.uid,
+          email: created.email.slice(0, 200),
+          createdAt: now,
+        });
+      }
+
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'CREATE_FIREBASE_USER',
+        module: 'users',
+        targetId: created.uid,
+        summary: `Created Firebase user ${created.email} (${fbNewRole})`.slice(0, 500),
+        actorUid: user.uid,
+        actorEmail: user.email,
+        actorRole: user.role,
+        createdAt: now,
+      });
+
+      await batch.commit();
+      setFbNewIdentifier('');
+      setFbNewPassword('');
+      setFbNewName('');
+      setFbNewRole('teacher');
+      setFbNewLink('none');
+      setFbShowPassword(false);
+      setFbUserFeedback({
+        ok: true,
+        text:
+          lang === 'bn'
+            ? `নতুন Firebase ব্যবহারকারী "${displayName}" (${created.email}) সফলভাবে যোগ হয়েছে।`
+            : `Firebase user "${displayName}" (${created.email}) created successfully.`,
+      });
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      let msg = err instanceof Error ? err.message : 'Failed to create Firebase user.';
+      if (code === 'auth/email-already-in-use') {
+        msg =
+          lang === 'bn'
+            ? 'এই User ID বা Email দিয়ে ইতিমধ্যে Firebase User তৈরি করা আছে।'
+            : 'A Firebase user with this Email/User ID already exists.';
+      } else if (code === 'auth/weak-password') {
+        msg =
+          lang === 'bn'
+            ? 'পাসওয়ার্ড দুর্বল; কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।'
+            : 'Password is too weak (minimum 6 characters required).';
+      } else if (code === 'auth/invalid-email') {
+        msg =
+          lang === 'bn'
+            ? 'User ID বা Email ফরম্যাট সঠিক নয়।'
+            : 'Invalid Email/User ID format.';
+      } else if (code === 'auth/operation-not-allowed') {
+        msg =
+          lang === 'bn'
+            ? 'Firebase Console-এ Email/Password Sign-in চালু নেই।'
+            : 'Email/Password sign-in is not enabled in Firebase Authentication.';
+      }
+      setFbUserFeedback({ ok: false, text: msg });
+    } finally {
+      setFbCreatingUser(false);
     }
   };
 
@@ -1618,7 +1809,282 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           </div>
 
-          {/* সকল প্রকার WhatsApp মেসেজ নমুনা (Editable WhatsApp Message Templates) */}
+          {/* শ্রেণিভিত্তিক বিষয় ব্যবস্থাপনা (Class-Wise Subjects CRUD) */}
+          {(() => {
+            const classTabs = getSchoolClassOptions(form, students, [selectedSubjectClass]);
+            const activeClassKey = classTabs.includes(selectedSubjectClass)
+              ? selectedSubjectClass
+              : classTabs[0] || DEFAULT_SCHOOL_CLASSES[0];
+            const configuredList = getConfiguredSubjectsEntry(form, activeClassKey);
+            const isCustomized = configuredList !== null;
+            const displayedSubjects = isCustomized ? configuredList : STANDARD_SCHOOL_SUBJECTS;
+
+            const setSubjectsForActiveClass = (nextList: string[]) => {
+              const uniqueClean = Array.from(
+                new Set(nextList.map((s) => s.trim()).filter(Boolean))
+              );
+              setForm((prev) => ({
+                ...prev,
+                classSubjects: {
+                  ...(prev.classSubjects || {}),
+                  [activeClassKey]: uniqueClean,
+                },
+              }));
+            };
+
+            return (
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                        {lang === 'bn'
+                          ? 'শ্রেণিভিত্তিক বিষয় ব্যবস্থাপনা (Class-Wise Subjects)'
+                          : 'Class-Wise Subjects Management'}
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {lang === 'bn'
+                          ? 'প্রতিটি শ্রেণির জন্য বিষয় যোগ, সম্পাদনা (Edit) ও মুছুন। এখানে সংরক্ষিত বিষয়গুলো দৈনিক মূল্যায়ন, পরীক্ষা ও প্রোফাইলের ড্রপডাউনে দেখাবে।'
+                          : 'Add, edit, or delete subjects per class. Changes sync across Daily Evaluation, Exams, and Portal subject dropdowns.'}
+                      </p>
+                    </div>
+                  </div>
+                  {isCustomized && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForm((prev) => {
+                          const next = { ...(prev.classSubjects || {}) };
+                          delete next[activeClassKey];
+                          return { ...prev, classSubjects: next };
+                        });
+                        setEditingSubjectIdx(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>{lang === 'bn' ? 'ডিফল্ট বিষয় তালিকা' : 'Reset to Default List'}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {classTabs.map((cls) => {
+                    const active = cls === activeClassKey;
+                    const customCount = getConfiguredSubjectsEntry(form, cls)?.length;
+                    return (
+                      <button
+                        key={cls}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSubjectClass(cls);
+                          setEditingSubjectIdx(null);
+                          setEditingSubjectVal('');
+                        }}
+                        className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                          active
+                            ? 'bg-emerald-900 text-white border-emerald-900'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {cls}
+                        {customCount !== undefined && (
+                          <span className={`ml-1.5 text-[10px] font-mono ${active ? 'text-emerald-200' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                            ({customCount})
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+
+                  <div className="flex items-center gap-1.5 ml-auto">
+                    <input
+                      value={newClassName}
+                      onChange={(e) => setNewClassName(e.target.value)}
+                      placeholder={lang === 'bn' ? 'নতুন শ্রেণি (যেমন: Class 5)' : 'New class name...'}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-40"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanCls = newClassName.trim().slice(0, 40);
+                        if (!cleanCls) return;
+                        setForm((prev) => ({
+                          ...prev,
+                          classSubjects: {
+                            ...(prev.classSubjects || {}),
+                            [cleanCls]: getConfiguredSubjectsEntry(prev, cleanCls) ?? [...STANDARD_SCHOOL_SUBJECTS],
+                          },
+                        }));
+                        setSelectedSubjectClass(cleanCls);
+                        setNewClassName('');
+                        setEditingSubjectIdx(null);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-900 text-white text-xs font-medium hover:opacity-90"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{lang === 'bn' ? 'শ্রেণি যোগ' : 'Add Class'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <input
+                    value={newSubjectName}
+                    onChange={(e) => setNewSubjectName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const cleanSub = newSubjectName.trim().slice(0, 100);
+                        if (!cleanSub) return;
+                        setSubjectsForActiveClass([...displayedSubjects, cleanSub]);
+                        setNewSubjectName('');
+                      }
+                    }}
+                    placeholder={
+                      lang === 'bn'
+                        ? `${activeClassKey}-এ নতুন বিষয় যোগ করুন...`
+                        : `Add new subject to ${activeClassKey}...`
+                    }
+                    className="flex-1 min-w-[200px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleanSub = newSubjectName.trim().slice(0, 100);
+                      if (!cleanSub) return;
+                      setSubjectsForActiveClass([...displayedSubjects, cleanSub]);
+                      setNewSubjectName('');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'বিষয় যোগ করুন' : 'Add Subject'}</span>
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>
+                      {lang === 'bn'
+                        ? `${activeClassKey}: মোট ${displayedSubjects.length}টি বিষয় ${isCustomized ? '(কাস্টমাইজড)' : '(স্ট্যান্ডার্ড ডিফল্ট)'}`
+                        : `${activeClassKey}: ${displayedSubjects.length} subjects ${isCustomized ? '(Customized)' : '(Standard Default)'}`}
+                    </span>
+                    <span>
+                      {lang === 'bn' ? 'পরিবর্তন স্থায়ী করতে নিচে সেটিংস সংরক্ষণ করুন।' : 'Click Save Settings below to persist.'}
+                    </span>
+                  </div>
+
+                  {displayedSubjects.length === 0 ? (
+                    <p className="p-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-center text-slate-400">
+                      {lang === 'bn'
+                        ? 'এই শ্রেণিতে কোনো বিষয় নেই। উপরে থেকে নতুন বিষয় যোগ করুন অথবা ডিফল্ট ফিরিয়ে আনুন।'
+                        : 'No subjects configured for this class. Add a subject above or reset to default.'}
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {displayedSubjects.map((subj, idx) => (
+                        <div
+                          key={`${activeClassKey}-${idx}-${subj}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
+                        >
+                          {editingSubjectIdx === idx ? (
+                            <div className="flex items-center gap-1.5 w-full">
+                              <input
+                                autoFocus
+                                value={editingSubjectVal}
+                                onChange={(e) => setEditingSubjectVal(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    const updated = editingSubjectVal.trim().slice(0, 100);
+                                    if (updated) {
+                                      const next = [...displayedSubjects];
+                                      next[idx] = updated;
+                                      setSubjectsForActiveClass(next);
+                                    }
+                                    setEditingSubjectIdx(null);
+                                    setEditingSubjectVal('');
+                                  } else if (e.key === 'Escape') {
+                                    setEditingSubjectIdx(null);
+                                    setEditingSubjectVal('');
+                                  }
+                                }}
+                                className="flex-1 min-w-0 px-2 py-1 rounded border border-emerald-500 bg-transparent text-xs"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const updated = editingSubjectVal.trim().slice(0, 100);
+                                  if (updated) {
+                                    const next = [...displayedSubjects];
+                                    next[idx] = updated;
+                                    setSubjectsForActiveClass(next);
+                                  }
+                                  setEditingSubjectIdx(null);
+                                  setEditingSubjectVal('');
+                                }}
+                                aria-label="Save subject"
+                                className="p-1 text-emerald-700 hover:text-emerald-900"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingSubjectIdx(null);
+                                  setEditingSubjectVal('');
+                                }}
+                                aria-label="Cancel edit"
+                                className="p-1 text-slate-400 hover:text-slate-600"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                                {subj}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingSubjectIdx(idx);
+                                    setEditingSubjectVal(subj);
+                                  }}
+                                  aria-label={`Edit ${subj}`}
+                                  title={lang === 'bn' ? 'সম্পাদনা' : 'Edit'}
+                                  className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-emerald-700"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = displayedSubjects.filter((_, i) => i !== idx);
+                                    setSubjectsForActiveClass(next);
+                                  }}
+                                  aria-label={`Delete ${subj}`}
+                                  title={lang === 'bn' ? 'মুছুন' : 'Delete'}
+                                  className="p-1 rounded hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-500 hover:text-rose-700"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* সকল প্রকার WhatsApp মেসেজ নমুনা (Editable WhatsApp Message Templates + On/Off Controls) */}
           <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -1631,55 +2097,133 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'প্রয়োজন অনুযায়ী প্রতিটি WhatsApp মেসেজের নমুনা সংশোধন করুন। প্লেসহোল্ডার ({name}, {date} ইত্যাদি) অপরিবর্তিত রাখলে স্বয়ংক্রিয় তথ্য বসবে।'
-                      : 'Customize every WhatsApp alert template below. Keep placeholders like {name}, {date} to auto-fill live data.'}
+                      ? 'প্রতিটি WhatsApp মেসেজের নমুনা সংশোধন করুন এবং চাইলে যেকোনো বা সকল মেসেজ ব্যবস্থা চালু (ON) বা বন্ধ (OFF) করে রাখুন।'
+                      : 'Customize each WhatsApp template and turn individual alerts or all messaging ON or OFF below.'}
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setForm((prev) => ({
-                    ...prev,
-                    whatsappTemplates: { ...DEFAULT_WHATSAPP_TEMPLATES },
-                  }))
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>{lang === 'bn' ? 'সব ডিফল্ট ফিরিয়ে আনুন' : 'Reset All Defaults'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {(() => {
+                  const allDisabled = WHATSAPP_TEMPLATE_META.every(
+                    (m) => Boolean(form.whatsappTemplatesDisabled?.[m.key])
+                  );
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextDisabled: Partial<Record<keyof WhatsAppTemplates, boolean>> = {};
+                        if (!allDisabled) {
+                          WHATSAPP_TEMPLATE_META.forEach((m) => {
+                            nextDisabled[m.key] = true;
+                          });
+                        }
+                        setForm((prev) => ({
+                          ...prev,
+                          whatsappEnabled: allDisabled ? true : prev.whatsappEnabled,
+                          whatsappTemplatesDisabled: nextDisabled,
+                        }));
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                        allDisabled
+                          ? 'bg-emerald-900 text-white border-emerald-900 hover:bg-emerald-800'
+                          : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-950'
+                      }`}
+                    >
+                      <span>
+                        {allDisabled
+                          ? lang === 'bn'
+                            ? 'সব মেসেজ চালু করুন (Turn All ON)'
+                            : 'Enable All Templates'
+                          : lang === 'bn'
+                            ? 'সব মেসেজ বন্ধ করুন (Turn All OFF)'
+                            : 'Pause All Templates'}
+                      </span>
+                    </button>
+                  );
+                })()}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setForm((prev) => ({
+                      ...prev,
+                      whatsappTemplates: { ...DEFAULT_WHATSAPP_TEMPLATES },
+                    }))
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{lang === 'bn' ? 'সব ডিফল্ট ফিরিয়ে আনুন' : 'Reset All Defaults'}</span>
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {WHATSAPP_TEMPLATE_META.map((meta) => {
                 const currentVal =
                   form.whatsappTemplates?.[meta.key] ?? DEFAULT_WHATSAPP_TEMPLATES[meta.key];
+                const isDisabled = Boolean(form.whatsappTemplatesDisabled?.[meta.key]);
                 return (
                   <div
                     key={meta.key}
-                    className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2"
+                    className={`p-3 rounded-lg border space-y-2 transition-colors ${
+                      isDisabled
+                        ? 'border-rose-200 dark:border-rose-900/60 bg-slate-100/70 dark:bg-slate-900/40 opacity-80'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <label className="font-semibold text-slate-800 dark:text-slate-200">
                         {lang === 'bn' ? meta.labelBn : meta.labelEn}
                       </label>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setForm((prev) => ({
-                            ...prev,
-                            whatsappTemplates: {
-                              ...(prev.whatsappTemplates || {}),
-                              [meta.key]: DEFAULT_WHATSAPP_TEMPLATES[meta.key],
-                            },
-                          }))
-                        }
-                        className="text-[11px] text-slate-500 hover:text-emerald-700 dark:hover:text-emerald-400"
-                      >
-                        {lang === 'bn' ? 'ডিফল্ট' : 'Reset'}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((prev) => {
+                              const nextDisabled = { ...(prev.whatsappTemplatesDisabled || {}) };
+                              if (isDisabled) delete nextDisabled[meta.key];
+                              else nextDisabled[meta.key] = true;
+                              return { ...prev, whatsappTemplatesDisabled: nextDisabled };
+                            })
+                          }
+                          className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold transition-colors ${
+                            isDisabled
+                              ? 'bg-rose-600 text-white border-rose-600 hover:bg-rose-700'
+                              : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100'
+                          }`}
+                        >
+                          {isDisabled
+                            ? lang === 'bn'
+                              ? 'বন্ধ (OFF)'
+                              : 'Paused (OFF)'
+                            : lang === 'bn'
+                              ? 'চালু (ON)'
+                              : 'Active (ON)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((prev) => ({
+                              ...prev,
+                              whatsappTemplates: {
+                                ...(prev.whatsappTemplates || {}),
+                                [meta.key]: DEFAULT_WHATSAPP_TEMPLATES[meta.key],
+                              },
+                            }))
+                          }
+                          className="text-[11px] text-slate-500 hover:text-emerald-700 dark:hover:text-emerald-400"
+                        >
+                          {lang === 'bn' ? 'ডিফল্ট' : 'Reset'}
+                        </button>
+                      </div>
                     </div>
+                    {isDisabled && (
+                      <p className="text-[11px] font-medium text-rose-700 dark:text-rose-400">
+                        {lang === 'bn'
+                          ? 'এই মেসেজ ব্যবস্থাটি বর্তমানে বন্ধ রাখা হয়েছে — স্বয়ংক্রিয়ভাবে কোনো WhatsApp বার্তা যাবে না।'
+                          : 'This template alert is currently paused and will not dispatch WhatsApp messages.'}
+                      </p>
+                    )}
                     <textarea
                       rows={2}
                       maxLength={600}
@@ -2410,19 +2954,185 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           )}
 
-          {/* Portal Credential Users (No Firebase Auth Required) */}
+          {/* Portal User ID & Direct Firebase User Provisioning */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-slate-600 dark:text-slate-400">
-              <div className="flex items-center gap-2">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-200">
+              <div className="flex items-center gap-2 font-semibold">
                 <KeyRound className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
                 <span>
                   {lang === 'bn'
-                    ? 'পোর্টাল User ID ব্যবহারকারী (Firebase User ছাড়াই সরাসরি লগইনযোগ্য)'
-                    : 'Portal User ID Accounts (Login directly without Firebase Auth user)'}
+                    ? 'পোর্টাল User ID ব্যবহারকারী (Firebase User যোগ করোন)'
+                    : 'Portal User ID Accounts (Add Firebase User)'}
                 </span>
               </div>
-              {portalCredsLoading && <span className="text-[11px]">Loading...</span>}
+              {portalCredsLoading && <span className="text-[11px] text-slate-400">Loading...</span>}
             </div>
+
+            {isAdmin && (
+              <div className="p-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3">
+                <div className="flex items-center gap-2 text-slate-800 dark:text-slate-200 font-semibold">
+                  <UserPlus className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                  <span>
+                    {lang === 'bn'
+                      ? 'সরাসরি নতুন Firebase User যোগ করুন (User ID / Email ও Password)'
+                      : 'Add New Firebase User Directly (User ID / Email & Password)'}
+                  </span>
+                </div>
+
+                {portalToken ? (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {lang === 'bn'
+                      ? 'Firebase User সরাসরি যোগ করতে Admin Email অ্যাকাউন্ট দিয়ে লগইন করুন।'
+                      : 'Sign in with an Admin Firebase Email session to provision new Firebase Auth users.'}
+                  </p>
+                ) : (
+                  <form onSubmit={handleCreateFirebaseUser} className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-600 dark:text-slate-400">
+                          {lang === 'bn' ? 'User ID / Email' : 'User ID / Email'}
+                        </label>
+                        <input
+                          required
+                          value={fbNewIdentifier}
+                          onChange={(e) => setFbNewIdentifier(e.target.value)}
+                          placeholder="TCH-105 / name@school.edu"
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                        />
+                        {fbNewIdentifier.trim() && !fbNewIdentifier.includes('@') && (
+                          <p className="mt-1 text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                            Firebase Login: {normalizePortalIdentifierToEmail(fbNewIdentifier).email}
+                          </p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-600 dark:text-slate-400">
+                          {lang === 'bn' ? 'Password (কমপক্ষে ৬ অক্ষর)' : 'Password (min 6 chars)'}
+                        </label>
+                        <div className="relative">
+                          <input
+                            required
+                            minLength={6}
+                            type={fbShowPassword ? 'text' : 'password'}
+                            value={fbNewPassword}
+                            onChange={(e) => setFbNewPassword(e.target.value)}
+                            placeholder="••••••"
+                            className="w-full px-3 py-2 pr-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setFbShowPassword((v) => !v)}
+                            aria-label={fbShowPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                          >
+                            {fbShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-600 dark:text-slate-400">
+                          {lang === 'bn' ? 'নাম (Display Name)' : 'Display Name'}
+                        </label>
+                        <input
+                          required
+                          value={fbNewName}
+                          onChange={(e) => setFbNewName(e.target.value)}
+                          placeholder={lang === 'bn' ? 'পূর্ণ নাম' : 'Full name'}
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-600 dark:text-slate-400">
+                          {lang === 'bn' ? 'ভূমিকা (Role)' : 'Role'}
+                        </label>
+                        <select
+                          value={fbNewRole}
+                          onChange={(e) => setFbNewRole(e.target.value as UserRole)}
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        >
+                          <option value="teacher">{getCategoryLabel('teacher', lang)}</option>
+                          <option value="accountant">{getCategoryLabel('accountant', lang)}</option>
+                          <option value="receptionist">{getCategoryLabel('receptionist', lang)}</option>
+                          <option value="head_teacher">{getCategoryLabel('head_teacher', lang)}</option>
+                          <option value="school_admin">{getCategoryLabel('school_admin', lang)}</option>
+                          {isSuperAdmin && (
+                            <option value="super_admin">{getCategoryLabel('super_admin', lang)}</option>
+                          )}
+                          <option value="student">{getCategoryLabel('student', lang)}</option>
+                          <option value="parent">{getCategoryLabel('parent', lang)}</option>
+                          <option value="scanner">{getCategoryLabel('scanner', lang)}</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-600 dark:text-slate-400">
+                          {lang === 'bn' ? 'প্রোফাইল কানেক্ট (ঐচ্ছিক)' : 'Link Profile (Optional)'}
+                        </label>
+                        <select
+                          value={fbNewLink}
+                          onChange={(e) => setFbNewLink(e.target.value)}
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        >
+                          <option value="none">{lang === 'bn' ? 'সংযুক্ত নয়' : 'Not linked'}</option>
+                          <optgroup label={lang === 'bn' ? 'শিক্ষক ও কর্মচারী' : 'Teachers & Staff'}>
+                            {teachers.map((tch) => (
+                              <option key={tch.id} value={`tch:${tch.id}`}>
+                                {tch.teacherCode} · {lang === 'bn' ? tch.nameBn : tch.nameEn}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label={lang === 'bn' ? 'শিক্ষার্থী' : 'Students'}>
+                            {students.map((stu) => (
+                              <option key={stu.id} value={`stu:${stu.id}`}>
+                                {stu.studentCode} · {lang === 'bn' ? stu.nameBn : stu.nameEn}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      {fbUserFeedback ? (
+                        <span
+                          className={`text-[11px] font-medium ${
+                            fbUserFeedback.ok
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {fbUserFeedback.text}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-500">
+                          {lang === 'bn'
+                            ? 'এখান থেকে যোগকৃত User ID/Email ও পাসওয়ার্ড দিয়ে সরাসরি Firebase User হিসেবে লগইন করা যাবে।'
+                            : 'Users added here are created in Firebase Auth and can log in immediately with their Email/User ID and password.'}
+                        </span>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={fbCreatingUser}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        <span>
+                          {fbCreatingUser
+                            ? '...'
+                            : lang === 'bn'
+                              ? 'Firebase User যোগ করুন'
+                              : 'Create Firebase User'}
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
             <table className="w-full min-w-[680px] text-left">
               <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                 <tr>

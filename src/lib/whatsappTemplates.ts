@@ -112,6 +112,95 @@ export const WHATSAPP_TEMPLATE_META: WhatsAppTemplateMeta[] = [
   },
 ];
 
+export const DEFAULT_SCHOOL_CLASSES: string[] = [
+  'Class 6',
+  'Class 7',
+  'Class 8',
+  'Class 9',
+  'Class 10',
+];
+
+export function isWhatsappTemplateEnabled(
+  key: keyof WhatsAppTemplates,
+  settings: SchoolSettings | undefined
+): boolean {
+  if (!settings?.whatsappEnabled) return false;
+  return !settings.whatsappTemplatesDisabled?.[key];
+}
+
+export function getSchoolClassOptions(
+  settings?: SchoolSettings,
+  students?: { className?: string }[],
+  extras?: (string | undefined)[]
+): string[] {
+  const set = new Set<string>(DEFAULT_SCHOOL_CLASSES);
+  if (settings?.classSubjects) {
+    Object.keys(settings.classSubjects).forEach((cls) => {
+      const clean = cls.trim();
+      if (clean) set.add(clean);
+    });
+  }
+  students?.forEach((s) => {
+    const clean = (s.className || '').trim();
+    if (clean) set.add(clean);
+  });
+  extras?.forEach((ex) => {
+    const clean = (ex || '').trim();
+    if (clean) set.add(clean);
+  });
+  return Array.from(set);
+}
+
+export function getConfiguredSubjectsEntry(
+  settings: SchoolSettings | undefined,
+  className: string
+): string[] | null {
+  if (!settings?.classSubjects || !className.trim()) return null;
+  const target = className.trim();
+  if (Array.isArray(settings.classSubjects[target])) {
+    return settings.classSubjects[target].map((s) => s.trim()).filter(Boolean);
+  }
+  const lower = target.toLowerCase();
+  for (const [k, list] of Object.entries(settings.classSubjects)) {
+    if (k.trim().toLowerCase() === lower && Array.isArray(list)) {
+      return list.map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  return null;
+}
+
+export function getSubjectsForClass(
+  settings: SchoolSettings | undefined,
+  className: string,
+  fallbackExtras?: (string | undefined)[]
+): string[] {
+  const configured = getConfiguredSubjectsEntry(settings, className);
+  if (configured && configured.length > 0) {
+    return Array.from(new Set(configured));
+  }
+  const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
+  fallbackExtras?.forEach((ex) => {
+    const clean = (ex || '').trim();
+    if (clean) set.add(clean);
+  });
+  return Array.from(set);
+}
+
+export function getAllConfiguredSubjects(settings: SchoolSettings | undefined): string[] {
+  const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
+  if (settings?.classSubjects) {
+    Object.values(settings.classSubjects).forEach((list) => {
+      if (Array.isArray(list)) {
+        list.forEach((s) => {
+          const clean = s.trim();
+          if (clean) set.add(clean);
+        });
+      }
+    });
+  }
+  return Array.from(set);
+}
+
 export function formatWhatsappTemplate(
   key: keyof WhatsAppTemplates,
   settings: SchoolSettings | undefined,

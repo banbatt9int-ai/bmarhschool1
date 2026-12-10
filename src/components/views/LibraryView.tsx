@@ -18,6 +18,7 @@ import {
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import { getSchoolClassOptions } from '../../lib/whatsappTemplates';
 import { uploadPdfToCloudinary } from '../../lib/cloudinary';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
@@ -779,7 +780,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     onChange={(e) => setForm({ ...form, targetClass: e.target.value })}
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                   >
-                    {['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'].map((cls) => (
+                    {getSchoolClassOptions(settings, myStudents, [form.targetClass]).map((cls) => (
                       <option key={cls} value={cls}>
                         {cls}
                       </option>

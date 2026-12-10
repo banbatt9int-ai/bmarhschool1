@@ -65,6 +65,8 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
     directMessageBn:
       '[{subject}] {body} — {sender}',
   },
+  whatsappTemplatesDisabled: {},
+  classSubjects: {},
 };
 
 export const DEFAULT_DEMO_BANNERS: HomeBanner[] = [

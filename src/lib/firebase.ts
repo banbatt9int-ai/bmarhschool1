@@ -1,5 +1,14 @@
 import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  inMemoryPersistence,
+  initializeAuth,
+  signOut,
+  updateProfile,
+  type Auth,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import defaultFirebaseConfig from '../../firebase-applet-config.json';
 
@@ -57,6 +66,61 @@ export async function initFirebaseRuntime(): Promise<void> {
 
   initWithConfig(defaultFirebaseConfig, false);
   void testConnection();
+}
+
+export function normalizePortalIdentifierToEmail(rawIdentifier: string): {
+  email: string;
+  userId: string;
+} {
+  const trimmed = rawIdentifier.trim();
+  if (trimmed.includes('@')) {
+    const email = trimmed.toLowerCase();
+    return { email, userId: trimmed };
+  }
+  const cleanLocal = trimmed.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  return {
+    email: cleanLocal ? `${cleanLocal}@provati.school` : '',
+    userId: trimmed,
+  };
+}
+
+export async function createSecondaryFirebaseUser(
+  rawIdentifier: string,
+  password: string,
+  displayName?: string
+): Promise<{ uid: string; email: string; userId: string }> {
+  const { email, userId } = normalizePortalIdentifierToEmail(rawIdentifier);
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('Please enter a valid Email or User ID (e.g. teacher@school.com or TCH-105).');
+  }
+  if (!password || password.length < 6) {
+    throw new Error('Password must be at least 6 characters.');
+  }
+
+  const secName = `user_creator_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  let secApp: FirebaseApp | null = null;
+  let secAuth: Auth | null = null;
+  try {
+    secApp = initializeApp(activeFirebaseConfig, secName);
+    secAuth = initializeAuth(secApp, { persistence: inMemoryPersistence });
+    const cred = await createUserWithEmailAndPassword(secAuth, email, password);
+    const cleanName = (displayName || userId || email.split('@')[0]).trim().slice(0, 160);
+    if (cleanName) {
+      await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+    }
+    return {
+      uid: cred.user.uid,
+      email: cred.user.email || email,
+      userId,
+    };
+  } finally {
+    if (secAuth) {
+      await signOut(secAuth).catch(() => {});
+    }
+    if (secApp) {
+      await deleteApp(secApp).catch(() => {});
+    }
+  }
 }
 
 export async function testFirebaseConfigConnection(

@@ -17,6 +17,7 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 80 },
         "displayName": { "type": "string", "maxLength": 160 },
         "email": { "type": "string", "format": "email", "maxLength": 200 },
         "role": {
@@ -66,6 +67,8 @@
         "headTeacherPhone": { "type": "string", "maxLength": 40 },
         "staffAlertPhones": { "type": "string", "maxLength": 300 },
         "whatsappTemplates": { "type": "object" },
+        "whatsappTemplatesDisabled": { "type": "object" },
+        "classSubjects": { "type": "object" },
         "rolePermissions": { "type": "object" },
         "userPermissionOverrides": { "type": "object" },
         "updatedBy": { "type": "string", "maxLength": 128 },

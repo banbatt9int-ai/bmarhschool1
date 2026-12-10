@@ -23,6 +23,7 @@ import {
   auth,
   db,
   handleFirestoreError,
+  normalizePortalIdentifierToEmail,
   OperationType,
 } from './lib/firebase';
 import {
@@ -1117,9 +1118,10 @@ function SchoolAppContent() {
         setMode('workspace');
         return null;
       }
-      if (cleanId.includes('@')) {
+      const { email: normalizedFirebaseEmail } = normalizePortalIdentifierToEmail(cleanId);
+      if (normalizedFirebaseEmail) {
         try {
-          await signInWithEmailAndPassword(auth, cleanId, password);
+          await signInWithEmailAndPassword(auth, normalizedFirebaseEmail, password);
           setPortalSession(null);
           setMode('workspace');
           return null;
@@ -1128,7 +1130,8 @@ function SchoolAppContent() {
           if (
             code === 'auth/invalid-credential' ||
             code === 'auth/wrong-password' ||
-            code === 'auth/user-not-found'
+            code === 'auth/user-not-found' ||
+            code === 'auth/invalid-email'
           ) {
             return lang === 'bn'
               ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'

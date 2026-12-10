@@ -14,7 +14,13 @@ import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
-import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
+import {
+  formatWhatsappTemplate,
+  getConfiguredSubjectsEntry,
+  getSchoolClassOptions,
+  getSubjectsForClass,
+  isWhatsappTemplateEnabled,
+} from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
@@ -55,8 +61,6 @@ interface DraftRow {
   comment: string;
 }
 
-const DEFAULT_CLASSES = ['Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10'];
-
 function toSubjectKey(subject: string): string {
   const ascii = subject.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 20);
   let hash = 2166136261;
@@ -89,13 +93,10 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   onPortalEvalSuccess,
 }) => {
   const t = useT(lang);
-  const classOptions = useMemo(() => {
-    const set = new Set<string>(DEFAULT_CLASSES);
-    students.forEach((s) => {
-      if (s.className) set.add(s.className);
-    });
-    return Array.from(set);
-  }, [students]);
+  const classOptions = useMemo(
+    () => getSchoolClassOptions(settings, students, [initialClass]),
+    [settings, students, initialClass]
+  );
 
   const [selectedClass, setSelectedClass] = useState(initialClass || classOptions[0] || 'Class 9');
   const [selectedSection, setSelectedSection] = useState(initialSection || 'A');
@@ -118,23 +119,25 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   const [attError, setAttError] = useState<string | null>(null);
 
   const subjectOptions = useMemo(() => {
-    const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
-    teachers.forEach((tch) => {
-      if (tch.subject?.trim()) set.add(tch.subject.trim());
-    });
-    evaluations.forEach((ev) => {
-      if (ev.subject?.trim()) set.add(ev.subject.trim());
-    });
-    examMarks.forEach((m) => {
-      if (m.subject?.trim()) set.add(m.subject.trim());
-    });
-    attendance.forEach((a) => {
-      if (a.subject?.trim()) set.add(a.subject.trim());
-    });
-    if (initialSubject?.trim()) set.add(initialSubject.trim());
-    if (subject.trim()) set.add(subject.trim());
-    return Array.from(set);
-  }, [teachers, evaluations, examMarks, attendance, initialSubject, subject]);
+    const hasConfigured = (getConfiguredSubjectsEntry(settings, selectedClass)?.length ?? 0) > 0;
+    if (hasConfigured) {
+      return getSubjectsForClass(settings, selectedClass);
+    }
+    return getSubjectsForClass(settings, selectedClass, [
+      ...teachers.map((tch) => tch.subject),
+      ...evaluations.map((ev) => ev.subject),
+      ...examMarks.map((m) => m.subject),
+      ...attendance.map((a) => a.subject),
+      initialSubject,
+    ]);
+  }, [settings, selectedClass, teachers, evaluations, examMarks, attendance, initialSubject]);
+
+  useEffect(() => {
+    if (customSubjectMode || subjectOptions.length === 0) return;
+    if (!subjectOptions.includes(subject)) {
+      setSubject(subjectOptions[0]);
+    }
+  }, [subjectOptions, subject, customSubjectMode]);
 
   useEffect(() => {
     if (initialClass) setSelectedClass(initialClass);
@@ -170,6 +173,10 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     );
     if (secs.length > 0 && !secs.some((sec) => sec.toLowerCase() === selectedSection.toLowerCase())) {
       setSelectedSection(secs[0]);
+    }
+    const nextConfigured = getConfiguredSubjectsEntry(settings, nextClass);
+    if (!customSubjectMode && nextConfigured && nextConfigured.length > 0 && !nextConfigured.includes(subject)) {
+      setSubject(nextConfigured[0]);
     }
   };
 
@@ -364,7 +371,11 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
             studentCode: stu.studentCode,
             school: settings.nameBn,
           }),
-          sendWhatsapp: Boolean(attSendWhatsapp && settings.whatsappEnabled && stu.guardianOptIn),
+          sendWhatsapp: Boolean(
+            attSendWhatsapp &&
+              isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) &&
+              stu.guardianOptIn
+          ),
         }));
 
         const headAlerts = headAlertRows.map(({ stu }) => ({
@@ -385,7 +396,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
             subject: cleanSubject,
             school: settings.nameBn,
           }),
-          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+          sendWhatsapp: Boolean(isWhatsappTemplateEnabled('classAbsentHeadBn', settings) && htPhone),
         }));
 
         let resp = await fetch('/api/portal/teacher-attendance', {
@@ -512,12 +523,26 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           recipientPhone: phone,
           subject: `${cleanSubject} — অনুপস্থিতির বার্তা`.slice(0, 160),
           body: messageBn.slice(0, 1500),
-          sendWhatsapp: Boolean(attSendWhatsapp && settings.whatsappEnabled && phone),
-          whatsappStatus: attSendWhatsapp && settings.whatsappEnabled && phone ? 'Pending' : 'None',
+          sendWhatsapp: Boolean(
+            attSendWhatsapp &&
+              isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) &&
+              phone
+          ),
+          whatsappStatus:
+            attSendWhatsapp &&
+            isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) &&
+            phone
+              ? 'Pending'
+              : 'None',
           read: false,
           createdAt: now,
         });
-        if (attSendWhatsapp && settings.whatsappEnabled && stu.guardianOptIn && phone) {
+        if (
+          attSendWhatsapp &&
+          isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) &&
+          stu.guardianOptIn &&
+          phone
+        ) {
           const notifId = `notif_abs_${date}_${subjectSlug}_${stu.id}_${i}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
           batch.set(doc(db, 'notification_queue', notifId), {
             eventId: notifId,
@@ -539,6 +564,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         }
       });
 
+      const headAlertWaOn = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
       headAlertRows.forEach(({ stu }) => {
         const messageBn = formatWhatsappTemplate('classAbsentHeadBn', settings, {
           className: stu.className,
@@ -562,12 +588,29 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           recipientPhone: htPhone.slice(0, 40),
           subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
           body: messageBn.slice(0, 1500),
-          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
-          whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
+          sendWhatsapp: Boolean(headAlertWaOn && htPhone),
+          whatsappStatus: headAlertWaOn && htPhone ? 'Pending' : 'None',
           read: false,
           createdAt: now,
         });
-        if (settings.whatsappEnabled && htPhone) {
+        if (headAlertWaOn && htPhone) {
+          const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+          batch.set(doc(db, 'notification_queue', htNotifId), {
+            eventId: htNotifId,
+            recipientName: htRecipientName.slice(0, 160),
+            recipientPhone: htPhone.slice(0, 40),
+            studentId: stu.id,
+            channel: 'WhatsApp',
+            templateType: 'Absent',
+            messageBn: messageBn.slice(0, 1000),
+            messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn || stu.nameBn} absent in class.`.slice(0, 1000),
+            status: 'Pending',
+            ownerUid: (stu.ownerUid || '').slice(0, 128),
+            parentUid: (stu.parentUid || '').slice(0, 128),
+            createdBy: actorUid,
+            createdAt: now,
+            updatedAt: now,
+          });
           waDispatches.push({ phone: htPhone, message: messageBn });
         }
       });
@@ -720,7 +763,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           recipientPhone: htPhone,
           subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`,
           messageBn,
-          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+          sendWhatsapp: Boolean(isWhatsappTemplateEnabled('classAbsentHeadBn', settings) && htPhone),
         }));
         const resp = await fetch('/api/portal/teacher-eval', {
           method: 'POST',
@@ -873,7 +916,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         const metaBatch = writeBatch(db);
         let metaOps = 0;
 
-        if (sendImmediateAlert && settings.whatsappEnabled) {
+        if (sendImmediateAlert && isWhatsappTemplateEnabled('homeworkIncompleteBn', settings)) {
           for (const { stu, docId } of targetRows) {
             if (metaOps >= 350) break;
             const row = getRow(stu.id);
@@ -918,58 +961,58 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           }
         }
 
+        const headAlertWaEnabled = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
         for (let i = 0; i < headAbsentAlertsToSend.length; i += 1) {
           if (metaOps >= 380) break;
           const { stu, messageBn } = headAbsentAlertsToSend[i];
-          const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`
-            .replace(/[^a-zA-Z0-9_-]/g, '_')
-            .slice(0, 120);
-          const htNotifRef = doc(db, 'notification_queue', htNotifId);
-          const htNotifSnap = await getDoc(htNotifRef).catch(() => null);
-          if (!htNotifSnap || !htNotifSnap.exists()) {
-            metaBatch.set(htNotifRef, {
-              eventId: htNotifId,
-              recipientName: htRecipientName.trim().slice(0, 160) || 'Head Teacher',
-              recipientPhone: htPhone.slice(0, 40),
-              studentId: stu.id,
-              channel: 'WhatsApp',
-              templateType: 'Daily_Evaluation',
-              messageBn: messageBn.slice(0, 1000),
-              messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn || stu.nameBn} absent in class.`.slice(0, 1000),
-              status: 'Pending',
-              ownerUid: (stu.ownerUid || '').slice(0, 128),
-              parentUid: (stu.parentUid || '').slice(0, 128),
-              createdBy: actorUid,
-              createdAt: now,
-              updatedAt: now,
-            });
-            metaOps += 1;
-
-            const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
+          if (headAlertWaEnabled && htPhone) {
+            const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`
               .replace(/[^a-zA-Z0-9_-]/g, '_')
               .slice(0, 120);
-            metaBatch.set(doc(db, 'messages', htMsgId), {
-              senderUid: actorUid,
-              senderName: safeTeacherName,
-              senderRole: user.role,
-              recipientType: 'teacher',
-              recipientId: htRecipientId,
-              recipientUid: htRecipientUid,
-              recipientName: htRecipientName.trim().slice(0, 160) || 'Head Teacher',
-              recipientPhone: htPhone.slice(0, 40),
-              subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
-              body: messageBn.slice(0, 1500),
-              sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
-              whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
-              read: false,
-              createdAt: now,
-            });
-            metaOps += 1;
-
-            if (settings.whatsappEnabled && htPhone) {
+            const htNotifRef = doc(db, 'notification_queue', htNotifId);
+            const htNotifSnap = await getDoc(htNotifRef).catch(() => null);
+            if (!htNotifSnap || !htNotifSnap.exists()) {
+              metaBatch.set(htNotifRef, {
+                eventId: htNotifId,
+                recipientName: htRecipientName.trim().slice(0, 160) || 'Head Teacher',
+                recipientPhone: htPhone.slice(0, 40),
+                studentId: stu.id,
+                channel: 'WhatsApp',
+                templateType: 'Daily_Evaluation',
+                messageBn: messageBn.slice(0, 1000),
+                messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn || stu.nameBn} absent in class.`.slice(0, 1000),
+                status: 'Pending',
+                ownerUid: (stu.ownerUid || '').slice(0, 128),
+                parentUid: (stu.parentUid || '').slice(0, 128),
+                createdBy: actorUid,
+                createdAt: now,
+                updatedAt: now,
+              });
+              metaOps += 1;
               htPendingWaDispatches.push(messageBn);
             }
           }
+
+          const htMsgId = `msg_htabs_${Date.now()}_${i}_${stu.id}`
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .slice(0, 120);
+          metaBatch.set(doc(db, 'messages', htMsgId), {
+            senderUid: actorUid,
+            senderName: safeTeacherName,
+            senderRole: user.role,
+            recipientType: 'teacher',
+            recipientId: htRecipientId,
+            recipientUid: htRecipientUid,
+            recipientName: htRecipientName.trim().slice(0, 160) || 'Head Teacher',
+            recipientPhone: htPhone.slice(0, 40),
+            subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
+            body: messageBn.slice(0, 1500),
+            sendWhatsapp: Boolean(headAlertWaEnabled && htPhone),
+            whatsappStatus: headAlertWaEnabled && htPhone ? 'Pending' : 'None',
+            read: false,
+            createdAt: now,
+          });
+          metaOps += 1;
         }
 
         metaBatch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
@@ -988,10 +1031,12 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         console.warn('Secondary evaluation alert/log write skipped:', metaErr);
       }
 
-      if (settings.whatsappEnabled) {
+      const hwWaEnabled = isWhatsappTemplateEnabled('homeworkIncompleteBn', settings);
+      const htWaEnabled = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
+      if (hwWaEnabled || htWaEnabled) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
-          if (sendImmediateAlert) {
+          if (sendImmediateAlert && hwWaEnabled) {
             for (const stu of presentStudents) {
               const row = getRow(stu.id);
               const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone);
@@ -1021,18 +1066,20 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
               }
             }
           }
-          for (const htMsg of htPendingWaDispatches) {
-            void fetch('/api/whatsapp/dispatch', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
-              },
-              body: JSON.stringify({
-                to: htPhone,
-                message: htMsg,
-              }),
-            });
+          if (htWaEnabled) {
+            for (const htMsg of htPendingWaDispatches) {
+              void fetch('/api/whatsapp/dispatch', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({
+                  to: htPhone,
+                  message: htMsg,
+                }),
+              });
+            }
           }
         }
       }

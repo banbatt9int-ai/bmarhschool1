@@ -119,8 +119,9 @@ service cloud.firestore {
 
     function isValidUserAccount(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'linkedStudentId', 'linkedStudentIds', 'linkedTeacherId', 'photoUrl', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'userId', 'displayName', 'email', 'role', 'linkedStudentId', 'linkedStudentIds', 'linkedTeacherId', 'photoUrl', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
+        isValidOptStr(data, 'userId', 80) &&
         isValidReqStr(data, 'displayName', 1, 160) &&
         isValidReqStr(data, 'email', 3, 200) &&
         data.role in ['super_admin', 'school_admin', 'head_teacher', 'teacher', 'accountant', 'receptionist', 'student', 'parent', 'scanner'] &&
@@ -143,8 +144,8 @@ service cloud.firestore {
           'website', 'logoUrl', 'headTeacherNameBn', 'headTeacherNameEn', 'headTeacherPhotoUrl',
           'missionBn', 'missionEn', 'aboutBn', 'aboutEn', 'academicYear', 'lateEntryTime', 'earlyExitTime',
           'duplicateScanWindowSec', 'weeklyHolidays', 'holidayDates', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
-          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates',
-          'rolePermissions', 'userPermissionOverrides', 'updatedBy', 'updatedAt'
+          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates', 'whatsappTemplatesDisabled',
+          'classSubjects', 'rolePermissions', 'userPermissionOverrides', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
         isValidReqStr(data, 'nameEn', 1, 200) &&
@@ -196,6 +197,17 @@ service cloud.firestore {
           isValidOptStr(data.whatsappTemplates, 'classAbsentHeadBn', 600) &&
           isValidOptStr(data.whatsappTemplates, 'noticeAlertBn', 600) &&
           isValidOptStr(data.whatsappTemplates, 'directMessageBn', 600)
+        )) &&
+        (!('whatsappTemplatesDisabled' in data) || (
+          data.whatsappTemplatesDisabled is map &&
+          data.whatsappTemplatesDisabled.keys().hasOnly([
+            'studentEntryBn', 'studentExitBn', 'staffScanBn', 'homeworkIncompleteBn',
+            'classAbsentGuardianBn', 'classAbsentHeadBn', 'noticeAlertBn', 'directMessageBn'
+          ])
+        )) &&
+        (!('classSubjects' in data) || (
+          data.classSubjects is map &&
+          data.classSubjects.size() <= 50
         )) &&
         (!('rolePermissions' in data) || (
           data.rolePermissions is map &&

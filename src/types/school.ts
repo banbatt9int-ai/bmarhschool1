@@ -85,6 +85,8 @@ export interface SchoolSettings {
   headTeacherPhone?: string;
   staffAlertPhones?: string;
   whatsappTemplates?: WhatsAppTemplates;
+  whatsappTemplatesDisabled?: Partial<Record<keyof WhatsAppTemplates, boolean>>;
+  classSubjects?: Record<string, string[]>;
   rolePermissions?: Partial<Record<UserRole, string[]>>;
   userPermissionOverrides?: Record<string, UserPermissionOverride>;
   updatedBy?: string;

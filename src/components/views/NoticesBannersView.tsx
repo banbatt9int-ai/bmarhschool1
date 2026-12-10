@@ -3,7 +3,7 @@ import { Plus, Trash2, Pin } from 'lucide-react';
 import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
-import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
+import { formatWhatsappTemplate, isWhatsappTemplateEnabled } from '../../lib/whatsappTemplates';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
   HomeBanner,
@@ -274,7 +274,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
       });
 
       // Queue Notice Notification (SRS §8.3 & §22.3)
-      if (settings.whatsappEnabled) {
+      if (isWhatsappTemplateEnabled('noticeAlertBn', settings)) {
         const eventId = `notif_notice_${id}`;
         batch.set(doc(db, 'notification_queue', eventId), {
           eventId,
