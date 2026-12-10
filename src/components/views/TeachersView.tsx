@@ -17,39 +17,36 @@ import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore'
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { formatWhatsappTemplate } from '../../lib/whatsappTemplates';
+import {
+  getCategoryLabel,
+  hasPermission,
+  mapTeacherCategoryToUserRole,
+} from '../../lib/permissions';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { StandardIdCard } from '../StandardIdCard';
 import { downloadIdCardA4SheetPdf } from '../../lib/idCardPdf';
 import { isValidWhatsappPhone, pickValidPhone } from '../../lib/phone';
-import {
-  TEACHER_STAFF_CATEGORIES,
-  formatRoleLabel,
-  hasPermission,
-  resolveUserPermissions,
-} from '../../lib/permissions';
 import type {
   Language,
-  PermissionKey,
   QrToken,
   SchoolMessage,
   SchoolSettings,
   StudentPrivateRecord,
   TeacherPrivateRecord,
-  TeacherStaffCategory,
+  TeacherRoleType,
   UserAccount,
 } from '../../types/school';
 
 interface TeachersViewProps {
   lang: Language;
   user: UserAccount;
-  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   teachers: TeacherPrivateRecord[];
   students?: StudentPrivateRecord[];
   qrTokens: QrToken[];
   messages: SchoolMessage[];
   portalToken?: string | null;
-  onPortalRefresh?: () => Promise<void>;
+  onPortalSyncSuccess?: () => void | Promise<void>;
   onOpenSettings: () => void;
   onStartDailyEval?: (subject?: string, classSection?: string) => void;
 }
@@ -57,28 +54,19 @@ interface TeachersViewProps {
 export const TeachersView: React.FC<TeachersViewProps> = ({
   lang,
   user,
-  permissions,
   settings,
   teachers,
   students = [],
   qrTokens,
   messages,
   portalToken,
-  onPortalRefresh,
+  onPortalSyncSuccess,
   onOpenSettings,
   onStartDailyEval,
 }) => {
   const t = useT(lang);
-  const perms = permissions || resolveUserPermissions(user, settings);
-  const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
-  const canManageTeachers = hasPermission(perms, 'manage_teachers');
-  const canSeeSalary = canManageTeachers || hasPermission(perms, 'manage_cashbook') || isAdmin;
-  const canMessage = hasPermission(perms, 'guardian_communication') || canManageTeachers || isAdmin;
-  const canEvaluate = hasPermission(perms, 'daily_evaluation');
-  const usePortalProxy = Boolean(portalToken && !auth.currentUser);
-
   const [search, setSearch] = useState('');
-  const [roleFilter, setRoleFilter] = useState<'all' | TeacherStaffCategory>('all');
+  const [roleFilter, setRoleFilter] = useState<'all' | TeacherRoleType>('all');
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<TeacherPrivateRecord | null>(null);
   const [selectedTeacher, setSelectedTeacher] = useState<TeacherPrivateRecord | null>(null);
@@ -88,6 +76,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   const [exportingBatchCards, setExportingBatchCards] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [showPortalPassword, setShowPortalPassword] = useState(false);
+  const [studentLinkSearch, setStudentLinkSearch] = useState('');
 
   // Message compose state
   const [msgSubject, setMsgSubject] = useState('');
@@ -97,8 +86,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
   const [form, setForm] = useState({
     teacherCode: '',
-    roleType: 'teacher' as TeacherStaffCategory,
-    linkedStudentId: '',
+    roleType: 'teacher' as TeacherRoleType,
     nameBn: '',
     nameEn: '',
     designationBn: '',
@@ -117,12 +105,16 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     email: '',
     salaryAmount: 30000,
     assignedClassesText: 'Class 9 - A, Class 10 - A',
+    linkedStudentIds: [] as string[],
     portalUserId: '',
     portalPassword: '',
     photoUrl: '',
     cloudinaryPublicId: '',
     status: 'Active' as 'Active' | 'OnLeave' | 'Inactive',
   });
+
+  const canManageTeachers = hasPermission(user, settings, 'teachers_manage');
+  const isSuperAdmin = user.role === 'super_admin';
 
   const activeToken = selectedTeacher
     ? qrTokens.find((q) => q.studentId === selectedTeacher.id && q.active)
@@ -155,12 +147,12 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     setEditing(null);
     setFormError(null);
     setShowPortalPassword(false);
+    setStudentLinkSearch('');
     const nextNum = String(teachers.length + 101);
     const code = `TCH-${nextNum}`;
     setForm({
       teacherCode: code,
       roleType: 'teacher',
-      linkedStudentId: '',
       nameBn: '',
       nameEn: '',
       designationBn: 'সহকারী শিক্ষক',
@@ -179,6 +171,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       email: '',
       salaryAmount: 30000,
       assignedClassesText: 'Class 9 - A',
+      linkedStudentIds: [],
       portalUserId: code,
       portalPassword: '',
       photoUrl: '',
@@ -192,10 +185,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     setEditing(item);
     setFormError(null);
     setShowPortalPassword(false);
+    setStudentLinkSearch('');
     setForm({
       teacherCode: item.teacherCode,
       roleType: item.roleType,
-      linkedStudentId: item.linkedStudentId || '',
       nameBn: item.nameBn,
       nameEn: item.nameEn,
       designationBn: item.designationBn,
@@ -210,10 +203,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       address: item.address || '',
       bioBn: item.bioBn || '',
       bioEn: item.bioEn || '',
-      phone: item.phone === '+8801' || item.phone === '01700000000' ? '' : item.phone,
+      phone: item.phone === '+8801' ? '' : item.phone,
       email: item.email || '',
       salaryAmount: item.salaryAmount ?? 0,
       assignedClassesText: (item.assignedClasses || []).join(', '),
+      linkedStudentIds: Array.isArray(item.linkedStudentIds) ? item.linkedStudentIds : [],
       portalUserId: item.portalUserId || item.teacherCode,
       portalPassword: '',
       photoUrl: item.photoUrl || '',
@@ -225,13 +219,20 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canManageTeachers) return;
     setFormError(null);
+
+    if (form.roleType === 'super_admin' && !isSuperAdmin) {
+      setFormError(
+        lang === 'bn'
+          ? 'শুধুমাত্র Super Admin নতুন Super/System Admin তৈরি বা সম্পাদনা করতে পারেন।'
+          : 'Only Super Admin can create or edit Super/System Admin accounts.'
+      );
+      return;
+    }
 
     const trimmedPortalId = form.portalUserId.trim().slice(0, 80);
     const trimmedPassword = form.portalPassword.trim();
-    const isScannerDevice = form.roleType === 'scanner_device';
-    if ((!isScannerDevice || form.phone.trim()) && !isValidWhatsappPhone(form.phone)) {
+    if (form.roleType !== 'scanner' && !isValidWhatsappPhone(form.phone)) {
       setFormError(
         lang === 'bn'
           ? 'সঠিক মোবাইল / WhatsApp নম্বর দিন (যেমন: 017XXXXXXXX বা +88017XXXXXXXX)।'
@@ -251,10 +252,128 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     setSaving(true);
     try {
       const id = editing ? editing.id : `tch_${Date.now()}`;
-      const authToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
+      const assignedClasses = form.assignedClassesText
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean)
+        .slice(0, 10);
 
-      if (trimmedPortalId && (trimmedPassword.length >= 6 || trimmedPortalId !== editing?.portalUserId)) {
-        if (!authToken) {
+      const portalRole = mapTeacherCategoryToUserRole(form.roleType);
+      const linkedStudentsClean = form.roleType === 'parent' ? form.linkedStudentIds : [];
+
+      const isAdminUser = user.role === 'super_admin' || user.role === 'school_admin';
+      const fallbackDesignationBn = form.designationBn.trim() || getCategoryLabel(form.roleType, 'bn');
+      const fallbackDesignationEn = form.designationEn.trim() || getCategoryLabel(form.roleType, 'en');
+      const resolvedPhone =
+        pickValidPhone(form.phone) || form.phone.trim() || (form.roleType === 'scanner' ? 'N/A' : '');
+
+      const privatePayload: Record<string, unknown> = {
+        teacherCode: form.teacherCode.trim().slice(0, 40),
+        roleType: form.roleType,
+        nameBn: form.nameBn.trim().slice(0, 160),
+        nameEn: form.nameEn.trim().slice(0, 160),
+        designationBn: fallbackDesignationBn.slice(0, 120),
+        designationEn: fallbackDesignationEn.slice(0, 120),
+        subject: (form.subject.trim() || getCategoryLabel(form.roleType, 'en')).slice(0, 120),
+        qualification: form.qualification.trim().slice(0, 200),
+        experience: form.experience.trim().slice(0, 200),
+        joiningDate: form.joiningDate.trim().slice(0, 20),
+        bloodGroup: form.bloodGroup.trim().slice(0, 10),
+        dob: form.dob.trim().slice(0, 20),
+        nidNumber: form.nidNumber.trim().slice(0, 60),
+        address: form.address.trim().slice(0, 300),
+        bioBn: form.bioBn.trim().slice(0, 400),
+        bioEn: form.bioEn.trim().slice(0, 400),
+        portalUserId: trimmedPortalId,
+        phone: resolvedPhone.slice(0, 40),
+        email: form.email.trim().slice(0, 160),
+        assignedClasses,
+        linkedStudentIds: linkedStudentsClean,
+        photoUrl: form.photoUrl.trim(),
+        cloudinaryPublicId: form.cloudinaryPublicId.trim(),
+        status: form.status,
+      };
+      if (isAdminUser || !editing) {
+        privatePayload.salaryAmount = Math.max(0, Number(form.salaryAmount) || 0);
+      } else if (editing.salaryAmount !== undefined) {
+        privatePayload.salaryAmount = editing.salaryAmount;
+      }
+
+      const hasExistingQr = qrTokens.some((q) => q.studentId === id && q.active);
+      const qrTokenId = `QR_${(form.teacherCode.replace(/[^a-zA-Z0-9]/g, '_') || 'STAFF').slice(0, 40)}_${Date.now().toString(36)}`;
+      const qrPayload =
+        !editing || !hasExistingQr
+          ? {
+              id: qrTokenId,
+              token: qrTokenId,
+              holderType: form.roleType,
+              studentId: id,
+              studentCode: privatePayload.teacherCode,
+              nameBn: privatePayload.nameBn,
+              nameEn: privatePayload.nameEn,
+              className: (form.roleType === 'teacher' ? 'Faculty' : getCategoryLabel(form.roleType, 'en')).slice(0, 40),
+              section: String(privatePayload.subject).slice(0, 35) || 'General',
+              roll: String(privatePayload.teacherCode).slice(0, 20) || 'STAFF',
+              designationBn: privatePayload.designationBn,
+              designationEn: privatePayload.designationEn,
+              subject: privatePayload.subject,
+              ownerUid: editing?.ownerUid || '',
+              photoUrl: privatePayload.photoUrl,
+              active: true,
+            }
+          : undefined;
+
+      if (portalToken) {
+        const resp = await fetch('/api/portal/teachers', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: id,
+            payload: {
+              ...privatePayload,
+              createdBy: editing?.createdBy || user.uid,
+              createdAt: editing?.createdAt || new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+            qrToken: qrPayload,
+            portalCredential: trimmedPortalId
+              ? {
+                  userId: trimmedPortalId,
+                  password: trimmedPassword || undefined,
+                  role: portalRole,
+                  displayName: form.nameBn.trim() || form.nameEn.trim(),
+                  subject: form.subject.trim(),
+                  linkedStudentIds: linkedStudentsClean,
+                }
+              : undefined,
+          }),
+        });
+        const respJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!resp.ok || !respJson.ok) {
+          setFormError(respJson.error || 'Failed to save staff/teacher record.');
+          setSaving(false);
+          return;
+        }
+        await onPortalSyncSuccess?.();
+        setShowModal(false);
+        return;
+      }
+
+      const prevLinks = JSON.stringify(editing?.linkedStudentIds || []);
+      const nextLinks = JSON.stringify(linkedStudentsClean);
+      const needsCredUpdate =
+        trimmedPortalId &&
+        (trimmedPassword.length >= 6 ||
+          trimmedPortalId !== editing?.portalUserId ||
+          portalRole !== (editing ? mapTeacherCategoryToUserRole(editing.roleType) : undefined) ||
+          prevLinks !== nextLinks);
+
+      if (needsCredUpdate) {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) {
           setFormError(
             lang === 'bn'
               ? 'লগইন সেশন পাওয়া যায়নি; পুনরায় সাইন-ইন করুন।'
@@ -267,18 +386,16 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
+            Authorization: `Bearer ${idToken}`,
           },
           body: JSON.stringify({
             userId: trimmedPortalId,
-            email: form.email.trim().toLowerCase() || undefined,
             password: trimmedPassword || undefined,
-            role: form.roleType,
+            role: portalRole,
             recordId: id,
-            linkedStudentId:
-              form.roleType === 'parent' ? form.linkedStudentId.trim() || undefined : undefined,
             displayName: form.nameBn.trim() || form.nameEn.trim(),
             subject: form.subject.trim(),
+            linkedStudentIds: linkedStudentsClean,
           }),
         });
         if (!credResp.ok) {
@@ -289,114 +406,18 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         }
       }
 
-      const assignedClasses = form.assignedClassesText
-        .split(',')
-        .map((c) => c.trim())
-        .filter(Boolean)
-        .slice(0, 10);
-
-      const safePhone =
-        (pickValidPhone(form.phone) || form.phone.trim() || (isScannerDevice ? '01700000000' : '')).slice(
-          0,
-          40
-        );
-
-      const hasExistingQr = qrTokens.some((q) => q.studentId === id && q.active);
-      const newTokenId =
-        !editing || !hasExistingQr
-          ? `QR_${form.teacherCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`
-          : undefined;
-
-      if (usePortalProxy && portalToken) {
-        const resp = await fetch('/api/portal/teachers', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            action: 'save',
-            docId: id,
-            newQrToken: newTokenId,
-            teacher: {
-              teacherCode: form.teacherCode.trim().slice(0, 40),
-              roleType: form.roleType,
-              nameBn: form.nameBn.trim().slice(0, 160),
-              nameEn: form.nameEn.trim().slice(0, 160),
-              designationBn:
-                form.designationBn.trim().slice(0, 120) || formatRoleLabel(form.roleType, 'bn'),
-              designationEn:
-                form.designationEn.trim().slice(0, 120) || formatRoleLabel(form.roleType, 'en'),
-              subject: form.subject.trim().slice(0, 120) || 'General',
-              qualification: form.qualification.trim().slice(0, 200),
-              experience: form.experience.trim().slice(0, 200),
-              joiningDate: form.joiningDate.trim().slice(0, 20),
-              bloodGroup: form.bloodGroup.trim().slice(0, 10),
-              dob: form.dob.trim().slice(0, 20),
-              nidNumber: form.nidNumber.trim().slice(0, 60),
-              address: form.address.trim().slice(0, 300),
-              bioBn: form.bioBn.trim().slice(0, 400),
-              bioEn: form.bioEn.trim().slice(0, 400),
-              portalUserId: trimmedPortalId,
-              linkedStudentId: form.roleType === 'parent' ? form.linkedStudentId.trim() : '',
-              phone: safePhone,
-              email: form.email.trim().slice(0, 160),
-              salaryAmount: Number(form.salaryAmount) || 0,
-              assignedClasses,
-              photoUrl: form.photoUrl.trim(),
-              cloudinaryPublicId: form.cloudinaryPublicId.trim(),
-              status: form.status,
-            },
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          setFormError(errJson.error || 'Failed to save staff profile.');
-          setSaving(false);
-          return;
-        }
-        await onPortalRefresh?.();
-        setShowModal(false);
-        return;
-      }
-
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
-      const privatePayload: Record<string, unknown> = {
-        teacherCode: form.teacherCode.trim().slice(0, 40),
-        roleType: form.roleType,
-        nameBn: form.nameBn.trim().slice(0, 160),
-        nameEn: form.nameEn.trim().slice(0, 160),
-        designationBn:
-          form.designationBn.trim().slice(0, 120) || formatRoleLabel(form.roleType, 'bn'),
-        designationEn:
-          form.designationEn.trim().slice(0, 120) || formatRoleLabel(form.roleType, 'en'),
-        subject: form.subject.trim().slice(0, 120) || 'General',
-        qualification: form.qualification.trim().slice(0, 200),
-        experience: form.experience.trim().slice(0, 200),
-        joiningDate: form.joiningDate.trim().slice(0, 20),
-        bloodGroup: form.bloodGroup.trim().slice(0, 10),
-        dob: form.dob.trim().slice(0, 20),
-        nidNumber: form.nidNumber.trim().slice(0, 60),
-        address: form.address.trim().slice(0, 300),
-        bioBn: form.bioBn.trim().slice(0, 400),
-        bioEn: form.bioEn.trim().slice(0, 400),
-        portalUserId: trimmedPortalId,
-        linkedStudentId: form.roleType === 'parent' ? form.linkedStudentId.trim() : '',
-        phone: safePhone,
-        email: form.email.trim().slice(0, 160),
-        salaryAmount: Number(form.salaryAmount) || 0,
-        assignedClasses,
-        photoUrl: form.photoUrl.trim(),
-        cloudinaryPublicId: form.cloudinaryPublicId.trim(),
-        status: form.status,
-        updatedAt: now,
-      };
+      const hasFirestoreCreatedAt = Boolean(
+        editing?.createdAt &&
+          typeof (editing.createdAt as { toMillis?: unknown }).toMillis === 'function'
+      );
 
+      privatePayload.updatedAt = now;
       if (editing) {
         privatePayload.createdBy = editing.createdBy || user.uid;
-        privatePayload.createdAt = editing.createdAt || now;
+        privatePayload.createdAt = hasFirestoreCreatedAt ? editing.createdAt : now;
       } else {
         privatePayload.createdBy = user.uid;
         privatePayload.createdAt = now;
@@ -404,7 +425,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
       batch.set(doc(db, 'teachers', id), privatePayload);
 
-      // Sync non-PII public biodata to directory
+      // Sync non-PII public biodata to directory (skip scanner device entries from public staff roster)
       batch.set(doc(db, 'teacher_public_profiles', id), {
         teacherCode: privatePayload.teacherCode,
         roleType: form.roleType,
@@ -421,29 +442,16 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         photoUrl: privatePayload.photoUrl,
         cloudinaryPublicId: privatePayload.cloudinaryPublicId,
         assignedClasses,
-        status: privatePayload.status,
+        status: form.status === 'Active' && form.roleType === 'scanner' ? 'Inactive' : privatePayload.status,
         updatedBy: user.uid,
         updatedAt: now,
       });
 
-      // Ensure active QR Code ID token is provisioned for new entries
-      if (newTokenId) {
-        batch.set(doc(db, 'qr_tokens', newTokenId), {
-          token: newTokenId,
-          holderType: form.roleType,
-          studentId: id,
-          studentCode: privatePayload.teacherCode,
-          nameBn: privatePayload.nameBn,
-          nameEn: privatePayload.nameEn,
-          className: form.roleType === 'teacher' ? 'Faculty' : 'Staff',
-          section: String(privatePayload.subject).slice(0, 35) || 'General',
-          roll: String(privatePayload.teacherCode).slice(0, 20),
-          designationBn: privatePayload.designationBn,
-          designationEn: privatePayload.designationEn,
-          subject: privatePayload.subject,
-          ownerUid: editing?.ownerUid || '',
-          photoUrl: privatePayload.photoUrl,
-          active: true,
+      if (qrPayload) {
+        const { id: _dropQrId, ...qrFirestoreFields } = qrPayload;
+        void _dropQrId;
+        batch.set(doc(db, 'qr_tokens', qrTokenId), {
+          ...qrFirestoreFields,
           createdBy: user.uid,
           createdAt: now,
           updatedAt: now,
@@ -471,31 +479,46 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   };
 
   const handleRegenerateTeacherQr = async (item: TeacherPrivateRecord) => {
-    if (!canManageTeachers) return;
     try {
       const newToken = `QR_${item.teacherCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
-      if (usePortalProxy && portalToken) {
-        await fetch('/api/portal/teachers', {
+      const qrTokenPayload = {
+        id: newToken,
+        token: newToken,
+        holderType: item.roleType,
+        studentId: item.id,
+        studentCode: item.teacherCode,
+        nameBn: item.nameBn,
+        nameEn: item.nameEn,
+        className: item.roleType === 'teacher' ? 'Faculty' : getCategoryLabel(item.roleType, 'en'),
+        section: item.subject.slice(0, 35) || 'General',
+        roll: item.teacherCode.slice(0, 20),
+        designationBn: item.designationBn,
+        designationEn: item.designationEn,
+        subject: item.subject,
+        ownerUid: item.ownerUid || '',
+        photoUrl: item.photoUrl || '',
+        active: true,
+      };
+
+      if (portalToken) {
+        const resp = await fetch('/api/portal/teachers', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${portalToken}`,
           },
           body: JSON.stringify({
-            action: 'regen_qr',
             docId: item.id,
-            token: newToken,
-            holderType: item.roleType,
-            teacherCode: item.teacherCode,
-            nameBn: item.nameBn,
-            nameEn: item.nameEn,
-            designationBn: item.designationBn,
-            designationEn: item.designationEn,
-            subject: item.subject,
-            photoUrl: item.photoUrl || '',
+            payload: item,
+            deactivatePreviousQr: true,
+            qrToken: qrTokenPayload,
           }),
         });
-        await onPortalRefresh?.();
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to regenerate QR token.');
+        }
+        await onPortalSyncSuccess?.();
         return;
       }
 
@@ -512,21 +535,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         });
 
       batch.set(doc(db, 'qr_tokens', newToken), {
-        token: newToken,
-        holderType: item.roleType,
-        studentId: item.id,
-        studentCode: item.teacherCode,
-        nameBn: item.nameBn,
-        nameEn: item.nameEn,
-        className: item.roleType === 'teacher' ? 'Faculty' : 'Staff',
-        section: item.subject.slice(0, 35) || 'General',
-        roll: item.teacherCode.slice(0, 20),
-        designationBn: item.designationBn,
-        designationEn: item.designationEn,
-        subject: item.subject,
-        ownerUid: item.ownerUid || '',
-        photoUrl: item.photoUrl || '',
-        active: true,
+        ...qrTokenPayload,
         createdBy: user.uid,
         createdAt: now,
         updatedAt: now,
@@ -551,11 +560,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canMessage || !selectedTeacher || !msgSubject.trim() || !msgBody.trim()) return;
+    if (!selectedTeacher || !msgSubject.trim() || !msgBody.trim()) return;
     setSaving(true);
     setMsgStatus(null);
     try {
-      if (usePortalProxy && portalToken) {
+      if (portalToken) {
         const resp = await fetch('/api/portal/messages', {
           method: 'POST',
           headers: {
@@ -565,7 +574,6 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           body: JSON.stringify({
             recipientType: selectedTeacher.roleType,
             recipientId: selectedTeacher.id,
-            recipientUid: selectedTeacher.ownerUid || '',
             recipientName: lang === 'bn' ? selectedTeacher.nameBn : selectedTeacher.nameEn,
             recipientPhone: selectedTeacher.phone || '',
             subject: msgSubject.trim().slice(0, 160),
@@ -573,11 +581,13 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             sendWhatsapp: msgSendWa,
           }),
         });
-        if (!resp.ok) {
-          setMsgStatus(lang === 'bn' ? 'বার্তা পাঠানো ব্যর্থ হয়েছে।' : 'Failed to send message.');
+        const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!resp.ok || !rJson.ok) {
+          setMsgStatus(rJson.error || 'Failed to send message.');
+          setSaving(false);
           return;
         }
-        await onPortalRefresh?.();
+        await onPortalSyncSuccess?.();
         setMsgSubject('');
         setMsgBody('');
         setMsgStatus(
@@ -651,6 +661,8 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   };
 
   const handleDelete = async (item: TeacherPrivateRecord) => {
+    if (!canManageTeachers) return;
+    if (item.roleType === 'super_admin' && !isSuperAdmin) return;
     try {
       await deleteDoc(doc(db, 'teachers', item.id));
       await deleteDoc(doc(db, 'teacher_public_profiles', item.id));
@@ -659,6 +671,8 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     }
   };
 
+  const isAdmin = canManageTeachers;
+
   const handleBatchIdCardsPdf = async () => {
     if (filtered.length === 0) return;
     setExportingBatchCards(true);
@@ -666,7 +680,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       const list = filtered.map((item) => {
         const tok = qrTokens.find((q) => q.studentId === item.id && q.active);
         return {
-          category: item.roleType as TeacherStaffCategory,
+          category: (item.roleType === 'staff' ? 'staff' : 'teacher') as 'teacher' | 'staff',
           code: item.teacherCode,
           nameBn: item.nameBn,
           nameEn: item.nameEn,
@@ -694,16 +708,6 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     }
   };
 
-  const hasLegacyStaff = teachers.some((tch) => tch.roleType === 'staff');
-  const filterOptions: Array<[ 'all' | TeacherStaffCategory, string ]> = [
-    ['all', lang === 'bn' ? 'সকল' : 'All'],
-    ...TEACHER_STAFF_CATEGORIES.map((c): [TeacherStaffCategory, string] => [
-      c.value,
-      formatRoleLabel(c.value, lang),
-    ]),
-    ...(hasLegacyStaff ? [['staff', formatRoleLabel('staff', lang)] as [TeacherStaffCategory, string]] : []),
-  ];
-
   return (
     <div className="space-y-6">
       <div className={selectedTeacher ? 'no-print space-y-6' : 'space-y-6'}>
@@ -714,8 +718,8 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {lang === 'bn'
-              ? 'শিক্ষক, কর্মী, অভিভাবক ও স্ক্যানার ডিভাইসের বায়োডাটা, পোর্টাল আইডি, QR আইডি কার্ড ও বার্তা'
-              : 'Faculty, staff, guardian & scanner profiles, portal login IDs, QR ID cards, and messaging.'}
+              ? 'শিক্ষক-কর্মচারীর বিস্তারিত বায়োডাটা, পোর্টাল আইডি, QR আইডি কার্ড, বার্তা ও দৈনিক মূল্যায়ন'
+              : 'Detailed faculty & staff biodata, portal login IDs, QR ID cards, messaging, and evaluations.'}
           </p>
         </div>
 
@@ -733,16 +737,14 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 ? 'আইডি কার্ড PDF শিট (CR80)'
                 : 'ID Card Sheet PDF (CR80)'}
           </button>
-          {canManageTeachers && (
-            <button
-              type="button"
-              onClick={openCreate}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              {t('addTeacher')}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={openCreate}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            {t('addTeacher')}
+          </button>
         </div>
       </div>
 
@@ -757,13 +759,25 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
           />
         </div>
-        <div className="inline-flex flex-wrap p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 text-xs">
-          {filterOptions.map(([k, lbl]) => (
+        <div className="flex flex-wrap gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 text-xs">
+          {(
+            [
+              ['all', lang === 'bn' ? 'সকল' : 'All'],
+              ['teacher', lang === 'bn' ? 'শিক্ষক' : 'Teacher'],
+              ['head_teacher', lang === 'bn' ? 'প্রধান শিক্ষক' : 'Head Teacher'],
+              ['accountant', lang === 'bn' ? 'হিসাবরক্ষক' : 'Accountant'],
+              ['receptionist', lang === 'bn' ? 'রিসেপশনিস্ট' : 'Receptionist'],
+              ['parent', lang === 'bn' ? 'অভিভাবক' : 'Parent'],
+              ['scanner', lang === 'bn' ? 'স্ক্যানার' : 'Scanner'],
+              ['school_admin', lang === 'bn' ? 'স্কুল অ্যাডমিন' : 'School Admin'],
+              ['staff', lang === 'bn' ? 'কর্মচারী' : 'Staff'],
+            ] as const
+          ).map(([k, lbl]) => (
             <button
               key={k}
               type="button"
               onClick={() => setRoleFilter(k)}
-              className={`px-3 py-1 rounded-md font-medium whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap ${
                 roleFilter === k
                   ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400'
@@ -783,9 +797,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'নাম ও পদবি' : 'Name & Role'}</th>
               <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'বিষয় ও যোগ্যতা' : 'Subject & Qual.'}</th>
               <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'যোগাযোগ' : 'Contact'}</th>
-              {canSeeSalary && (
-                <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'বেতন' : 'Salary'}</th>
-              )}
+              <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'বেতন' : 'Salary'}</th>
               <th className="py-3 px-4 font-medium text-right">{lang === 'bn' ? 'কার্যক্রম' : 'Actions'}</th>
             </tr>
           </thead>
@@ -794,7 +806,9 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                 <td className="py-3 px-4 font-mono">
                   <p>{item.teacherCode}</p>
-                  <p className="text-[11px] text-slate-400">{formatRoleLabel(item.roleType, lang)}</p>
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-sans">
+                    {getCategoryLabel(item.roleType, lang)}
+                  </p>
                 </td>
                 <td className="py-3 px-4">
                   <div className="flex items-center gap-3">
@@ -824,12 +838,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                     {item.qualification || '-'}
                   </p>
                 </td>
-                <td className="py-3 px-4 font-mono">{item.phone === '01700000000' ? '-' : item.phone}</td>
-                {canSeeSalary && (
-                  <td className="py-3 px-4 font-mono tabular-nums">
-                    ৳{(item.salaryAmount ?? 0).toLocaleString()}
-                  </td>
-                )}
+                <td className="py-3 px-4 font-mono">{item.phone}</td>
+                <td className="py-3 px-4 font-mono tabular-nums">
+                  ৳{(item.salaryAmount ?? 0).toLocaleString()}
+                </td>
                 <td className="py-3 px-4 text-right">
                   <div className="inline-flex items-center gap-1.5">
                     <button
@@ -856,7 +868,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                     >
                       <Eye className="w-4 h-4" />
                     </button>
-                    {canManageTeachers && (
+                    {canManageTeachers && (item.roleType !== 'super_admin' || isSuperAdmin) && (
                       <button
                         type="button"
                         onClick={() => openEdit(item)}
@@ -866,7 +878,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                         <Edit3 className="w-4 h-4" />
                       </button>
                     )}
-                    {isAdmin && !usePortalProxy && (
+                    {isAdmin && !portalToken && (item.roleType !== 'super_admin' || isSuperAdmin) && (
                       <button
                         type="button"
                         onClick={() => handleDelete(item)}
@@ -882,7 +894,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             ))}
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={canSeeSalary ? 6 : 5} className="py-10 text-center text-slate-500">
+                <td colSpan={6} className="py-10 text-center text-slate-500">
                   {lang === 'bn' ? 'কোনো তথ্য পাওয়া যায়নি।' : 'No teacher or staff records found.'}
                 </td>
               </tr>
@@ -943,69 +955,25 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block mb-1 font-medium">Category (Role)</label>
+                <label className="block mb-1 font-medium">Category *</label>
                 <select
                   value={form.roleType}
-                  onChange={(e) => {
-                    const nextRole = e.target.value as TeacherStaffCategory;
-                    const meta = TEACHER_STAFF_CATEGORIES.find((c) => c.value === nextRole);
-                    if (!editing && meta) {
-                      const nextNum = String(teachers.length + 101);
-                      const code = `${meta.codePrefix}-${nextNum}`;
-                      setForm((prev) => ({
-                        ...prev,
-                        roleType: nextRole,
-                        teacherCode: code,
-                        portalUserId: code,
-                        designationBn: meta.defaultDesignationBn,
-                        designationEn: meta.defaultDesignationEn,
-                        subject: meta.defaultSubject,
-                        assignedClassesText: nextRole === 'teacher' ? 'Class 9 - A' : '',
-                        salaryAmount:
-                          nextRole === 'parent' || nextRole === 'scanner_device'
-                            ? 0
-                            : prev.salaryAmount || 25000,
-                      }));
-                    } else {
-                      setForm((prev) => ({ ...prev, roleType: nextRole }));
-                    }
-                  }}
+                  onChange={(e) => setForm({ ...form, roleType: e.target.value as TeacherRoleType })}
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                 >
-                  {TEACHER_STAFF_CATEGORIES.map((cat) => (
-                    <option key={cat.value} value={cat.value}>
-                      {lang === 'bn' ? cat.labelBn : cat.labelEn}
-                    </option>
-                  ))}
-                  {editing?.roleType === 'staff' && (
-                    <option value="staff">{lang === 'bn' ? 'কর্মচারী (Legacy Staff)' : 'Staff (Legacy)'}</option>
+                  <option value="teacher">{getCategoryLabel('teacher', lang)}</option>
+                  <option value="accountant">{getCategoryLabel('accountant', lang)}</option>
+                  <option value="receptionist">{getCategoryLabel('receptionist', lang)}</option>
+                  <option value="parent">{getCategoryLabel('parent', lang)}</option>
+                  <option value="scanner">{getCategoryLabel('scanner', lang)}</option>
+                  <option value="head_teacher">{getCategoryLabel('head_teacher', lang)}</option>
+                  <option value="school_admin">{getCategoryLabel('school_admin', lang)}</option>
+                  {isSuperAdmin && (
+                    <option value="super_admin">{getCategoryLabel('super_admin', lang)}</option>
                   )}
+                  <option value="staff">{getCategoryLabel('staff', lang)}</option>
                 </select>
               </div>
-              {form.roleType === 'parent' && (
-                <div className="sm:col-span-2 p-3 rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800">
-                  <label className="block mb-1 font-medium text-sky-900 dark:text-sky-200">
-                    {lang === 'bn'
-                      ? 'সংযুক্ত সন্তান / শিক্ষার্থী নির্বাচন করুন (Parent Linked Student)'
-                      : 'Linked Student for Parent Portal Access'}
-                  </label>
-                  <select
-                    value={form.linkedStudentId}
-                    onChange={(e) => setForm({ ...form, linkedStudentId: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-sky-200 dark:border-sky-700 bg-white dark:bg-slate-900"
-                  >
-                    <option value="">
-                      {lang === 'bn' ? '-- শিক্ষার্থী নির্বাচন করুন --' : '-- Select Student --'}
-                    </option>
-                    {students.map((stu) => (
-                      <option key={stu.id} value={stu.id}>
-                        {stu.studentCode} · {lang === 'bn' ? stu.nameBn : stu.nameEn} ({stu.className} -{' '}
-                        {stu.section}, Roll {stu.roll})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
               <div>
                 <label className="block mb-1 font-medium">নাম (বাংলা)</label>
                 <input
@@ -1047,7 +1015,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   {lang === 'bn' ? 'কি বিষয়ে ক্লাস নেন / বিভাগ' : 'Teaching Subject / Department'}
                 </label>
                 <input
-                  required
+                  required={form.roleType === 'teacher'}
                   value={form.subject}
                   onChange={(e) => setForm({ ...form, subject: e.target.value })}
                   placeholder="যেমন: গণিত ও পদার্থবিজ্ঞান"
@@ -1101,14 +1069,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               </div>
               <div>
                 <label className="block mb-1 font-medium">
-                  {form.roleType === 'scanner_device'
-                    ? lang === 'bn'
-                      ? 'ডিভাইস ফোন (ঐচ্ছিক)'
-                      : 'Device Contact Phone (Optional)'
-                    : 'Phone / WhatsApp'}
+                  Phone / WhatsApp {form.roleType === 'scanner' ? (lang === 'bn' ? '(ঐচ্ছিক)' : '(Optional)') : ''}
                 </label>
                 <input
-                  required={form.roleType !== 'scanner_device'}
+                  required={form.roleType !== 'scanner'}
                   type="tel"
                   value={form.phone}
                   onChange={(e) => setForm({ ...form, phone: e.target.value })}
@@ -1196,6 +1160,70 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
                 />
               </div>
+              {form.roleType === 'parent' && (
+                <div className="sm:col-span-2 p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="font-semibold text-emerald-950 dark:text-emerald-200">
+                      {lang === 'bn'
+                        ? `সন্তান / শিক্ষার্থী নির্বাচন করুন (${form.linkedStudentIds.length} জন সংযুক্ত)`
+                        : `Link Child / Student Accounts (${form.linkedStudentIds.length} selected)`}
+                    </label>
+                    <input
+                      type="text"
+                      value={studentLinkSearch}
+                      onChange={(e) => setStudentLinkSearch(e.target.value)}
+                      placeholder={lang === 'bn' ? 'নাম বা রোল দিয়ে খুঁজুন...' : 'Search student...'}
+                      className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                    />
+                  </div>
+                  <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
+                    {students
+                      .filter((s) => {
+                        const sq = studentLinkSearch.trim().toLowerCase();
+                        if (!sq) return true;
+                        return (
+                          s.nameBn.toLowerCase().includes(sq) ||
+                          s.nameEn.toLowerCase().includes(sq) ||
+                          s.studentCode.toLowerCase().includes(sq) ||
+                          s.roll.toLowerCase().includes(sq)
+                        );
+                      })
+                      .map((stu) => {
+                        const checked = form.linkedStudentIds.includes(stu.id);
+                        return (
+                          <label
+                            key={stu.id}
+                            className={`flex items-center gap-2 p-2 rounded-lg border cursor-pointer text-[11px] ${
+                              checked
+                                ? 'border-emerald-600 bg-emerald-100/70 dark:bg-emerald-900/40'
+                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const next = e.target.checked
+                                  ? [...form.linkedStudentIds, stu.id]
+                                  : form.linkedStudentIds.filter((sid) => sid !== stu.id);
+                                setForm((prev) => ({ ...prev, linkedStudentIds: next }));
+                              }}
+                            />
+                            <span className="truncate font-medium">
+                              {lang === 'bn' ? stu.nameBn : stu.nameEn} ({stu.className}-{stu.section}, {stu.studentCode})
+                            </span>
+                          </label>
+                        );
+                      })}
+                    {students.length === 0 && (
+                      <p className="text-slate-500 col-span-2">
+                        {lang === 'bn' ? 'কোনো শিক্ষার্থী তালিকা পাওয়া যায়নি।' : 'No students available.'}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <div className="sm:col-span-2 pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block mb-1 font-medium">
@@ -1222,30 +1250,13 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                       value={form.portalPassword}
                       onChange={(e) => setForm({ ...form, portalPassword: e.target.value })}
                       placeholder={editing ? 'Leave blank to keep unchanged' : '••••••'}
-                      className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                      className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                     />
                     <button
                       type="button"
-                      onClick={() => setShowPortalPassword((prev) => !prev)}
-                      aria-label={
-                        showPortalPassword
-                          ? lang === 'bn'
-                            ? 'পাসওয়ার্ড লুকান'
-                            : 'Hide password'
-                          : lang === 'bn'
-                            ? 'পাসওয়ার্ড দেখুন'
-                            : 'Show password'
-                      }
-                      title={
-                        showPortalPassword
-                          ? lang === 'bn'
-                            ? 'পাসওয়ার্ড লুকান'
-                            : 'Hide password'
-                          : lang === 'bn'
-                            ? 'পাসওয়ার্ড দেখুন'
-                            : 'Show password'
-                      }
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      onClick={() => setShowPortalPassword((v) => !v)}
+                      aria-label={showPortalPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                     >
                       {showPortalPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
@@ -1290,7 +1301,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   {lang === 'bn' ? selectedTeacher.nameBn : selectedTeacher.nameEn}
                 </h2>
                 <p className="text-xs font-mono text-slate-500">
-                  {selectedTeacher.teacherCode} · {formatRoleLabel(selectedTeacher.roleType, lang)} ·{' '}
+                  {selectedTeacher.teacherCode} · {selectedTeacher.roleType} ·{' '}
                   {lang === 'bn' ? selectedTeacher.designationBn : selectedTeacher.designationEn}
                 </p>
               </div>
@@ -1309,7 +1320,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   [
                     ['biodata', lang === 'bn' ? 'বায়োডাটা ও প্রোফাইল' : 'Biodata'],
                     ['idcard', t('teacherQrCard')],
-                    ...(canMessage ? ([['message', t('messages')]] as const) : []),
+                    ['message', t('messages')],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -1327,7 +1338,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 ))}
               </div>
 
-              {canEvaluate && onStartDailyEval && selectedTeacher.roleType === 'teacher' && (
+              {onStartDailyEval && selectedTeacher.roleType === 'teacher' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1350,7 +1361,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
                   <p className="text-slate-500">{lang === 'bn' ? 'শিক্ষাগত যোগ্যতা' : 'Qualification'}</p>
                   <p className="font-semibold">{selectedTeacher.qualification || '-'}</p>
-                  <p className="text-slate-500 pt-1">{lang === 'bn' ? 'পাঠদানের বিষয় / বিভাগ' : 'Subject / Dept.'}</p>
+                  <p className="text-slate-500 pt-1">{lang === 'bn' ? 'পাঠদানের বিষয়' : 'Subject'}</p>
                   <p className="font-semibold">{selectedTeacher.subject}</p>
                   <p className="text-slate-500 pt-1">{lang === 'bn' ? 'নির্ধারিত শ্রেণি' : 'Assigned Classes'}</p>
                   <p>{(selectedTeacher.assignedClasses || []).join(', ') || '-'}</p>
@@ -1361,9 +1372,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 </div>
                 <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
                   <p className="text-slate-500">{lang === 'bn' ? 'ফোন ও ইমেইল' : 'Contact'}</p>
-                  <p className="font-mono">
-                    {selectedTeacher.phone === '01700000000' ? '-' : selectedTeacher.phone}
-                  </p>
+                  <p className="font-mono">{selectedTeacher.phone}</p>
                   <p className="font-mono text-slate-600 dark:text-slate-400">
                     {selectedTeacher.email || '-'}
                   </p>
@@ -1375,12 +1384,6 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   <p className="font-mono font-semibold text-emerald-800 dark:text-emerald-400">
                     {selectedTeacher.portalUserId || selectedTeacher.teacherCode}
                   </p>
-                  {selectedTeacher.linkedStudentId && (
-                    <p className="text-[11px] text-sky-700 dark:text-sky-300">
-                      {lang === 'bn' ? 'সংযুক্ত শিক্ষার্থী আইডি:' : 'Linked Student:'}{' '}
-                      <span className="font-mono">{selectedTeacher.linkedStudentId}</span>
-                    </p>
-                  )}
                 </div>
                 {(selectedTeacher.bioBn || selectedTeacher.bioEn) && (
                   <div className="sm:col-span-2 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
@@ -1400,7 +1403,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 lang={lang}
                 settings={settings}
                 person={{
-                  category: selectedTeacher.roleType,
+                  category: selectedTeacher.roleType === 'staff' ? 'staff' : 'teacher',
                   code: selectedTeacher.teacherCode,
                   nameBn: selectedTeacher.nameBn,
                   nameEn: selectedTeacher.nameEn,
@@ -1411,21 +1414,19 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   bloodGroup: selectedTeacher.bloodGroup,
                   dob: selectedTeacher.dob,
                   joiningOrAdmissionDate: selectedTeacher.joiningDate,
-                  phone: selectedTeacher.phone === '01700000000' ? '' : selectedTeacher.phone,
+                  phone: selectedTeacher.phone,
                   address: selectedTeacher.address,
                   qrToken: activeToken?.token,
                 }}
                 qrDataUrl={qrDataUrl}
-                onRegenerateQr={
-                  canManageTeachers ? () => handleRegenerateTeacherQr(selectedTeacher) : undefined
-                }
+                onRegenerateQr={() => handleRegenerateTeacherQr(selectedTeacher)}
                 qrActionLabel={
                   activeToken ? t('regenerateQr') : lang === 'bn' ? 'QR তৈরি করুন' : 'Issue QR Token'
                 }
               />
             )}
 
-            {profileTab === 'message' && canMessage && (
+            {profileTab === 'message' && (
               <div className="space-y-4 text-xs">
                 <form
                   onSubmit={handleSendMessage}

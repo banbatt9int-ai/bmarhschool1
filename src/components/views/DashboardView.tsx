@@ -12,7 +12,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { useT } from '../../i18n/translations';
-import { formatRoleLabel, hasPermission } from '../../lib/permissions';
+import { getCategoryLabel, hasPermission } from '../../lib/permissions';
 import type { PendingOperation } from '../../lib/offlineSync';
 import type {
   AttendanceEvent,
@@ -20,8 +20,8 @@ import type {
   Language,
   Notice,
   NotificationQueueItem,
-  PermissionKey,
   ScannerDevice,
+  SchoolSettings,
   StudentFee,
   StudentPrivateRecord,
   TeacherPrivateRecord,
@@ -31,7 +31,7 @@ import type {
 interface DashboardViewProps {
   lang: Language;
   user: UserAccount;
-  permissions?: Set<PermissionKey>;
+  settings: SchoolSettings;
   students: StudentPrivateRecord[];
   teachers: TeacherPrivateRecord[];
   attendance: AttendanceEvent[];
@@ -42,7 +42,6 @@ interface DashboardViewProps {
   notifications: NotificationQueueItem[];
   pendingOps: PendingOperation[];
   isOffline: boolean;
-  isCredentialSession?: boolean;
   syncing: boolean;
   seeding: boolean;
   onSyncNow: () => void;
@@ -53,7 +52,7 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   lang,
   user,
-  permissions,
+  settings,
   students,
   teachers,
   attendance,
@@ -64,7 +63,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   notifications,
   pendingOps,
   isOffline,
-  isCredentialSession = false,
   syncing,
   seeding,
   onSyncNow,
@@ -80,20 +78,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const totalCollected = fees.reduce((sum, f) => sum + (f.amountPaid || 0), 0);
   const pendingNotifs = notifications.filter((n) => n.status === 'Pending' || n.status === 'Failed').length;
 
-  const isAdmin = !isCredentialSession && (user.role === 'super_admin' || user.role === 'school_admin');
-  const canStudents = hasPermission(permissions, 'view_students') || hasPermission(permissions, 'manage_students');
-  const canTeachers = hasPermission(permissions, 'view_teachers') || hasPermission(permissions, 'manage_teachers');
-  const canScanner =
-    hasPermission(permissions, 'qr_scan') ||
-    hasPermission(permissions, 'view_attendance_log') ||
-    hasPermission(permissions, 'manage_scanner_devices');
-  const canEval = hasPermission(permissions, 'daily_evaluation');
-  const canFinance =
-    hasPermission(permissions, 'view_fees') ||
-    hasPermission(permissions, 'collect_fees') ||
-    hasPermission(permissions, 'manage_cashbook');
-  const canSettings =
-    hasPermission(permissions, 'manage_settings') || hasPermission(permissions, 'manage_permissions');
+  const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
+  const canStudents = hasPermission(user, settings, 'students_view');
+  const canTeachers = hasPermission(user, settings, 'teachers_manage');
+  const canScanner = hasPermission(user, settings, 'qr_scan') || hasPermission(user, settings, 'scanner_status');
+  const canEval = hasPermission(user, settings, 'daily_eval') || hasPermission(user, settings, 'class_attendance');
+  const canFinance = hasPermission(user, settings, 'finance_fees') || hasPermission(user, settings, 'finance_ledger');
+  const canSettings = hasPermission(user, settings, 'settings_manage') || hasPermission(user, settings, 'system_settings');
 
   return (
     <div className="space-y-8">
@@ -104,8 +95,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
             {lang === 'bn'
-              ? `স্বাগতম, ${user.displayName} (${formatRoleLabel(user.role, lang)})`
-              : `Welcome, ${user.displayName} (${formatRoleLabel(user.role, lang)})`}
+              ? `স্বাগতম, ${user.displayName} (${getCategoryLabel(user.role, lang)})`
+              : `Welcome, ${user.displayName} (${getCategoryLabel(user.role, lang)})`}
           </p>
         </div>
 
@@ -126,19 +117,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           )}
 
-          {!isCredentialSession && (
-            <button
-              type="button"
-              disabled={isOffline || syncing || pendingOps.length === 0}
-              onClick={onSyncNow}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 transition-colors whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              {pendingOps.length > 0
-                ? `${t('syncNow')} (${pendingOps.length})`
-                : t('syncedAll')}
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={isOffline || syncing || pendingOps.length === 0}
+            onClick={onSyncNow}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            {pendingOps.length > 0
+              ? `${t('syncNow')} (${pendingOps.length})`
+              : t('syncedAll')}
+          </button>
         </div>
       </div>
 
@@ -176,10 +165,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </button>
         )}
 
-        {(canScanner || hasPermission(permissions, 'confirm_attendance')) && (
+        {canScanner && (
           <button
             type="button"
-            onClick={() => canScanner ? onNavigate('qrScanner') : onNavigate('myPortal')}
+            onClick={() => onNavigate('qrScanner')}
             className="text-left p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-700/50 transition-colors flex items-center justify-between"
           >
             <div>

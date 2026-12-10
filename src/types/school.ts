@@ -9,49 +9,18 @@ export type UserRole =
   | 'receptionist'
   | 'student'
   | 'parent'
-  | 'scanner_device';
+  | 'scanner';
 
-export type TeacherStaffCategory =
+export type TeacherRoleType =
   | 'teacher'
+  | 'staff'
   | 'accountant'
   | 'receptionist'
   | 'parent'
-  | 'scanner_device'
-  | 'staff';
-
-export type PermissionKey =
-  | 'view_dashboard'
-  | 'view_my_portal'
-  | 'view_library'
-  | 'manage_library'
-  | 'view_students'
-  | 'manage_students'
-  | 'delete_students'
-  | 'view_student_sensitive'
-  | 'guardian_communication'
-  | 'view_teachers'
-  | 'manage_teachers'
-  | 'confirm_attendance'
-  | 'daily_evaluation'
-  | 'view_exams'
-  | 'enter_marks'
-  | 'publish_marks'
-  | 'delete_marks'
-  | 'view_fees'
-  | 'collect_fees'
-  | 'view_receipts'
-  | 'manage_cashbook'
-  | 'qr_scan'
-  | 'view_attendance_log'
-  | 'manage_scanner_devices'
-  | 'manage_notices'
-  | 'manage_settings'
-  | 'manage_permissions';
-
-export interface UserPermissionOverride {
-  allow?: PermissionKey[];
-  deny?: PermissionKey[];
-}
+  | 'scanner'
+  | 'head_teacher'
+  | 'school_admin'
+  | 'super_admin';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'banbatt9int@gmail.com';
 
@@ -74,12 +43,16 @@ export interface UserAccount {
   email: string;
   role: UserRole;
   linkedStudentId?: string;
+  linkedStudentIds?: string[];
   linkedTeacherId?: string;
   photoUrl?: string;
-  customPermissions?: PermissionKey[];
-  customRestrictions?: PermissionKey[];
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface UserPermissionOverride {
+  allow?: string[];
+  deny?: string[];
 }
 
 export interface SchoolSettings {
@@ -112,7 +85,7 @@ export interface SchoolSettings {
   headTeacherPhone?: string;
   staffAlertPhones?: string;
   whatsappTemplates?: WhatsAppTemplates;
-  rolePermissions?: Partial<Record<UserRole, PermissionKey[]>>;
+  rolePermissions?: Partial<Record<UserRole, string[]>>;
   userPermissionOverrides?: Record<string, UserPermissionOverride>;
   updatedBy?: string;
   updatedAt?: unknown;
@@ -212,6 +185,7 @@ export interface StudentPrivateRecord {
   emergencyContact?: string;
   birthRegNo?: string;
   portalUserId?: string;
+  parentPortalUserId?: string;
   status: 'Active' | 'Leave' | 'Transferred';
   ownerUid?: string;
   parentUid?: string;
@@ -223,7 +197,7 @@ export interface StudentPrivateRecord {
 export interface TeacherPublicProfile {
   id: string;
   teacherCode: string;
-  roleType?: TeacherStaffCategory;
+  roleType?: TeacherRoleType;
   nameBn: string;
   nameEn: string;
   designationBn: string;
@@ -245,8 +219,7 @@ export interface TeacherPublicProfile {
 export interface TeacherPrivateRecord {
   id: string;
   teacherCode: string;
-  roleType: TeacherStaffCategory;
-  linkedStudentId?: string;
+  roleType: TeacherRoleType;
   nameBn: string;
   nameEn: string;
   designationBn: string;
@@ -262,6 +235,7 @@ export interface TeacherPrivateRecord {
   bioBn?: string;
   bioEn?: string;
   portalUserId?: string;
+  linkedStudentIds?: string[];
   phone: string;
   email?: string;
   salaryAmount?: number;
@@ -278,7 +252,7 @@ export interface TeacherPrivateRecord {
 export interface QrToken {
   id: string;
   token: string;
-  holderType?: 'student' | TeacherStaffCategory;
+  holderType?: 'student' | TeacherRoleType;
   studentId: string;
   studentCode: string;
   nameBn: string;
@@ -313,7 +287,7 @@ export interface ScannerDevice {
 
 export interface AttendanceEvent {
   id: string;
-  personType?: 'student' | TeacherStaffCategory;
+  personType?: 'student' | TeacherRoleType;
   studentId: string;
   studentCode: string;
   studentNameBn: string;
@@ -462,7 +436,7 @@ export interface SchoolMessage {
   senderUid: string;
   senderName: string;
   senderRole: string;
-  recipientType: 'teacher' | 'accountant' | 'receptionist' | 'parent' | 'scanner_device' | 'staff' | 'student' | 'all_staff';
+  recipientType: 'student' | 'all_staff' | TeacherRoleType;
   recipientId: string;
   recipientUid?: string;
   recipientName: string;

@@ -19,11 +19,10 @@ import {
   Plus,
   Shield,
 } from 'lucide-react';
-import { deleteDoc, doc, getDoc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
   activeFirebaseConfig,
   auth,
-  createFirebaseEmailUser,
   db,
   handleFirestoreError,
   isCustomFirebaseConfig,
@@ -31,17 +30,16 @@ import {
   testFirebaseConfigConnection,
   type FirebaseRuntimeConfig,
 } from '../../lib/firebase';
-import {
-  ALL_PERMISSION_META,
-  CONFIGURABLE_PORTAL_ROLES,
-  DEFAULT_ROLE_PERMISSIONS,
-  formatRoleLabel,
-  hasPermission,
-  normalizePortalRole,
-  resolveUserPermissions,
-  sanitizePermissionList,
-} from '../../lib/permissions';
 import { useT } from '../../i18n/translations';
+import {
+  getCategoryLabel,
+  getRoleDefaultPermissions,
+  getRoleEffectivePermissions,
+  hasPermission,
+  MANAGEABLE_ROLES,
+  PERMISSION_CATALOG,
+  type PermissionKey,
+} from '../../lib/permissions';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import {
   formatWhatsappNumber,
@@ -57,7 +55,6 @@ import {
   type AuditLog,
   type Language,
   type NotificationQueueItem,
-  type PermissionKey,
   type QrToken,
   type SchoolSettings,
   type StudentPrivateRecord,
@@ -66,23 +63,19 @@ import {
   type UserRole,
 } from '../../types/school';
 
-interface PortalCredentialItem {
+interface PortalCredentialSummary {
+  key: string;
   userId: string;
-  role: string;
+  role: UserRole;
   recordId: string;
-  linkedStudentId?: string;
-  displayName: string;
-  className?: string;
-  section?: string;
-  subject?: string;
-  customPermissions?: PermissionKey[];
-  customRestrictions?: PermissionKey[];
+  displayName?: string;
+  linkedStudentIds?: string[];
+  updatedAt?: string;
 }
 
 interface SettingsAndLogsViewProps {
   lang: Language;
   user: UserAccount;
-  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   usersList: UserAccount[];
   students: StudentPrivateRecord[];
@@ -92,30 +85,16 @@ interface SettingsAndLogsViewProps {
   auditLogs: AuditLog[];
   serverCapabilities: { cloudinarySignedReady: boolean; whatsappReady: boolean };
   portalToken?: string | null;
-  onPortalRefresh?: () => Promise<void>;
+  onPortalSyncSuccess?: () => void | Promise<void>;
   onCapabilitiesChange?: (caps: {
     cloudinarySignedReady: boolean;
     whatsappReady: boolean;
   }) => void;
 }
 
-function buildRolePermDraft(
-  configured?: Partial<Record<UserRole, PermissionKey[]>>
-): Record<UserRole, PermissionKey[]> {
-  const draft = {} as Record<UserRole, PermissionKey[]>;
-  for (const r of CONFIGURABLE_PORTAL_ROLES) {
-    const raw = configured?.[r];
-    draft[r] = Array.isArray(raw)
-      ? sanitizePermissionList(raw)
-      : [...(DEFAULT_ROLE_PERMISSIONS[r] || [])];
-  }
-  return draft;
-}
-
 export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   lang,
   user,
-  permissions,
   settings,
   usersList,
   students,
@@ -125,18 +104,14 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   auditLogs,
   serverCapabilities,
   portalToken,
-  onPortalRefresh,
+  onPortalSyncSuccess,
   onCapabilitiesChange,
 }) => {
   const t = useT(lang);
-  const perms = permissions || resolveUserPermissions(user, settings);
-  const usePortalProxy = Boolean(portalToken && !auth.currentUser);
-  const isSuperAdmin = user.role === 'super_admin';
-  const isAdmin = isSuperAdmin || user.role === 'school_admin';
-  const isHeadOrAdmin = isAdmin || user.role === 'head_teacher';
-  const canManageSettings = hasPermission(perms, 'manage_settings') && !usePortalProxy;
-  const canManagePermissions = hasPermission(perms, 'manage_permissions') || isHeadOrAdmin;
-
+  const canManageSystem = hasPermission(user, settings, 'system_settings');
+  const canManageSettings = canManageSystem || hasPermission(user, settings, 'settings_manage');
+  const isSuperAdmin = user.role === 'super_admin' || canManageSystem;
+  const isAdmin = isSuperAdmin || user.role === 'school_admin' || user.role === 'head_teacher';
   const [confirmClearWhatsapp, setConfirmClearWhatsapp] = useState(false);
   const [confirmClearAudit, setConfirmClearAudit] = useState(false);
   const [confirmDeleteUserUid, setConfirmDeleteUserUid] = useState<string | null>(null);
@@ -145,33 +120,17 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   const [waComposeMsg, setWaComposeMsg] = useState('');
   const [waSending, setWaSending] = useState(false);
   const [waFeedback, setWaFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [portalCreds, setPortalCreds] = useState<PortalCredentialSummary[]>([]);
+  const [portalCredsLoading, setPortalCredsLoading] = useState(false);
+  const [overrideTarget, setOverrideTarget] = useState<{
+    key: string;
+    label: string;
+    role: UserRole;
+  } | null>(null);
 
   const [subTab, setSubTab] = useState<
     'general' | 'integrations' | 'firebase' | 'whatsapp' | 'roles' | 'audit'
-  >(!canManageSettings && canManagePermissions ? 'roles' : 'general');
-
-  // Dynamic RBAC Matrix & Per-User Overrides state
-  const [selectedMatrixRole, setSelectedMatrixRole] = useState<UserRole>('teacher');
-  const [rolePermDraft, setRolePermDraft] = useState<Record<UserRole, PermissionKey[]>>(() =>
-    buildRolePermDraft(settings.rolePermissions)
-  );
-  const [portalCredentials, setPortalCredentials] = useState<PortalCredentialItem[]>([]);
-  const [portalCredsLoading, setPortalCredsLoading] = useState(false);
-  const [selectedOverrideKey, setSelectedOverrideKey] = useState<string>('');
-  const [overrideAllow, setOverrideAllow] = useState<PermissionKey[]>([]);
-  const [overrideDeny, setOverrideDeny] = useState<PermissionKey[]>([]);
-  const [savingPerms, setSavingPerms] = useState(false);
-  const [showCreateFbUser, setShowCreateFbUser] = useState(false);
-  const [creatingFbUser, setCreatingFbUser] = useState(false);
-  const [showNewFbPassword, setShowNewFbPassword] = useState(false);
-  const [createFbUserError, setCreateFbUserError] = useState<string | null>(null);
-  const [fbUserForm, setFbUserForm] = useState({
-    displayName: '',
-    email: '',
-    password: '',
-    role: 'teacher' as UserRole,
-    linkSelection: 'none',
-  });
+  >('general');
   const [form, setForm] = useState<SchoolSettings>({
     ...settings,
     weeklyHolidays: settings.weeklyHolidays ?? [5],
@@ -228,87 +187,27 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         ...DEFAULT_WHATSAPP_TEMPLATES,
         ...(settings.whatsappTemplates || {}),
       },
+      rolePermissions: settings.rolePermissions || {},
+      userPermissionOverrides: settings.userPermissionOverrides || {},
     });
-    setRolePermDraft(buildRolePermDraft(settings.rolePermissions));
   }, [settings]);
 
-  useEffect(() => {
-    if (!canManageSettings && canManagePermissions && subTab !== 'roles') {
-      setSubTab('roles');
-    } else if (!canManagePermissions && subTab === 'roles' && canManageSettings) {
-      setSubTab('general');
-    }
-  }, [canManageSettings, canManagePermissions, subTab]);
-
-  const loadPortalCredentials = async () => {
-    if (!canManagePermissions) return;
-    setPortalCredsLoading(true);
-    try {
-      const authToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
-      if (!authToken) return;
-      const resp = await fetch('/api/admin/portal-credentials', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      if (!resp.ok) return;
-      const data = (await resp.json()) as { credentials?: PortalCredentialItem[] };
-      if (Array.isArray(data.credentials)) {
-        setPortalCredentials(data.credentials);
-      }
-    } catch {
-      // ignore fetch errors
-    } finally {
-      setPortalCredsLoading(false);
-    }
+  const getActorToken = async (): Promise<string | null> => {
+    if (portalToken) return portalToken;
+    return auth.currentUser?.getIdToken().catch(() => null) || null;
   };
 
   useEffect(() => {
-    if (subTab === 'roles' && canManagePermissions) {
-      void loadPortalCredentials();
-    }
-  }, [subTab, canManagePermissions, portalToken]);
-
-  // Synchronize selectedOverrideKey and its allow/deny arrays when user selection changes
-  useEffect(() => {
-    if (!selectedOverrideKey) {
-      setOverrideAllow([]);
-      setOverrideDeny([]);
-      return;
-    }
-    const overrides = settings.userPermissionOverrides || {};
-    if (selectedOverrideKey.startsWith('fb:')) {
-      const uid = selectedOverrideKey.slice(3);
-      const target = usersList.find((u) => u.uid === uid);
-      const ov = overrides[uid];
-      setOverrideAllow(
-        sanitizePermissionList([...(ov?.allow || []), ...(target?.customPermissions || [])])
-      );
-      setOverrideDeny(
-        sanitizePermissionList([...(ov?.deny || []), ...(target?.customRestrictions || [])])
-      );
-    } else if (selectedOverrideKey.startsWith('cred:')) {
-      const credId = selectedOverrideKey.slice(5);
-      const cred = portalCredentials.find((c) => c.userId === credId);
-      const ov = overrides[credId] || overrides[credId.toLowerCase()];
-      setOverrideAllow(
-        sanitizePermissionList([...(ov?.allow || []), ...(cred?.customPermissions || [])])
-      );
-      setOverrideDeny(
-        sanitizePermissionList([...(ov?.deny || []), ...(cred?.customRestrictions || [])])
-      );
-    }
-  }, [selectedOverrideKey, settings.userPermissionOverrides, usersList, portalCredentials]);
-
-  useEffect(() => {
-    if (!isSuperAdmin || subTab !== 'integrations') return;
+    if (!canManageSystem || subTab !== 'integrations') return;
     let cancelled = false;
 
     const loadIntegrations = async () => {
       setIntegrationsLoading(true);
       try {
-        const idToken = await auth.currentUser?.getIdToken();
-        if (!idToken) return;
+        const token = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
+        if (!token) return;
         const resp = await fetch('/api/admin/integrations', {
-          headers: { Authorization: `Bearer ${idToken}` },
+          headers: { Authorization: `Bearer ${token}` },
         });
         if (!resp.ok || cancelled) return;
         const data = (await resp.json()) as {
@@ -348,64 +247,215 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isSuperAdmin, subTab]);
+  }, [canManageSystem, subTab, portalToken]);
+
+  useEffect(() => {
+    if (subTab !== 'roles') return;
+    let cancelled = false;
+    const loadPortalCreds = async () => {
+      setPortalCredsLoading(true);
+      try {
+        const token = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
+        if (!token) return;
+        const resp = await fetch('/api/admin/portal-credentials', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!resp.ok || cancelled) return;
+        const data = (await resp.json()) as { credentials?: PortalCredentialSummary[] };
+        if (!cancelled && Array.isArray(data.credentials)) {
+          setPortalCreds(data.credentials);
+        }
+      } catch {
+        // ignore network error
+      } finally {
+        if (!cancelled) setPortalCredsLoading(false);
+      }
+    };
+    void loadPortalCreds();
+    return () => {
+      cancelled = true;
+    };
+  }, [subTab, portalToken]);
+
+  const buildSettingsPayload = (overridePermissions?: {
+    rolePermissions?: Partial<Record<UserRole, string[]>>;
+    userPermissionOverrides?: Record<
+      string,
+      { allow?: string[]; deny?: string[] }
+    >;
+  }): Record<string, unknown> => {
+    const base: Record<string, unknown> = {
+      nameBn: form.nameBn.trim(),
+      nameEn: form.nameEn.trim(),
+      eiin: form.eiin.trim(),
+      established: (form.established || '1986').trim(),
+      addressBn: (form.addressBn || '').trim(),
+      addressEn: (form.addressEn || '').trim(),
+      phone: (form.phone || '').trim(),
+      email: (form.email || '').trim(),
+      website: (form.website || '').trim(),
+      logoUrl: form.logoUrl || '',
+      headTeacherNameBn: (form.headTeacherNameBn || '').trim(),
+      headTeacherNameEn: (form.headTeacherNameEn || '').trim(),
+      headTeacherPhotoUrl: form.headTeacherPhotoUrl || '',
+      missionBn: (form.missionBn || '').trim(),
+      missionEn: (form.missionEn || '').trim(),
+      aboutBn: (form.aboutBn || '').trim(),
+      aboutEn: (form.aboutEn || '').trim(),
+      academicYear: form.academicYear.trim(),
+      lateEntryTime: form.lateEntryTime || '08:15',
+      earlyExitTime: form.earlyExitTime || '13:30',
+      duplicateScanWindowSec: Number(form.duplicateScanWindowSec) || 120,
+      weeklyHolidays: Array.from(
+        new Set((form.weeklyHolidays ?? [5]).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+      ).sort((a, b) => a - b),
+      holidayDates: Array.from(
+        new Set((form.holidayDates ?? []).map((s) => s.trim()).filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s)))
+      )
+        .sort()
+        .slice(0, 150),
+      cloudinaryCloudName: (form.cloudinaryCloudName || '').trim(),
+      cloudinaryUploadPreset: (form.cloudinaryUploadPreset || '').trim(),
+      whatsappEnabled: Boolean(form.whatsappEnabled),
+      headTeacherPhone: (form.headTeacherPhone || '').trim().slice(0, 40),
+      staffAlertPhones: (form.staffAlertPhones || '').trim().slice(0, 300),
+      whatsappTemplates: {
+        studentEntryBn: (form.whatsappTemplates?.studentEntryBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentEntryBn).trim().slice(0, 600),
+        studentExitBn: (form.whatsappTemplates?.studentExitBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentExitBn).trim().slice(0, 600),
+        staffScanBn: (form.whatsappTemplates?.staffScanBn ?? DEFAULT_WHATSAPP_TEMPLATES.staffScanBn).trim().slice(0, 600),
+        homeworkIncompleteBn: (form.whatsappTemplates?.homeworkIncompleteBn ?? DEFAULT_WHATSAPP_TEMPLATES.homeworkIncompleteBn).trim().slice(0, 600),
+        classAbsentGuardianBn: (form.whatsappTemplates?.classAbsentGuardianBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentGuardianBn).trim().slice(0, 600),
+        classAbsentHeadBn: (form.whatsappTemplates?.classAbsentHeadBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentHeadBn).trim().slice(0, 600),
+        noticeAlertBn: (form.whatsappTemplates?.noticeAlertBn ?? DEFAULT_WHATSAPP_TEMPLATES.noticeAlertBn).trim().slice(0, 600),
+        directMessageBn: (form.whatsappTemplates?.directMessageBn ?? DEFAULT_WHATSAPP_TEMPLATES.directMessageBn).trim().slice(0, 600),
+      },
+    };
+    if (canManageSystem) {
+      base.rolePermissions = overridePermissions?.rolePermissions ?? form.rolePermissions ?? {};
+      base.userPermissionOverrides =
+        overridePermissions?.userPermissionOverrides ?? form.userPermissionOverrides ?? {};
+    } else {
+      if (settings.rolePermissions) base.rolePermissions = settings.rolePermissions;
+      if (settings.userPermissionOverrides) {
+        base.userPermissionOverrides = settings.userPermissionOverrides;
+      }
+    }
+    return base;
+  };
+
+  const persistPermissionsMatrix = async (
+    nextRolePermissions: Partial<Record<UserRole, string[]>>,
+    nextUserOverrides: Record<string, { allow?: string[]; deny?: string[] }>,
+    successMsg?: string
+  ) => {
+    if (!canManageSystem) return;
+    setSaving(true);
+    setStatusMessage(null);
+    try {
+      const payload = buildSettingsPayload({
+        rolePermissions: nextRolePermissions,
+        userPermissionOverrides: nextUserOverrides,
+      });
+
+      if (portalToken) {
+        const resp = await fetch('/api/portal/settings', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            payload: {
+              ...payload,
+              updatedBy: user.uid,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        });
+        const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!resp.ok || !rJson.ok) {
+          throw new Error(rJson.error || 'Failed to update permissions.');
+        }
+        await onPortalSyncSuccess?.();
+      } else {
+        const batch = writeBatch(db);
+        const now = serverTimestamp();
+        batch.set(doc(db, 'school_settings', 'main'), {
+          ...payload,
+          updatedBy: user.uid,
+          updatedAt: now,
+        });
+        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+          action: 'UPDATE_PERMISSIONS',
+          module: 'school_settings',
+          targetId: 'main',
+          summary: 'Updated role or user-level permission matrix',
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: user.role,
+          createdAt: now,
+        });
+        await batch.commit();
+      }
+      setStatusMessage({
+        ok: true,
+        text:
+          successMsg ||
+          (lang === 'bn'
+            ? 'অনুমতি (Permissions) সফলভাবে সংরক্ষিত হয়েছে।'
+            : 'Permissions saved successfully.'),
+      });
+    } catch (err) {
+      if (portalToken) {
+        setStatusMessage({
+          ok: false,
+          text: err instanceof Error ? err.message : 'Failed to save permissions.',
+        });
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'school_settings/main');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setStatusMessage(null);
     try {
+      const payload = buildSettingsPayload();
+      if (portalToken) {
+        const resp = await fetch('/api/portal/settings', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            payload: {
+              ...payload,
+              updatedBy: user.uid,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        });
+        const rJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!resp.ok || !rJson.ok) {
+          throw new Error(rJson.error || 'Failed to save school settings.');
+        }
+        await onPortalSyncSuccess?.();
+        setStatusMessage({
+          ok: true,
+          text: lang === 'bn' ? 'স্কুল সেটিংস সংরক্ষিত হয়েছে।' : 'School settings saved.',
+        });
+        return;
+      }
+
       const batch = writeBatch(db);
       const now = serverTimestamp();
       batch.set(doc(db, 'school_settings', 'main'), {
-        nameBn: form.nameBn.trim(),
-        nameEn: form.nameEn.trim(),
-        eiin: form.eiin.trim(),
-        established: (form.established || '1986').trim(),
-        addressBn: (form.addressBn || '').trim(),
-        addressEn: (form.addressEn || '').trim(),
-        phone: (form.phone || '').trim(),
-        email: (form.email || '').trim(),
-        website: (form.website || '').trim(),
-        logoUrl: form.logoUrl || '',
-        headTeacherNameBn: (form.headTeacherNameBn || '').trim(),
-        headTeacherNameEn: (form.headTeacherNameEn || '').trim(),
-        headTeacherPhotoUrl: form.headTeacherPhotoUrl || '',
-        missionBn: (form.missionBn || '').trim(),
-        missionEn: (form.missionEn || '').trim(),
-        aboutBn: (form.aboutBn || '').trim(),
-        aboutEn: (form.aboutEn || '').trim(),
-        academicYear: form.academicYear.trim(),
-        lateEntryTime: form.lateEntryTime || '08:15',
-        earlyExitTime: form.earlyExitTime || '13:30',
-        duplicateScanWindowSec: Number(form.duplicateScanWindowSec) || 120,
-        weeklyHolidays: Array.from(
-          new Set((form.weeklyHolidays ?? [5]).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
-        ).sort((a, b) => a - b),
-        holidayDates: Array.from(
-          new Set((form.holidayDates ?? []).map((s) => s.trim()).filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s)))
-        )
-          .sort()
-          .slice(0, 150),
-        cloudinaryCloudName: (form.cloudinaryCloudName || '').trim(),
-        cloudinaryUploadPreset: (form.cloudinaryUploadPreset || '').trim(),
-        whatsappEnabled: Boolean(form.whatsappEnabled),
-        headTeacherPhone: (form.headTeacherPhone || '').trim().slice(0, 40),
-        staffAlertPhones: (form.staffAlertPhones || '').trim().slice(0, 300),
-        whatsappTemplates: {
-          studentEntryBn: (form.whatsappTemplates?.studentEntryBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentEntryBn).trim().slice(0, 600),
-          studentExitBn: (form.whatsappTemplates?.studentExitBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentExitBn).trim().slice(0, 600),
-          staffScanBn: (form.whatsappTemplates?.staffScanBn ?? DEFAULT_WHATSAPP_TEMPLATES.staffScanBn).trim().slice(0, 600),
-          homeworkIncompleteBn: (form.whatsappTemplates?.homeworkIncompleteBn ?? DEFAULT_WHATSAPP_TEMPLATES.homeworkIncompleteBn).trim().slice(0, 600),
-          classAbsentGuardianBn: (form.whatsappTemplates?.classAbsentGuardianBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentGuardianBn).trim().slice(0, 600),
-          classAbsentHeadBn: (form.whatsappTemplates?.classAbsentHeadBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentHeadBn).trim().slice(0, 600),
-          noticeAlertBn: (form.whatsappTemplates?.noticeAlertBn ?? DEFAULT_WHATSAPP_TEMPLATES.noticeAlertBn).trim().slice(0, 600),
-          directMessageBn: (form.whatsappTemplates?.directMessageBn ?? DEFAULT_WHATSAPP_TEMPLATES.directMessageBn).trim().slice(0, 600),
-        },
-        ...(settings.rolePermissions ? { rolePermissions: settings.rolePermissions } : {}),
-        ...(settings.userPermissionOverrides
-          ? { userPermissionOverrides: settings.userPermissionOverrides }
-          : {}),
+        ...payload,
         updatedBy: user.uid,
         updatedAt: now,
       });
@@ -425,7 +475,14 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         text: lang === 'bn' ? 'স্কুল সেটিংস সংরক্ষিত হয়েছে।' : 'School settings saved.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'school_settings/main');
+      if (portalToken) {
+        setStatusMessage({
+          ok: false,
+          text: err instanceof Error ? err.message : 'Failed to save school settings.',
+        });
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'school_settings/main');
+      }
     } finally {
       setSaving(false);
     }
@@ -433,11 +490,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
   const handleSaveIntegrations = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuperAdmin) return;
+    if (!canManageSystem) return;
     setSaving(true);
     setStatusMessage(null);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
+      const idToken = await getActorToken();
       if (!idToken) throw new Error('Authentication token unavailable.');
 
       const resp = await fetch('/api/admin/integrations', {
@@ -472,70 +529,49 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         throw new Error(result.error || 'Failed to save integration credentials.');
       }
 
-      // Sync non-secret public Cloudinary settings & immutable audit log to Firestore
-      const batch = writeBatch(db);
-      const now = serverTimestamp();
+      // Sync non-secret public Cloudinary settings & immutable audit log
       const publicCloudName =
         integForm.viteCloudinaryCloudName.trim() || integForm.cloudinaryCloudName.trim();
-      batch.set(doc(db, 'school_settings', 'main'), {
-        nameBn: form.nameBn.trim(),
-        nameEn: form.nameEn.trim(),
-        eiin: form.eiin.trim(),
-        established: (form.established || '1986').trim(),
-        addressBn: (form.addressBn || '').trim(),
-        addressEn: (form.addressEn || '').trim(),
-        phone: (form.phone || '').trim(),
-        email: (form.email || '').trim(),
-        website: (form.website || '').trim(),
-        logoUrl: form.logoUrl || '',
-        headTeacherNameBn: (form.headTeacherNameBn || '').trim(),
-        headTeacherNameEn: (form.headTeacherNameEn || '').trim(),
-        headTeacherPhotoUrl: form.headTeacherPhotoUrl || '',
-        missionBn: (form.missionBn || '').trim(),
-        missionEn: (form.missionEn || '').trim(),
-        aboutBn: (form.aboutBn || '').trim(),
-        aboutEn: (form.aboutEn || '').trim(),
-        academicYear: form.academicYear.trim(),
-        lateEntryTime: form.lateEntryTime || '08:15',
-        earlyExitTime: form.earlyExitTime || '13:30',
-        duplicateScanWindowSec: Number(form.duplicateScanWindowSec) || 120,
-        weeklyHolidays: Array.from(
-          new Set((form.weeklyHolidays ?? [5]).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
-        ).sort((a, b) => a - b),
-        holidayDates: Array.from(
-          new Set((form.holidayDates ?? []).map((s) => s.trim()).filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s)))
-        )
-          .sort()
-          .slice(0, 150),
-        cloudinaryCloudName: publicCloudName,
-        cloudinaryUploadPreset: integForm.cloudinaryUploadPreset.trim(),
-        whatsappEnabled: Boolean(form.whatsappEnabled),
-        headTeacherPhone: (form.headTeacherPhone || '').trim().slice(0, 40),
-        staffAlertPhones: (form.staffAlertPhones || '').trim().slice(0, 300),
-        whatsappTemplates: {
-          studentEntryBn: (form.whatsappTemplates?.studentEntryBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentEntryBn).trim().slice(0, 600),
-          studentExitBn: (form.whatsappTemplates?.studentExitBn ?? DEFAULT_WHATSAPP_TEMPLATES.studentExitBn).trim().slice(0, 600),
-          staffScanBn: (form.whatsappTemplates?.staffScanBn ?? DEFAULT_WHATSAPP_TEMPLATES.staffScanBn).trim().slice(0, 600),
-          homeworkIncompleteBn: (form.whatsappTemplates?.homeworkIncompleteBn ?? DEFAULT_WHATSAPP_TEMPLATES.homeworkIncompleteBn).trim().slice(0, 600),
-          classAbsentGuardianBn: (form.whatsappTemplates?.classAbsentGuardianBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentGuardianBn).trim().slice(0, 600),
-          classAbsentHeadBn: (form.whatsappTemplates?.classAbsentHeadBn ?? DEFAULT_WHATSAPP_TEMPLATES.classAbsentHeadBn).trim().slice(0, 600),
-          noticeAlertBn: (form.whatsappTemplates?.noticeAlertBn ?? DEFAULT_WHATSAPP_TEMPLATES.noticeAlertBn).trim().slice(0, 600),
-          directMessageBn: (form.whatsappTemplates?.directMessageBn ?? DEFAULT_WHATSAPP_TEMPLATES.directMessageBn).trim().slice(0, 600),
-        },
-        updatedBy: user.uid,
-        updatedAt: now,
-      });
-      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: 'UPDATE_INTEGRATION_SECRETS',
-        module: 'integrations',
-        targetId: 'cloudinary_whatsapp',
-        summary: `Updated Cloudinary (${publicCloudName || 'unset'}) and WhatsApp Cloud configuration`,
-        actorUid: user.uid,
-        actorEmail: user.email,
-        actorRole: user.role,
-        createdAt: now,
-      });
-      await batch.commit();
+      const baseSettings = buildSettingsPayload();
+      baseSettings.cloudinaryCloudName = publicCloudName;
+      baseSettings.cloudinaryUploadPreset = integForm.cloudinaryUploadPreset.trim();
+
+      if (portalToken) {
+        await fetch('/api/portal/settings', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            payload: {
+              ...baseSettings,
+              updatedBy: user.uid,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        });
+        await onPortalSyncSuccess?.();
+      } else {
+        const batch = writeBatch(db);
+        const now = serverTimestamp();
+        batch.set(doc(db, 'school_settings', 'main'), {
+          ...baseSettings,
+          updatedBy: user.uid,
+          updatedAt: now,
+        });
+        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+          action: 'UPDATE_INTEGRATION_SECRETS',
+          module: 'integrations',
+          targetId: 'cloudinary_whatsapp',
+          summary: `Updated Cloudinary (${publicCloudName || 'unset'}) and WhatsApp Cloud configuration`,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: user.role,
+          createdAt: now,
+        });
+        await batch.commit();
+      }
 
       setIntegForm((prev) => ({
         ...prev,
@@ -623,26 +659,28 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
 
   const handleSaveFirebase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuperAdmin) return;
+    if (!canManageSystem) return;
     setSaving(true);
     setStatusMessage(null);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
+      const idToken = await getActorToken();
       if (!idToken) throw new Error('Authentication token unavailable.');
 
-      // Write audit log in current project before switching
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: 'SWITCH_FIREBASE_CONFIG',
-        module: 'firebase_config',
-        targetId: fbForm.projectId,
-        summary: `Switched active Firebase project to ${fbForm.projectId} (DB: ${fbForm.firestoreDatabaseId || '(default)'})`,
-        actorUid: user.uid,
-        actorEmail: user.email,
-        actorRole: user.role,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit().catch(() => {});
+      if (!portalToken) {
+        // Write audit log in current project before switching
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+          action: 'SWITCH_FIREBASE_CONFIG',
+          module: 'firebase_config',
+          targetId: fbForm.projectId,
+          summary: `Switched active Firebase project to ${fbForm.projectId} (DB: ${fbForm.firestoreDatabaseId || '(default)'})`,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: user.role,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit().catch(() => {});
+      }
 
       const resp = await fetch('/api/admin/firebase-config', {
         method: 'POST',
@@ -668,10 +706,10 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   };
 
   const handleResetFirebase = async () => {
-    if (!isSuperAdmin) return;
+    if (!canManageSystem) return;
     setSaving(true);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
+      const idToken = await getActorToken();
       if (!idToken) throw new Error('Authentication token unavailable.');
       const resp = await fetch('/api/admin/firebase-config', {
         method: 'POST',
@@ -860,161 +898,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
   };
 
-  const handleCreateFirebaseUser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isAdmin || usePortalProxy) return;
-    setCreateFbUserError(null);
-    const emailTrim = fbUserForm.email.trim();
-    const displayNameTrim = fbUserForm.displayName.trim();
-    const passwordTrim = fbUserForm.password;
-    if (!emailTrim || !emailTrim.includes('@')) {
-      setCreateFbUserError(
-        lang === 'bn' ? 'সঠিক ইমেইল ঠিকানা দিন।' : 'Please enter a valid email address.'
-      );
-      return;
-    }
-    if (passwordTrim.length < 6) {
-      setCreateFbUserError(
-        lang === 'bn'
-          ? 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'
-          : 'Password must be at least 6 characters.'
-      );
-      return;
-    }
-    if (fbUserForm.role === 'super_admin' && !isSuperAdmin) {
-      setCreateFbUserError(
-        lang === 'bn'
-          ? 'শুধুমাত্র Super Admin নতুন Super Admin তৈরি করতে পারেন।'
-          : 'Only Super Admin can create a super_admin user.'
-      );
-      return;
-    }
-
-    setCreatingFbUser(true);
-    try {
-      const created = await createFirebaseEmailUser(emailTrim, passwordTrim);
-      const batch = writeBatch(db);
-      const now = serverTimestamp();
-
-      let linkedStudentId = '';
-      let linkedTeacherId = '';
-      if (fbUserForm.linkSelection.startsWith('stu:')) {
-        linkedStudentId = fbUserForm.linkSelection.slice(4);
-        const stu = students.find((s) => s.id === linkedStudentId);
-        if (stu) {
-          if (fbUserForm.role === 'parent') {
-            batch.update(doc(db, 'students', stu.id), {
-              parentUid: created.uid,
-              updatedAt: now,
-            });
-          } else {
-            batch.update(doc(db, 'students', stu.id), {
-              ownerUid: created.uid,
-              updatedAt: now,
-            });
-            qrTokens
-              .filter((q) => q.studentId === stu.id && q.active)
-              .forEach((q) => {
-                batch.update(doc(db, 'qr_tokens', q.id), {
-                  ownerUid: created.uid,
-                  updatedAt: now,
-                });
-              });
-          }
-        }
-      } else if (fbUserForm.linkSelection.startsWith('tch:')) {
-        linkedTeacherId = fbUserForm.linkSelection.slice(4);
-        const tch = teachers.find((item) => item.id === linkedTeacherId);
-        if (tch) {
-          batch.update(doc(db, 'teachers', tch.id), {
-            ownerUid: created.uid,
-            updatedAt: now,
-          });
-          qrTokens
-            .filter((q) => q.studentId === tch.id && q.active)
-            .forEach((q) => {
-              batch.update(doc(db, 'qr_tokens', q.id), {
-                ownerUid: created.uid,
-                updatedAt: now,
-              });
-            });
-        }
-      }
-
-      const finalDisplayName = (displayNameTrim || emailTrim.split('@')[0] || 'User').slice(0, 160);
-      batch.set(doc(db, 'users', created.uid), {
-        uid: created.uid,
-        displayName: finalDisplayName,
-        email: created.email,
-        role: fbUserForm.role,
-        linkedStudentId,
-        linkedTeacherId,
-        photoUrl: '',
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      if (fbUserForm.role === 'school_admin' || fbUserForm.role === 'super_admin') {
-        batch.set(doc(db, 'admins', created.uid), {
-          uid: created.uid,
-          email: created.email,
-          createdAt: now,
-        });
-      }
-
-      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
-        action: 'CREATE_FIREBASE_USER',
-        module: 'users',
-        targetId: created.uid,
-        summary: `Created Firebase Email/Password account ${created.email} (${fbUserForm.role})`.slice(0, 500),
-        actorUid: user.uid,
-        actorEmail: user.email,
-        actorRole: user.role,
-        createdAt: now,
-      });
-
-      await batch.commit();
-      setFbUserForm({
-        displayName: '',
-        email: '',
-        password: '',
-        role: 'teacher',
-        linkSelection: 'none',
-      });
-      setShowCreateFbUser(false);
-      setShowNewFbPassword(false);
-      setStatusMessage({
-        ok: true,
-        text:
-          lang === 'bn'
-            ? `${created.email} (${formatRoleLabel(fbUserForm.role, lang)}) অ্যাকাউন্ট তৈরি হয়েছে।`
-            : `Created Firebase account ${created.email} (${formatRoleLabel(fbUserForm.role, lang)}).`,
-      });
-    } catch (err) {
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: string }).code || '')
-          : '';
-      if (code === 'auth/operation-not-allowed') {
-        setCreateFbUserError(
-          lang === 'bn'
-            ? 'Firebase Console -> Authentication -> Sign-in method থেকে Email/Password প্রোভাইডার চালু করুন।'
-            : 'Enable Email/Password provider in Firebase Console -> Authentication -> Sign-in method.'
-        );
-      } else if (code === 'auth/email-already-in-use') {
-        setCreateFbUserError(
-          lang === 'bn'
-            ? 'এই ইমেইলটি আগে থেকেই Firebase Auth-এ নিবন্ধিত।'
-            : 'This email is already registered in Firebase Auth.'
-        );
-      } else {
-        setCreateFbUserError(err instanceof Error ? err.message : 'Failed to create Firebase user.');
-      }
-    } finally {
-      setCreatingFbUser(false);
-    }
-  };
-
   const handleDeleteUser = async (targetUser: UserAccount) => {
     if (!isAdmin) return;
     if (targetUser.email === BOOTSTRAP_ADMIN_EMAIL || targetUser.uid === user.uid) return;
@@ -1077,175 +960,6 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       handleFirestoreError(err, OperationType.DELETE, `users/${targetUser.uid}`);
     } finally {
       setSaving(false);
-    }
-  };
-
-  const toggleRolePermission = (role: UserRole, key: PermissionKey) => {
-    setRolePermDraft((prev) => {
-      const current = prev[role] || [];
-      const exists = current.includes(key);
-      const nextList = exists ? current.filter((k) => k !== key) : [...current, key];
-      return { ...prev, [role]: sanitizePermissionList(nextList) };
-    });
-  };
-
-  const handleSaveRolePermissions = async (overrideDraft?: Record<UserRole, PermissionKey[]>) => {
-    if (!canManagePermissions) return;
-    setSavingPerms(true);
-    setStatusMessage(null);
-    const source = overrideDraft || rolePermDraft;
-    const cleanedMap: Record<string, PermissionKey[]> = {};
-    for (const r of CONFIGURABLE_PORTAL_ROLES) {
-      cleanedMap[r] = sanitizePermissionList(source[r] || []);
-    }
-
-    try {
-      const authToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
-      if (authToken) {
-        const resp = await fetch('/api/admin/portal-permissions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({ rolePermissions: cleanedMap }),
-        });
-        if (!resp.ok) {
-          const data = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(data.error || 'Failed to update role permissions.');
-        }
-      }
-
-      if (auth.currentUser) {
-        await updateDoc(doc(db, 'school_settings', 'main'), {
-          rolePermissions: cleanedMap,
-          updatedBy: auth.currentUser.uid,
-          updatedAt: serverTimestamp(),
-        });
-      } else if (usePortalProxy) {
-        await onPortalRefresh?.();
-      }
-
-      setStatusMessage({
-        ok: true,
-        text:
-          lang === 'bn'
-            ? 'সকল ভূমিকার (Role) অনুমতি ও সীমাবদ্ধতা সংরক্ষিত হয়েছে।'
-            : 'Dynamic role permissions & restrictions saved.',
-      });
-    } catch (err) {
-      setStatusMessage({
-        ok: false,
-        text: err instanceof Error ? err.message : 'Failed to update role permissions.',
-      });
-    } finally {
-      setSavingPerms(false);
-    }
-  };
-
-  const handleResetSelectedRoleDefault = async () => {
-    const nextDraft = {
-      ...rolePermDraft,
-      [selectedMatrixRole]: [...(DEFAULT_ROLE_PERMISSIONS[selectedMatrixRole] || [])],
-    };
-    setRolePermDraft(nextDraft);
-    await handleSaveRolePermissions(nextDraft);
-  };
-
-  const setUserOverrideMode = (key: PermissionKey, mode: 'default' | 'allow' | 'deny') => {
-    setOverrideAllow((prev) => prev.filter((k) => k !== key));
-    setOverrideDeny((prev) => prev.filter((k) => k !== key));
-    if (mode === 'allow') {
-      setOverrideAllow((prev) => [...prev, key]);
-    } else if (mode === 'deny') {
-      setOverrideDeny((prev) => [...prev, key]);
-    }
-  };
-
-  const handleSaveUserOverrides = async () => {
-    if (!canManagePermissions || !selectedOverrideKey) return;
-    setSavingPerms(true);
-    setStatusMessage(null);
-
-    const cleanAllow = sanitizePermissionList(overrideAllow);
-    const cleanDeny = sanitizePermissionList(overrideDeny);
-    const nextOverrides: Record<string, { allow?: PermissionKey[]; deny?: PermissionKey[] }> = {
-      ...(settings.userPermissionOverrides || {}),
-    };
-
-    const isFb = selectedOverrideKey.startsWith('fb:');
-    const rawKey = isFb
-      ? selectedOverrideKey.slice(3)
-      : selectedOverrideKey.slice(5).trim().toLowerCase();
-
-    if (cleanAllow.length === 0 && cleanDeny.length === 0) {
-      delete nextOverrides[rawKey];
-    } else {
-      nextOverrides[rawKey] = {
-        ...(cleanAllow.length > 0 ? { allow: cleanAllow } : {}),
-        ...(cleanDeny.length > 0 ? { deny: cleanDeny } : {}),
-      };
-    }
-
-    try {
-      const authToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
-      if (authToken) {
-        const bodyPayload: Record<string, unknown> = {
-          userPermissionOverrides: nextOverrides,
-        };
-        if (!isFb) {
-          bodyPayload.portalCredentialUserId = selectedOverrideKey.slice(5);
-          bodyPayload.customPermissions = cleanAllow;
-          bodyPayload.customRestrictions = cleanDeny;
-        }
-        const resp = await fetch('/api/admin/portal-permissions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify(bodyPayload),
-        });
-        if (!resp.ok) {
-          const data = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(data.error || 'Failed to save individual permissions.');
-        }
-      }
-
-      if (auth.currentUser) {
-        await updateDoc(doc(db, 'school_settings', 'main'), {
-          userPermissionOverrides: nextOverrides,
-          updatedBy: auth.currentUser.uid,
-          updatedAt: serverTimestamp(),
-        });
-        if (isFb && isAdmin) {
-          await updateDoc(doc(db, 'users', rawKey), {
-            customPermissions: cleanAllow,
-            customRestrictions: cleanDeny,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
-        }
-      }
-
-      await loadPortalCredentials();
-      if (usePortalProxy) {
-        await onPortalRefresh?.();
-      }
-
-      setStatusMessage({
-        ok: true,
-        text:
-          lang === 'bn'
-            ? 'ব্যক্তিগত ব্যবহারকারীর বিশেষ অনুমতি ও সীমাবদ্ধতা সংরক্ষিত হয়েছে।'
-            : 'Individual user capabilities and restrictions saved.',
-      });
-    } catch (err) {
-      setStatusMessage({
-        ok: false,
-        text: err instanceof Error ? err.message : 'Failed to save user overrides.',
-      });
-    } finally {
-      setSavingPerms(false);
     }
   };
 
@@ -1341,7 +1055,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     setWaSending(true);
     setWaFeedback(null);
     try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      const idToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
       let nextStatus: NotificationQueueItem['status'] = 'Pending';
       let errorReason = '';
 
@@ -1365,20 +1079,22 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         errorReason = result.errorReason || '';
       }
 
-      const batch = writeBatch(db);
-      const patch: Record<string, unknown> = {
-        recipientPhone: formattedPhone.slice(0, 40),
-        status: nextStatus,
-        errorReason: errorReason.slice(0, 300),
-        updatedAt: serverTimestamp(),
-      };
-      if (lang === 'bn') {
-        patch.messageBn = cleanMsg;
-      } else {
-        patch.messageEn = cleanMsg;
+      if (!portalToken && auth.currentUser) {
+        const batch = writeBatch(db);
+        const patch: Record<string, unknown> = {
+          recipientPhone: formattedPhone.slice(0, 40),
+          status: nextStatus,
+          errorReason: errorReason.slice(0, 300),
+          updatedAt: serverTimestamp(),
+        };
+        if (lang === 'bn') {
+          patch.messageBn = cleanMsg;
+        } else {
+          patch.messageEn = cleanMsg;
+        }
+        batch.update(doc(db, 'notification_queue', waComposeItem.id), patch);
+        await batch.commit();
       }
-      batch.update(doc(db, 'notification_queue', waComposeItem.id), patch);
-      await batch.commit();
 
       setWaFeedback({
         ok: nextStatus === 'Sent',
@@ -1409,7 +1125,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
     try {
       const formattedPhone = formatWhatsappNumber(item.recipientPhone);
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      const idToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
       if (!idToken) return;
       const resp = await fetch('/api/whatsapp/dispatch', {
         method: 'POST',
@@ -1426,14 +1142,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         status: NotificationQueueItem['status'];
         errorReason?: string;
       };
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'notification_queue', item.id), {
-        recipientPhone: formattedPhone.slice(0, 40),
-        status: result.status || 'Pending',
-        errorReason: (result.errorReason || '').slice(0, 300),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      if (!portalToken && auth.currentUser) {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'notification_queue', item.id), {
+          recipientPhone: formattedPhone.slice(0, 40),
+          status: result.status || 'Pending',
+          errorReason: (result.errorReason || '').slice(0, 300),
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `notification_queue/${item.id}`);
     }
@@ -1459,15 +1177,15 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             [
               'integrations',
               lang === 'bn' ? 'Cloudinary ও WhatsApp' : 'Cloudinary & WhatsApp',
-              isSuperAdmin && !usePortalProxy,
+              canManageSystem,
             ],
             [
               'firebase',
               lang === 'bn' ? 'Firebase ব্যবস্থা' : 'Firebase Config',
-              isSuperAdmin && !usePortalProxy,
+              canManageSystem,
             ],
             ['whatsapp', 'WhatsApp Queue', canManageSettings],
-            ['roles', lang === 'bn' ? 'ব্যবহারকারী ও অনুমতি' : 'User Roles & Permissions', canManagePermissions],
+            ['roles', lang === 'bn' ? 'ব্যবহারকারী ও অনুমতি' : 'User Roles & Permissions', canManageSettings || canManageSystem],
             ['audit', 'Audit Logs', canManageSettings],
           ] as const
         )
@@ -1508,7 +1226,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </div>
       )}
 
-      {subTab === 'general' && canManageSettings && (
+      {subTab === 'general' && (
         <form
           onSubmit={handleSaveSettings}
           className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-6 text-xs"
@@ -2033,7 +1751,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </form>
       )}
 
-      {subTab === 'integrations' && isSuperAdmin && (
+      {subTab === 'integrations' && canManageSystem && (
         <form
           onSubmit={handleSaveIntegrations}
           className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-6 text-xs"
@@ -2237,7 +1955,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </form>
       )}
 
-      {subTab === 'firebase' && isSuperAdmin && (
+      {subTab === 'firebase' && canManageSystem && (
         <form
           onSubmit={handleSaveFirebase}
           className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-6 text-xs"
@@ -2571,526 +2289,220 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </div>
       )}
 
-      {subTab === 'roles' && canManagePermissions && (
-        <div className="space-y-6 text-xs">
-          {/* 1. Dynamic Role Permissions & Restrictions Matrix */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                  <Shield className="w-4 h-4 text-emerald-800 dark:text-emerald-400" />
-                  <span>
-                    {lang === 'bn'
-                      ? 'ভূমিকাভিত্তিক কাজ ও সীমাবদ্ধতা (Dynamic Role Permissions)'
-                      : 'Role-Based Capabilities & Restrictions'}
-                  </span>
-                </h2>
-                <p className="text-slate-500 mt-0.5">
-                  {lang === 'bn'
-                    ? 'School Admin, Head Teacher ও Super Admin যেকোনো ভূমিকার জন্য যেকোনো কাজ যোগ বা বাতিল করতে পারবেন।'
-                    : 'Add or revoke capabilities and restrictions for any portal role dynamically.'}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={savingPerms}
-                  onClick={() => void handleResetSelectedRoleDefault()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium disabled:opacity-50"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>{lang === 'bn' ? 'ডিফল্ট ফিরিয়ে আনুন' : 'Reset Role Default'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={savingPerms}
-                  onClick={() => void handleSaveRolePermissions()}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 font-semibold disabled:opacity-50"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>
-                    {savingPerms
-                      ? '...'
-                      : lang === 'bn'
-                        ? 'ভূমিকার অনুমতি সংরক্ষণ করুন'
-                        : 'Save Role Permissions'}
-                  </span>
-                </button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-1.5 p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800/80">
-              {CONFIGURABLE_PORTAL_ROLES.map((r) => {
-                const count = (rolePermDraft[r] || []).length;
-                return (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => setSelectedMatrixRole(r)}
-                    className={`px-3 py-1.5 rounded-lg font-semibold transition-colors ${
-                      selectedMatrixRole === r
-                        ? 'bg-emerald-900 text-white shadow-xs'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-900/60'
-                    }`}
-                  >
-                    {formatRoleLabel(r, lang)} ({count})
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {ALL_PERMISSION_META.map((permMeta) => {
-                const currentList = rolePermDraft[selectedMatrixRole] || [];
-                const checked = currentList.includes(permMeta.key);
-                const isDefault = (DEFAULT_ROLE_PERMISSIONS[selectedMatrixRole] || []).includes(
-                  permMeta.key
-                );
-                return (
-                  <label
-                    key={permMeta.key}
-                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
-                      checked
-                        ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/30'
-                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/40'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleRolePermission(selectedMatrixRole, permMeta.key)}
-                      className="mt-0.5 w-4 h-4 accent-emerald-800"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="font-semibold text-slate-900 dark:text-white">
-                        {lang === 'bn' ? permMeta.labelBn : permMeta.labelEn}
-                      </p>
-                      <p className="font-mono text-[10px] text-slate-500 mt-0.5">
-                        {permMeta.key} · {permMeta.group}
-                        {isDefault ? (lang === 'bn' ? ' · ডিফল্ট' : ' · default') : ''}
-                      </p>
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 2. Per-User Custom Permissions & Restrictions */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-bold text-slate-950 dark:text-white">
-                  {lang === 'bn'
-                    ? 'ব্যক্তিগত ব্যবহারকারীর বিশেষ অনুমতি বা সীমাবদ্ধতা (Per-User Override)'
-                    : 'Individual User Capabilities & Restrictions'}
-                </h2>
-                <p className="text-slate-500 mt-0.5">
-                  {lang === 'bn'
-                    ? 'যেকোনো নির্দিষ্ট শিক্ষক, হিসাবরক্ষক, রিসেপশনিস্ট, শিক্ষার্থী, অভিভাবক বা স্ক্যানারের জন্য আলাদাভাবে অনুমতি যোগ বা বাতিল করুন।'
-                    : 'Grant extra capabilities or restrict specific modules for any individual Portal ID or Firebase user.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={savingPerms || !selectedOverrideKey}
-                onClick={() => void handleSaveUserOverrides()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 font-semibold disabled:opacity-50"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>
-                  {savingPerms
-                    ? '...'
-                    : lang === 'bn'
-                      ? 'ব্যবহারকারীর অনুমতি সংরক্ষণ করুন'
-                      : 'Save User Overrides'}
-                </span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
-              <select
-                value={selectedOverrideKey}
-                onChange={(e) => setSelectedOverrideKey(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                <option value="">
-                  {lang === 'bn'
-                    ? '-- নির্দিষ্ট ব্যবহারকারী নির্বাচন করুন --'
-                    : '-- Select User Account / Portal ID --'}
-                </option>
-                {portalCredentials.length > 0 && (
-                  <optgroup
-                    label={
-                      lang === 'bn'
-                        ? 'পোর্টাল ইউজার আইডি (ID + Password)'
-                        : 'Portal Credential Users (ID + Password)'
-                    }
-                  >
-                    {portalCredentials.map((c) => (
-                      <option key={`cred:${c.userId}`} value={`cred:${c.userId}`}>
-                        [{formatRoleLabel(c.role, lang)}] {c.displayName} (ID: {c.userId})
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {usersList.length > 0 && (
-                  <optgroup label={lang === 'bn' ? 'Firebase ব্যবহারকারী' : 'Firebase Accounts'}>
-                    {usersList
-                      .filter((u) => u.email !== BOOTSTRAP_ADMIN_EMAIL)
-                      .map((u) => (
-                        <option key={`fb:${u.uid}`} value={`fb:${u.uid}`}>
-                          [{formatRoleLabel(u.role, lang)}] {u.displayName} ({u.email})
-                        </option>
-                      ))}
-                  </optgroup>
-                )}
-              </select>
-
-              <div className="flex items-center justify-between gap-2 text-slate-500">
-                <span>
-                  {portalCredsLoading
-                    ? lang === 'bn'
-                      ? 'পোর্টাল আইডি তালিকা লোড হচ্ছে...'
-                      : 'Loading portal credentials...'
-                    : lang === 'bn'
-                      ? `মোট পোর্টাল আইডি: ${portalCredentials.length} · Firebase অ্যাকাউন্ট: ${usersList.length}`
-                      : `Portal IDs: ${portalCredentials.length} · Firebase Users: ${usersList.length}`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void loadPortalCredentials()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>{lang === 'bn' ? 'রিফ্রেশ' : 'Refresh'}</span>
-                </button>
-              </div>
-            </div>
-
-            {selectedOverrideKey && (() => {
-              const targetRoleRaw = selectedOverrideKey.startsWith('fb:')
-                ? usersList.find((u) => u.uid === selectedOverrideKey.slice(3))?.role
-                : portalCredentials.find((c) => c.userId === selectedOverrideKey.slice(5))?.role;
-              const targetRole = normalizePortalRole(targetRoleRaw);
-              const roleDefaults = rolePermDraft[targetRole] || [];
-
-              return (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2">
-                  {ALL_PERMISSION_META.map((permMeta) => {
-                    const mode: 'allow' | 'deny' | 'default' = overrideAllow.includes(permMeta.key)
-                      ? 'allow'
-                      : overrideDeny.includes(permMeta.key)
-                        ? 'deny'
-                        : 'default';
-                    const roleHas = roleDefaults.includes(permMeta.key);
-                    return (
-                      <div
-                        key={permMeta.key}
-                        className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-semibold text-slate-900 dark:text-white truncate">
-                            {lang === 'bn' ? permMeta.labelBn : permMeta.labelEn}
-                          </p>
-                          <p className="font-mono text-[10px] text-slate-500">
-                            {lang === 'bn' ? 'রোল ডিফল্ট:' : 'Role:'}{' '}
-                            <span className={roleHas ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600'}>
-                              {roleHas ? 'Allow' : 'Denied'}
-                            </span>
-                          </p>
-                        </div>
-                        <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setUserOverrideMode(permMeta.key, 'default')}
-                            className={`px-2 py-1 text-[10px] font-medium ${
-                              mode === 'default'
-                                ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900'
-                                : 'text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800'
-                            }`}
-                          >
-                            {lang === 'bn' ? 'ডিফল্ট' : 'Default'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setUserOverrideMode(permMeta.key, 'allow')}
-                            className={`px-2 py-1 text-[10px] font-medium ${
-                              mode === 'allow'
-                                ? 'bg-emerald-700 text-white'
-                                : 'text-slate-500 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
-                            }`}
-                          >
-                            {lang === 'bn' ? 'অনুমতি (+)' : 'Allow'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setUserOverrideMode(permMeta.key, 'deny')}
-                            className={`px-2 py-1 text-[10px] font-medium ${
-                              mode === 'deny'
-                                ? 'bg-rose-700 text-white'
-                                : 'text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/30'
-                            }`}
-                          >
-                            {lang === 'bn' ? 'বাতিল (-)' : 'Restrict'}
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
+      {subTab === 'roles' && (
+        <div className="space-y-6">
+          {/* Dynamic Role-Permission Matrix (Super/System Admin) */}
+          {canManageSystem && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden text-xs">
+              <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Shield className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-950 dark:text-white">
+                      {lang === 'bn'
+                        ? 'ভূমিকা ভিত্তিক অনুমতি নিয়ন্ত্রণ (Role Permissions Matrix)'
+                        : 'Dynamic Role Permissions Control (Super/System Admin)'}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {lang === 'bn'
+                        ? 'যেকোনো ভূমিকা (School Admin, Head Teacher, Teacher, Accountant, Receptionist, Student, Parent, Scanner Device)-এর জন্য নতুন কাজ যোগ বা বাতিল করুন।'
+                        : 'Add or revoke module permissions dynamically for any school role.'}
+                    </p>
+                  </div>
                 </div>
-              );
-            })()}
-          </div>
-
-          {/* 3. Active Portal Credential Users (Non-Firebase Login IDs) */}
-          {portalCredentials.length > 0 && (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-              <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                <span className="font-semibold text-slate-900 dark:text-white">
-                  {lang === 'bn'
-                    ? `পোর্টাল আইডি ও পাসওয়ার্ড ব্যবহারকারী (${portalCredentials.length} জন — Firebase ছাড়াই প্রবেশযোগ্য)`
-                    : `Portal ID+Password Accounts (${portalCredentials.length})`}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => {
+                      setForm((prev) => ({ ...prev, rolePermissions: {} }));
+                      void persistPermissionsMatrix(
+                        {},
+                        form.userPermissionOverrides || {},
+                        lang === 'bn'
+                          ? 'সব ভূমিকার অনুমতি ডিফল্টে ফিরিয়ে আনা হয়েছে।'
+                          : 'Reset all roles to default permissions.'
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'ডিফল্ট ফিরিয়ে আনুন' : 'Reset Defaults'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void persistPermissionsMatrix(
+                        form.rolePermissions || {},
+                        form.userPermissionOverrides || {}
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 font-medium disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{saving ? '...' : lang === 'bn' ? 'অনুমতি সংরক্ষণ করুন' : 'Save Permissions'}</span>
+                  </button>
+                </div>
               </div>
-              <table className="w-full min-w-[680px] text-left">
-                <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                  <tr>
-                    <th className="py-2.5 px-4 font-medium">Email / User ID</th>
-                    <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'নাম' : 'Display Name'}</th>
-                    <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'ধরন / ভূমিকা' : 'Role'}</th>
-                    <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'বিশেষ অনুমতি/সীমাবদ্ধতা' : 'Overrides'}</th>
-                    <th className="py-2.5 px-4 font-medium text-right">{lang === 'bn' ? 'নিয়ন্ত্রণ' : 'Configure'}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {portalCredentials.map((c) => {
-                    const ov =
-                      settings.userPermissionOverrides?.[c.userId] ||
-                      settings.userPermissionOverrides?.[c.userId.toLowerCase()];
-                    const allowCnt = new Set([
-                      ...(ov?.allow || []),
-                      ...(c.customPermissions || []),
-                    ]).size;
-                    const denyCnt = new Set([
-                      ...(ov?.deny || []),
-                      ...(c.customRestrictions || []),
-                    ]).size;
-                    return (
-                      <tr key={c.userId}>
-                        <td className="py-2.5 px-4 font-mono font-semibold">{c.userId}</td>
-                        <td className="py-2.5 px-4">{c.displayName}</td>
-                        <td className="py-2.5 px-4">{formatRoleLabel(c.role, lang)}</td>
-                        <td className="py-2.5 px-4 font-mono">
-                          {allowCnt > 0 && (
-                            <span className="text-emerald-700 dark:text-emerald-400 mr-2">
-                              +{allowCnt} Allow
-                            </span>
-                          )}
-                          {denyCnt > 0 && (
-                            <span className="text-rose-600 dark:text-rose-400">
-                              -{denyCnt} Restrict
-                            </span>
-                          )}
-                          {allowCnt === 0 && denyCnt === 0 && (
-                            <span className="text-slate-400">
-                              {lang === 'bn' ? 'রোল ডিফল্ট' : 'Role Default'}
-                            </span>
-                          )}
+
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[920px] text-left">
+                  <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-2.5 px-3 font-semibold sticky left-0 bg-slate-50 dark:bg-slate-950/90 z-10 min-w-[210px]">
+                        {lang === 'bn' ? 'কাজ / মডিউল অনুমতি' : 'Permission / Capability'}
+                      </th>
+                      {MANAGEABLE_ROLES.map((rm) => (
+                        <th key={rm.role} className="py-2.5 px-2 text-center font-semibold min-w-[90px]" title={lang === 'bn' ? rm.summaryBn : rm.summaryEn}>
+                          <span className="block text-[11px]">{lang === 'bn' ? rm.labelBn.split(' (')[0] : rm.labelEn}</span>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {PERMISSION_CATALOG.map((perm) => (
+                      <tr key={perm.key} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                        <td className="py-2 px-3 sticky left-0 bg-white dark:bg-slate-900 z-10 border-r border-slate-100 dark:border-slate-800">
+                          <p className="font-semibold text-slate-900 dark:text-slate-100">
+                            {lang === 'bn' ? perm.labelBn : perm.labelEn}
+                          </p>
+                          <p className="text-[10px] text-slate-500">{lang === 'bn' ? perm.descBn : perm.descEn}</p>
                         </td>
-                        <td className="py-2.5 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedOverrideKey(`cred:${c.userId}`)}
-                            className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium"
-                          >
-                            {lang === 'bn' ? 'অনুমতি সম্পাদনা' : 'Edit Overrides'}
-                          </button>
-                        </td>
+                        {MANAGEABLE_ROLES.map((rm) => {
+                          const effectiveList = getRoleEffectivePermissions(rm.role, form);
+                          const checked = effectiveList.includes(perm.key);
+                          return (
+                            <td key={rm.role} className="py-2 px-2 text-center">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                aria-label={`${rm.role} - ${perm.key}`}
+                                onChange={(e) => {
+                                  const current = new Set(getRoleEffectivePermissions(rm.role, form));
+                                  if (e.target.checked) current.add(perm.key);
+                                  else current.delete(perm.key);
+                                  const updatedArr = Array.from(current);
+                                  const defaultArr = getRoleDefaultPermissions(rm.role);
+                                  const isSameAsDefault =
+                                    updatedArr.length === defaultArr.length &&
+                                    updatedArr.every((k) => defaultArr.includes(k));
+                                  setForm((prev) => {
+                                    const nextMap = { ...(prev.rolePermissions || {}) };
+                                    if (isSameAsDefault) {
+                                      delete nextMap[rm.role];
+                                    } else {
+                                      nextMap[rm.role] = updatedArr;
+                                    }
+                                    return { ...prev, rolePermissions: nextMap };
+                                  });
+                                }}
+                                className="w-4 h-4 accent-emerald-800 cursor-pointer"
+                              />
+                            </td>
+                          );
+                        })}
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
-          {/* 4. Firebase Email/Password Account Registry */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-slate-600 dark:text-slate-400">
+          {/* Portal Credential Users (No Firebase Auth Required) */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-slate-600 dark:text-slate-400">
               <div className="flex items-center gap-2">
-                <Link2 className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                <KeyRound className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
                 <span>
                   {lang === 'bn'
-                    ? 'Firebase Email/Password অ্যাকাউন্ট তৈরি করুন, ভূমিকা নির্ধারণ করুন এবং প্রোফাইলের সাথে কানেক্ট করুন।'
-                    : 'Manage Firebase Email/Password user roles and connect accounts directly to Teacher, Staff, or Student profiles.'}
+                    ? 'পোর্টাল User ID ব্যবহারকারী (Firebase User ছাড়াই সরাসরি লগইনযোগ্য)'
+                    : 'Portal User ID Accounts (Login directly without Firebase Auth user)'}
                 </span>
               </div>
-              {isAdmin && !usePortalProxy && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreateFbUserError(null);
-                    setShowCreateFbUser((v) => !v);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>
-                    {lang === 'bn' ? 'নতুন Firebase ইউজার' : 'New Firebase User'}
-                  </span>
-                </button>
-              )}
+              {portalCredsLoading && <span className="text-[11px]">Loading...</span>}
             </div>
-
-            {showCreateFbUser && isAdmin && !usePortalProxy && (
-              <form
-                onSubmit={handleCreateFirebaseUser}
-                className="p-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3"
-              >
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      {lang === 'bn' ? 'নাম (Display Name)' : 'Display Name'}
-                    </label>
-                    <input
-                      required
-                      value={fbUserForm.displayName}
-                      onChange={(e) => setFbUserForm({ ...fbUserForm, displayName: e.target.value })}
-                      placeholder={lang === 'bn' ? 'যেমন: মো. করিম / Gate Scanner' : 'e.g. Karim / Gate Scanner'}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      Email *
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      value={fbUserForm.email}
-                      onChange={(e) => setFbUserForm({ ...fbUserForm, email: e.target.value })}
-                      placeholder="user@school.edu"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      {lang === 'bn' ? 'পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর) *' : 'Password (min 6 chars) *'}
-                    </label>
-                    <div className="relative">
-                      <input
-                        type={showNewFbPassword ? 'text' : 'password'}
-                        required
-                        minLength={6}
-                        value={fbUserForm.password}
-                        onChange={(e) => setFbUserForm({ ...fbUserForm, password: e.target.value })}
-                        placeholder="••••••"
-                        className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowNewFbPassword((prev) => !prev)}
-                        aria-label={
-                          showNewFbPassword
-                            ? lang === 'bn'
-                              ? 'পাসওয়ার্ড লুকান'
-                              : 'Hide password'
-                            : lang === 'bn'
-                              ? 'পাসওয়ার্ড দেখুন'
-                              : 'Show password'
-                        }
-                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                      >
-                        {showNewFbPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      {lang === 'bn' ? 'ভূমিকা (Role)' : 'Assigned Role'}
-                    </label>
-                    <select
-                      value={fbUserForm.role}
-                      onChange={(e) => setFbUserForm({ ...fbUserForm, role: e.target.value as UserRole })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="teacher">{formatRoleLabel('teacher', lang)} (teacher)</option>
-                      <option value="accountant">{formatRoleLabel('accountant', lang)} (accountant)</option>
-                      <option value="receptionist">{formatRoleLabel('receptionist', lang)} (receptionist)</option>
-                      <option value="parent">{formatRoleLabel('parent', lang)} (parent)</option>
-                      <option value="scanner_device">{formatRoleLabel('scanner_device', lang)} (scanner_device)</option>
-                      <option value="student">{formatRoleLabel('student', lang)} (student)</option>
-                      <option value="head_teacher">{formatRoleLabel('head_teacher', lang)} (head_teacher)</option>
-                      <option value="school_admin">{formatRoleLabel('school_admin', lang)} (school_admin)</option>
-                      {isSuperAdmin && (
-                        <option value="super_admin">{formatRoleLabel('super_admin', lang)} (super_admin)</option>
+            <table className="w-full min-w-[680px] text-left">
+              <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                <tr>
+                  <th className="py-2.5 px-4 font-medium">User ID</th>
+                  <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'নাম' : 'Name'}</th>
+                  <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'ভূমিকা / ক্যাটাগরি' : 'Role'}</th>
+                  <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'বিশেষ অনুমতি' : 'Custom Overrides'}</th>
+                  {canManageSystem && (
+                    <th className="py-2.5 px-4 font-medium text-right">{lang === 'bn' ? 'নিয়ন্ত্রণ' : 'Configure'}</th>
+                  )}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {portalCreds.map((pc) => {
+                  const ov = form.userPermissionOverrides?.[pc.userId];
+                  const allowCount = ov?.allow?.length || 0;
+                  const denyCount = ov?.deny?.length || 0;
+                  return (
+                    <tr key={pc.key}>
+                      <td className="py-2.5 px-4 font-mono font-semibold text-emerald-800 dark:text-emerald-400">
+                        {pc.userId}
+                      </td>
+                      <td className="py-2.5 px-4">{pc.displayName || '-'}</td>
+                      <td className="py-2.5 px-4">{getCategoryLabel(pc.role, lang)}</td>
+                      <td className="py-2.5 px-4 font-mono text-[11px]">
+                        {allowCount || denyCount ? (
+                          <span>
+                            +{allowCount} allow / -{denyCount} deny
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Role Default</span>
+                        )}
+                      </td>
+                      {canManageSystem && (
+                        <td className="py-2.5 px-4 text-right">
+                          {pc.role !== 'super_admin' ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOverrideTarget({
+                                  key: pc.userId,
+                                  label: `${pc.displayName || pc.userId} (${pc.userId})`,
+                                  role: pc.role,
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-md border border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
+                            >
+                              {lang === 'bn' ? 'অনুমতি সম্পাদনা' : 'Edit Permissions'}
+                            </button>
+                          ) : (
+                            <span className="text-slate-400">Full Access</span>
+                          )}
+                        </td>
                       )}
-                    </select>
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      {lang === 'bn' ? 'প্রোফাইল সংযোগ (ঐচ্ছিক)' : 'Connect Profile (Optional)'}
-                    </label>
-                    <select
-                      value={fbUserForm.linkSelection}
-                      onChange={(e) => setFbUserForm({ ...fbUserForm, linkSelection: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="none">
-                        {lang === 'bn' ? '-- প্রোফাইল সংযুক্ত নয় --' : '-- Not Connected --'}
-                      </option>
-                      {teachers.length > 0 && (
-                        <optgroup label={lang === 'bn' ? 'শিক্ষক ও কর্মচারী (Teachers & Staff)' : 'Teachers & Staff'}>
-                          {teachers.map((tch) => (
-                            <option key={tch.id} value={`tch:${tch.id}`}>
-                              [{formatRoleLabel(tch.roleType, lang)}] {lang === 'bn' ? tch.nameBn : tch.nameEn} ({tch.teacherCode})
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                      {students.length > 0 && (
-                        <optgroup label={lang === 'bn' ? 'শিক্ষার্থী (Students)' : 'Students'}>
-                          {students.map((stu) => (
-                            <option key={stu.id} value={`stu:${stu.id}`}>
-                              [Student] {lang === 'bn' ? stu.nameBn : stu.nameEn} ({stu.className}-{stu.section}, {stu.studentCode})
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                    </select>
-                  </div>
-                </div>
-
-                {createFbUserError && (
-                  <p className="text-rose-600 dark:text-rose-400 font-medium">{createFbUserError}</p>
+                    </tr>
+                  );
+                })}
+                {portalCreds.length === 0 && (
+                  <tr>
+                    <td colSpan={canManageSystem ? 5 : 4} className="py-6 text-center text-slate-500">
+                      {lang === 'bn'
+                        ? 'এখনও কোনো পোর্টাল User ID তালিকা পাওয়া যায়নি।'
+                        : 'No portal User ID credentials configured yet.'}
+                    </td>
+                  </tr>
                 )}
+              </tbody>
+            </table>
+          </div>
 
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowCreateFbUser(false);
-                      setShowNewFbPassword(false);
-                    }}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-medium"
-                  >
-                    {t('cancel')}
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={creatingFbUser}
-                    className="px-4 py-1.5 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
-                  >
-                    {creatingFbUser
-                      ? '...'
-                      : lang === 'bn'
-                        ? 'Firebase অ্যাকাউন্ট তৈরি করুন'
-                        : 'Create Account'}
-                  </button>
-                </div>
-              </form>
-            )}
+          {/* Firebase Auth Users Directory & Role Assignment */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 text-slate-600 dark:text-slate-400">
+              <Link2 className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+              <span>
+                {lang === 'bn'
+                  ? 'Firebase ইমেইল ব্যবহারকারী: Assigned Role নির্ধারণ করুন এবং শিক্ষক, কর্মচারী বা শিক্ষার্থীর প্রোফাইলের সাথে কানেক্ট করুন।'
+                  : 'Firebase Email Users: Assign roles, custom permissions, and connect accounts to Teacher, Staff, or Student profiles.'}
+              </span>
+            </div>
             <table className="w-full min-w-[780px] text-left">
               <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                 <tr>
@@ -3101,7 +2513,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                     {lang === 'bn' ? 'প্রোফাইল কানেক্ট (শিক্ষক/কর্মচারী/শিক্ষার্থী)' : 'Connect Profile'}
                   </th>
                   <th className="py-3 px-4 font-medium text-right">
-                    {lang === 'bn' ? 'মুছুন' : 'Delete'}
+                    {lang === 'bn' ? 'মুছুন / অনুমতি' : 'Actions'}
                   </th>
                 </tr>
               </thead>
@@ -3109,8 +2521,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                 {usersList.map((u) => {
                   const isBootstrap = u.email === BOOTSTRAP_ADMIN_EMAIL;
                   const canDeleteUser =
+                    !portalToken &&
                     isAdmin &&
-                    !usePortalProxy &&
                     !isBootstrap &&
                     u.uid !== user.uid &&
                     (u.role !== 'super_admin' || isSuperAdmin);
@@ -3132,12 +2544,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                       <td className="py-3 px-4 font-mono">{u.email}</td>
                       <td className="py-3 px-4">
                         <select
-                          disabled={isBootstrap || !isAdmin || usePortalProxy}
+                          disabled={isBootstrap || Boolean(portalToken)}
                           value={u.role}
                           onChange={(e) => handleRoleUpdate(u, e.target.value as UserRole)}
                           className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-60"
                         >
-                          <option value="super_admin" disabled={!isSuperAdmin}>
+                          <option value="super_admin" disabled={!canManageSystem}>
                             super_admin
                           </option>
                           <option value="school_admin">school_admin</option>
@@ -3147,12 +2559,12 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           <option value="receptionist">receptionist</option>
                           <option value="student">student</option>
                           <option value="parent">parent</option>
-                          <option value="scanner_device">scanner_device</option>
+                          <option value="scanner">scanner</option>
                         </select>
                       </td>
                       <td className="py-3 px-4">
                         <select
-                          disabled={!isAdmin || usePortalProxy}
+                          disabled={Boolean(portalToken)}
                           value={currentLink}
                           onChange={(e) => void handleLinkProfile(u, e.target.value)}
                           className="w-full min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-60"
@@ -3164,7 +2576,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                             <optgroup label={lang === 'bn' ? 'শিক্ষক ও কর্মচারী (Teachers & Staff)' : 'Teachers & Staff'}>
                               {teachers.map((tch) => (
                                 <option key={tch.id} value={`tch:${tch.id}`}>
-                                  [{formatRoleLabel(tch.roleType, lang)}]{' '}
+                                  [{getCategoryLabel(tch.roleType, 'en')}]{' '}
                                   {lang === 'bn' ? tch.nameBn : tch.nameEn} ({tch.teacherCode})
                                 </option>
                               ))}
@@ -3181,7 +2593,22 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                           )}
                         </select>
                       </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                        {canManageSystem && u.role !== 'super_admin' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOverrideTarget({
+                                key: u.uid,
+                                label: `${u.displayName} (${u.email})`,
+                                role: u.role,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                          >
+                            {lang === 'bn' ? 'অনুমতি' : 'Perms'}
+                          </button>
+                        )}
                         {canDeleteUser ? (
                           confirmDeleteUserUid === u.uid ? (
                             <div className="inline-flex items-center gap-1.5">
@@ -3213,7 +2640,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
                             </button>
                           )
                         ) : (
-                          <span className="text-slate-400">-</span>
+                          !canManageSystem && <span className="text-slate-400">-</span>
                         )}
                       </td>
                     </tr>
@@ -3420,6 +2847,137 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               </div>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Individual User Permission Override Modal (Super/System Admin) */}
+      {overrideTarget && canManageSystem && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-2xl w-full max-h-[88vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-950 dark:text-white">
+                  {lang === 'bn' ? 'ব্যক্তিগত অনুমতি নিয়ন্ত্রণ' : 'Individual User Permission Overrides'}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {overrideTarget.label} · Role: {getCategoryLabel(overrideTarget.role, lang)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOverrideTarget(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {PERMISSION_CATALOG.map((perm) => {
+                const roleHas = getRoleEffectivePermissions(overrideTarget.role, form).includes(perm.key);
+                const ov = form.userPermissionOverrides?.[overrideTarget.key] || {};
+                const mode: 'default' | 'allow' | 'deny' = ov.allow?.includes(perm.key)
+                  ? 'allow'
+                  : ov.deny?.includes(perm.key)
+                    ? 'deny'
+                    : 'default';
+
+                const setMode = (nextMode: 'default' | 'allow' | 'deny') => {
+                  setForm((prev) => {
+                    const allOverrides = { ...(prev.userPermissionOverrides || {}) };
+                    const cur = allOverrides[overrideTarget.key] || {};
+                    const nextAllow = (cur.allow || []).filter((k) => k !== perm.key);
+                    const nextDeny = (cur.deny || []).filter((k) => k !== perm.key);
+                    if (nextMode === 'allow') nextAllow.push(perm.key);
+                    if (nextMode === 'deny') nextDeny.push(perm.key);
+                    if (nextAllow.length === 0 && nextDeny.length === 0) {
+                      delete allOverrides[overrideTarget.key];
+                    } else {
+                      allOverrides[overrideTarget.key] = { allow: nextAllow, deny: nextDeny };
+                    }
+                    return { ...prev, userPermissionOverrides: allOverrides };
+                  });
+                };
+
+                return (
+                  <div
+                    key={perm.key}
+                    className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div>
+                      <p className="font-semibold text-slate-900 dark:text-slate-100">
+                        {lang === 'bn' ? perm.labelBn : perm.labelEn}
+                      </p>
+                      <p className="text-[10px] text-slate-500">
+                        {lang === 'bn' ? 'ডিফল্ট রোল:' : 'Role default:'}{' '}
+                        <strong className={roleHas ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400'}>
+                          {roleHas ? (lang === 'bn' ? 'অনুমোদিত' : 'Allowed') : lang === 'bn' ? 'সীমাবদ্ধ' : 'Denied'}
+                        </strong>
+                      </p>
+                    </div>
+                    <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+                      {(['default', 'allow', 'deny'] as const).map((opt) => (
+                        <button
+                          key={opt}
+                          type="button"
+                          onClick={() => setMode(opt)}
+                          className={`px-2.5 py-1 font-medium ${
+                            mode === opt
+                              ? opt === 'allow'
+                                ? 'bg-emerald-800 text-white'
+                                : opt === 'deny'
+                                  ? 'bg-rose-700 text-white'
+                                  : 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900'
+                              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {opt === 'default'
+                            ? lang === 'bn'
+                              ? 'ডিফল্ট'
+                              : 'Default'
+                            : opt === 'allow'
+                              ? lang === 'bn'
+                                ? 'যোগ (+)'
+                                : 'Allow (+)'
+                              : lang === 'bn'
+                                ? 'বাতিল (-)'
+                                : 'Deny (-)'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setOverrideTarget(null)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-medium"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  void persistPermissionsMatrix(
+                    form.rolePermissions || {},
+                    form.userPermissionOverrides || {},
+                    lang === 'bn'
+                      ? `${overrideTarget.label}-এর ব্যক্তিগত অনুমতি সংরক্ষিত হয়েছে।`
+                      : `Saved custom permissions for ${overrideTarget.label}.`
+                  );
+                  setOverrideTarget(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-900 text-white font-medium hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? '...' : lang === 'bn' ? 'সংরক্ষণ করুন' : 'Save User Permissions'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

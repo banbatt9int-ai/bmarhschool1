@@ -19,6 +19,8 @@ interface NoticesBannersViewProps {
   settings: SchoolSettings;
   banners: HomeBanner[];
   notices: Notice[];
+  portalToken?: string | null;
+  onPortalSyncSuccess?: () => void | Promise<void>;
   onOpenSettings: () => void;
 }
 
@@ -28,6 +30,8 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
   settings,
   banners,
   notices,
+  portalToken,
+  onPortalSyncSuccess,
   onOpenSettings,
 }) => {
   const t = useT(lang);
@@ -64,10 +68,7 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
     setSaving(true);
     try {
       const id = `banner_${Date.now()}`;
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
-
-      batch.set(doc(db, 'home_banners', id), {
+      const bannerPayload = {
         titleBn: bannerForm.titleBn.trim(),
         titleEn: bannerForm.titleEn.trim(),
         descriptionBn: bannerForm.descriptionBn.trim(),
@@ -78,6 +79,44 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         order: Number(bannerForm.order) || 1,
         active: bannerForm.active,
         createdBy: user.uid,
+      };
+
+      if (portalToken) {
+        const resp = await fetch('/api/portal/banners', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: id,
+            payload: bannerPayload,
+          }),
+        });
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to save banner.');
+        }
+        await onPortalSyncSuccess?.();
+        setBannerForm({
+          titleBn: '',
+          titleEn: '',
+          descriptionBn: '',
+          descriptionEn: '',
+          imageUrl: '',
+          cloudinaryPublicId: '',
+          linkUrl: '',
+          order: banners.length + 2,
+          active: true,
+        });
+        return;
+      }
+
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+
+      batch.set(doc(db, 'home_banners', id), {
+        ...bannerPayload,
         createdAt: now,
         updatedAt: now,
       });
@@ -114,6 +153,29 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
 
   const handleToggleBanner = async (banner: HomeBanner) => {
     try {
+      if (portalToken) {
+        const resp = await fetch('/api/portal/banners', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: banner.id,
+            payload: {
+              ...banner,
+              active: !banner.active,
+            },
+          }),
+        });
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to update banner.');
+        }
+        await onPortalSyncSuccess?.();
+        return;
+      }
+
       const batch = writeBatch(db);
       batch.update(doc(db, 'home_banners', banner.id), {
         active: !banner.active,
@@ -127,6 +189,23 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
 
   const handleDeleteBanner = async (id: string) => {
     try {
+      if (portalToken) {
+        const resp = await fetch('/api/portal/banners', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({ action: 'delete', docId: id }),
+        });
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to delete banner.');
+        }
+        await onPortalSyncSuccess?.();
+        return;
+      }
+
       await deleteDoc(doc(db, 'home_banners', id));
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `home_banners/${id}`);
@@ -138,11 +217,8 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
     setSaving(true);
     try {
       const id = `notice_${Date.now()}`;
-      const now = serverTimestamp();
       const publishDate = new Date().toISOString().slice(0, 10);
-      const batch = writeBatch(db);
-
-      batch.set(doc(db, 'notices', id), {
+      const noticePayload = {
         titleBn: noticeForm.titleBn.trim(),
         titleEn: noticeForm.titleEn.trim(),
         bodyBn: noticeForm.bodyBn.trim(),
@@ -155,6 +231,44 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
         publishDate,
         status: 'Published',
         createdBy: user.uid,
+      };
+
+      if (portalToken) {
+        const resp = await fetch('/api/portal/notices', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: id,
+            payload: noticePayload,
+          }),
+        });
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to publish notice.');
+        }
+        await onPortalSyncSuccess?.();
+        setNoticeForm({
+          titleBn: '',
+          titleEn: '',
+          bodyBn: '',
+          bodyEn: '',
+          category: 'General',
+          audience: 'All',
+          pinned: false,
+          imageUrl: '',
+          cloudinaryPublicId: '',
+        });
+        return;
+      }
+
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+
+      batch.set(doc(db, 'notices', id), {
+        ...noticePayload,
         createdAt: now,
         updatedAt: now,
       });
@@ -214,6 +328,23 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
 
   const handleDeleteNotice = async (id: string) => {
     try {
+      if (portalToken) {
+        const resp = await fetch('/api/portal/notices', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({ action: 'delete', docId: id }),
+        });
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to delete notice.');
+        }
+        await onPortalSyncSuccess?.();
+        return;
+      }
+
       await deleteDoc(doc(db, 'notices', id));
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `notices/${id}`);

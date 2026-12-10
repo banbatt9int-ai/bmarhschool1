@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
+  signInWithEmailAndPassword,
   signOut,
   type User as FirebaseUser,
 } from 'firebase/auth';
@@ -23,7 +24,6 @@ import {
   db,
   handleFirestoreError,
   OperationType,
-  signInFirebaseEmail,
 } from './lib/firebase';
 import {
   DEFAULT_DEMO_BANNERS,
@@ -41,12 +41,8 @@ import {
   updateOperationStatus,
   type PendingOperation,
 } from './lib/offlineSync';
+import { getDefaultTabForUser, hasPermission } from './lib/permissions';
 import { useT } from './i18n/translations';
-import {
-  getDefaultLandingTab,
-  hasPermission,
-  resolveUserPermissions,
-} from './lib/permissions';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PublicPortal } from './components/PublicPortal';
 import { WorkspaceShell, type WorkspaceTab } from './components/WorkspaceShell';
@@ -73,7 +69,6 @@ import {
   type LibraryBook,
   type Notice,
   type NotificationQueueItem,
-  type PermissionKey,
   type QrToken,
   type ScannerDevice,
   type SchoolMessage,
@@ -101,9 +96,6 @@ function SchoolAppContent() {
     token: string;
     user: UserAccount;
   } | null>(null);
-  const [resolvedPortalPermissions, setResolvedPortalPermissions] = useState<PermissionKey[] | null>(
-    null
-  );
 
   const [settings, setSettings] = useState<SchoolSettings>(DEFAULT_SCHOOL_SETTINGS);
   const [banners, setBanners] = useState<HomeBanner[]>(DEFAULT_DEMO_BANNERS);
@@ -152,69 +144,13 @@ function SchoolAppContent() {
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
   const isCredentialSession = Boolean(portalSession);
-  const userPerms: Set<PermissionKey> = activeUser
-    ? isCredentialSession && resolvedPortalPermissions
-      ? new Set<PermissionKey>(resolvedPortalPermissions)
-      : resolveUserPermissions(activeUser, settings)
-    : new Set<PermissionKey>();
 
   const historyReadyRef = useRef(false);
   const skipHistoryPushRef = useRef(false);
   const hasUserRef = useRef(false);
   hasUserRef.current = Boolean(activeUser);
-
-  useEffect(() => {
-    if (mode !== 'workspace' || !activeUser) return;
-    const isTabAllowed = (tab: WorkspaceTab): boolean => {
-      switch (tab) {
-        case 'dashboard':
-          return hasPermission(userPerms, 'view_dashboard');
-        case 'students':
-          return hasPermission(userPerms, 'view_students') || hasPermission(userPerms, 'manage_students');
-        case 'teachers':
-          return hasPermission(userPerms, 'view_teachers') || hasPermission(userPerms, 'manage_teachers');
-        case 'dailyEval':
-          return hasPermission(userPerms, 'daily_evaluation');
-        case 'qrScanner':
-          return (
-            hasPermission(userPerms, 'qr_scan') ||
-            hasPermission(userPerms, 'view_attendance_log') ||
-            hasPermission(userPerms, 'manage_scanner_devices')
-          );
-        case 'exams':
-          return (
-            hasPermission(userPerms, 'view_exams') ||
-            hasPermission(userPerms, 'enter_marks') ||
-            hasPermission(userPerms, 'publish_marks')
-          );
-        case 'finance':
-          return (
-            hasPermission(userPerms, 'view_fees') ||
-            hasPermission(userPerms, 'collect_fees') ||
-            hasPermission(userPerms, 'manage_cashbook')
-          );
-        case 'bannersNotices':
-          return !isCredentialSession && hasPermission(userPerms, 'manage_notices');
-        case 'settings':
-          return (
-            hasPermission(userPerms, 'manage_settings') ||
-            hasPermission(userPerms, 'manage_permissions')
-          );
-        case 'library':
-          return hasPermission(userPerms, 'view_library') || hasPermission(userPerms, 'manage_library');
-        case 'myPortal':
-          return hasPermission(userPerms, 'view_my_portal');
-        default:
-          return false;
-      }
-    };
-    if (!isTabAllowed(activeTab)) {
-      const next = getDefaultLandingTab(userPerms, activeUser.role);
-      if (next !== activeTab) {
-        setActiveTab(next);
-      }
-    }
-  }, [mode, activeUser, userPerms, isCredentialSession, activeTab]);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
 
   useEffect(() => {
     document.title = 'School Management System';
@@ -420,9 +356,7 @@ function SchoolAppContent() {
           }
           setUserAccount(account);
           setPortalSession(null);
-          setResolvedPortalPermissions(null);
-          const computedPerms = resolveUserPermissions(account, settings);
-          setActiveTab(getDefaultLandingTab(computedPerms, account.role));
+          setActiveTab(getDefaultTabForUser(account, settingsRef.current));
         } else {
           const initialRole = isBootstrapAdmin ? 'super_admin' : 'student';
           const newAccount: UserAccount = {
@@ -446,9 +380,7 @@ function SchoolAppContent() {
           }
           setUserAccount(newAccount);
           setPortalSession(null);
-          setResolvedPortalPermissions(null);
-          const computedPerms = resolveUserPermissions(newAccount, settings);
-          setActiveTab(getDefaultLandingTab(computedPerms, initialRole));
+          setActiveTab(getDefaultTabForUser(newAccount, settingsRef.current));
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.GET, `users/${fbUser.uid}`);
@@ -537,12 +469,10 @@ function SchoolAppContent() {
     const role = userAccount?.role;
     const isStaff =
       role &&
-      ['super_admin', 'school_admin', 'head_teacher', 'teacher', 'accountant', 'receptionist'].includes(
-        role
-      );
+      !['student', 'parent', 'scanner'].includes(role);
     const noticesQ = isStaff
       ? query(collection(db, 'notices'), limit(50))
-      : userAccount
+      : userAccount && role !== 'scanner'
         ? query(
             collection(db, 'notices'),
             where('audience', 'in', ['All', 'Students', 'Guardians']),
@@ -570,24 +500,18 @@ function SchoolAppContent() {
 
     const uid = firebaseUser.uid;
     const role = userAccount.role;
-    const isAdmin = role === 'super_admin' || role === 'school_admin';
-    const isHead = isAdmin || role === 'head_teacher';
-    const isTeacher = isHead || role === 'teacher';
-    const isAccountant = isHead || role === 'accountant';
-    const isReceptionist = role === 'receptionist';
-    const isStaff = isTeacher || isAccountant || isReceptionist;
-    const isScanner = role === 'scanner_device';
-    const isParent = role === 'parent';
-    const ownershipField = isParent ? 'parentUid' : 'ownerUid';
-
     const unsubs: (() => void)[] = [];
 
-    // Scanner-device Firebase user only listens to scanner/QR/attendance
-    if (isScanner) {
+    // Dedicated Scanner Device account: QR scan + device status + attendance only (zero student/teacher PII)
+    if (role === 'scanner') {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'qr_tokens'), limit(80)),
-          (s) => setQrTokens(s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken)),
+          (s) => {
+            const list = s.docs.map((d) => ({ id: d.id, ...d.data() }) as QrToken);
+            setQrTokens(list);
+            void cacheCoreSchoolData({ qrTokens: list });
+          },
           (e) => handleFirestoreError(e, OperationType.LIST, 'qr_tokens')
         ),
         onSnapshot(
@@ -596,7 +520,7 @@ function SchoolAppContent() {
           (e) => handleFirestoreError(e, OperationType.LIST, 'scanner_devices')
         ),
         onSnapshot(
-          query(collection(db, 'attendance_events'), limit(100)),
+          query(collection(db, 'attendance_events'), limit(120)),
           (s) => setAttendance(s.docs.map((d) => ({ id: d.id, ...d.data() }) as AttendanceEvent)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'attendance_events')
         )
@@ -606,10 +530,18 @@ function SchoolAppContent() {
       };
     }
 
+    const isAdmin = role === 'super_admin' || role === 'school_admin';
+    const isHead = isAdmin || role === 'head_teacher';
+    const isTeacher = isHead || role === 'teacher';
+    const isAccountant = isHead || role === 'accountant';
+    const isStaff = isTeacher || isAccountant || role === 'receptionist';
+    const isParent = role === 'parent';
+    const ownershipField = isParent ? 'parentUid' : 'ownerUid';
+
     // Students
     const stuQ = isStaff
       ? query(collection(db, 'students'), limit(250))
-      : query(collection(db, 'students'), where(ownershipField, '==', uid), limit(10));
+      : query(collection(db, 'students'), where(ownershipField, '==', uid), limit(15));
     unsubs.push(
       onSnapshot(
         stuQ,
@@ -621,7 +553,7 @@ function SchoolAppContent() {
     // Attendance
     const attQ = isStaff
       ? query(collection(db, 'attendance_events'), limit(250))
-      : query(collection(db, 'attendance_events'), where(ownershipField, '==', uid), limit(30));
+      : query(collection(db, 'attendance_events'), where(ownershipField, '==', uid), limit(50));
     unsubs.push(
       onSnapshot(
         attQ,
@@ -633,7 +565,7 @@ function SchoolAppContent() {
     // Daily Evaluations
     const evalQ = isStaff
       ? query(collection(db, 'daily_evaluations'), limit(250))
-      : query(collection(db, 'daily_evaluations'), where(ownershipField, '==', uid), limit(30));
+      : query(collection(db, 'daily_evaluations'), where(ownershipField, '==', uid), limit(50));
     unsubs.push(
       onSnapshot(
         evalQ,
@@ -649,7 +581,7 @@ function SchoolAppContent() {
           collection(db, 'exam_marks'),
           where('published', '==', true),
           where(ownershipField, '==', uid),
-          limit(30)
+          limit(50)
         );
     unsubs.push(
       onSnapshot(
@@ -660,11 +592,11 @@ function SchoolAppContent() {
     );
 
     // Fees
-    if (isAccountant || isReceptionist || !isStaff) {
+    if (isAccountant || role === 'receptionist' || !isStaff) {
       const feesQ =
-        isAccountant || isReceptionist
+        isAccountant || role === 'receptionist'
           ? query(collection(db, 'student_fees'), limit(80))
-          : query(collection(db, 'student_fees'), where(ownershipField, '==', uid), limit(30));
+          : query(collection(db, 'student_fees'), where(ownershipField, '==', uid), limit(50));
       unsubs.push(
         onSnapshot(
           feesQ,
@@ -801,10 +733,10 @@ function SchoolAppContent() {
       );
     }
 
-    if (isHead) {
+    if (isAdmin) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'users'), limit(120)),
+          query(collection(db, 'users'), limit(80)),
           (s) => setUsersList(s.docs.map((d) => d.data() as UserAccount)),
           (e) => handleFirestoreError(e, OperationType.LIST, 'users')
         )
@@ -856,6 +788,7 @@ function SchoolAppContent() {
           },
           body: JSON.stringify({
             settings,
+            banners: isHead ? banners : undefined,
             notices,
             students,
             teachers: isHead ? teachers : undefined,
@@ -882,6 +815,7 @@ function SchoolAppContent() {
     portalSession,
     isOffline,
     settings,
+    banners,
     notices,
     students,
     teachers,
@@ -898,15 +832,15 @@ function SchoolAppContent() {
 
   const flushPortalPending = useCallback(async () => {
     if (!firebaseUser || !userAccount || portalSession || isOffline) return;
-    const isStaff = [
-      'super_admin',
-      'school_admin',
-      'head_teacher',
-      'teacher',
-      'accountant',
-      'receptionist',
-    ].includes(userAccount.role);
-    if (!isStaff) return;
+    if (['student', 'parent', 'scanner'].includes(userAccount.role)) return;
+
+    const cleanFields = (raw: Record<string, unknown>) => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (v !== undefined) out[k] = v;
+      }
+      return out;
+    };
 
     try {
       const idToken = await firebaseUser.getIdToken().catch(() => null);
@@ -918,20 +852,7 @@ function SchoolAppContent() {
       const data = (await resp.json()) as {
         items?: {
           id: string;
-          kind:
-            | 'evaluation'
-            | 'message'
-            | 'attendance'
-            | 'exam_mark'
-            | 'student'
-            | 'student_public'
-            | 'teacher'
-            | 'teacher_public'
-            | 'qr_token'
-            | 'fee'
-            | 'ledger'
-            | 'scanner_device'
-            | 'notification';
+          kind: string;
           docId: string;
           payload: Record<string, unknown>;
         }[];
@@ -944,22 +865,56 @@ function SchoolAppContent() {
         try {
           const batch = writeBatch(db);
           const now = serverTimestamp();
+          const payload = cleanFields(item.payload || {});
+
+          const cleanBase = { ...payload };
+          delete cleanBase.id;
+          delete cleanBase.createdAt;
+          delete cleanBase.updatedAt;
+
+          const upsertDoc = async (
+            colName: string,
+            docId: string,
+            creatorField: 'createdBy' | 'recordedBy' | 'collectedBy' | 'updatedBy' | null,
+            includeUpdatedAt = true
+          ) => {
+            const ref = doc(db, colName, docId);
+            const snap = await getDoc(ref).catch(() => null);
+            const dataToWrite: Record<string, unknown> = { ...cleanBase };
+            if (snap && snap.exists()) {
+              const ex = snap.data();
+              dataToWrite.createdAt = ex.createdAt || now;
+              if (creatorField) {
+                dataToWrite[creatorField] = ex[creatorField] || firebaseUser.uid;
+              }
+            } else {
+              dataToWrite.createdAt = now;
+              if (creatorField) {
+                dataToWrite[creatorField] = firebaseUser.uid;
+              }
+            }
+            if (includeUpdatedAt) {
+              dataToWrite.updatedAt = now;
+            }
+            batch.set(ref, dataToWrite, { merge: true });
+          };
+
           if (item.kind === 'evaluation') {
             const evalRef = doc(db, 'daily_evaluations', item.docId);
             const existingSnap = await getDoc(evalRef).catch(() => null);
             if (existingSnap && existingSnap.exists()) {
               batch.update(evalRef, {
-                homeworkStatus: item.payload.homeworkStatus,
-                classworkStatus: item.payload.classworkStatus,
-                participation: item.payload.participation,
-                behavior: item.payload.behavior,
-                comment: String(item.payload.comment || '').slice(0, 400),
-                operationId: String(item.payload.operationId || item.docId).slice(0, 128),
+                homeworkStatus: cleanBase.homeworkStatus,
+                classworkStatus: cleanBase.classworkStatus,
+                participation: cleanBase.participation,
+                behavior: cleanBase.behavior,
+                comment: String(cleanBase.comment || '').slice(0, 400),
+                operationId: String(cleanBase.operationId || item.docId).slice(0, 128),
                 updatedAt: now,
               });
             } else {
               batch.set(evalRef, {
-                ...item.payload,
+                ...cleanBase,
                 teacherUid: firebaseUser.uid,
                 createdAt: now,
                 updatedAt: now,
@@ -967,12 +922,16 @@ function SchoolAppContent() {
             }
           } else if (item.kind === 'message') {
             batch.set(doc(db, 'messages', item.docId), {
-              ...item.payload,
+              ...cleanBase,
               senderUid: firebaseUser.uid,
-              senderName: String(item.payload.senderName || userAccount.displayName || 'Teacher').slice(0, 160) || 'Teacher',
-              senderRole: String(item.payload.senderRole || userAccount.role || 'teacher').slice(0, 60) || 'teacher',
-              recipientName: String(item.payload.recipientName || 'Recipient').slice(0, 160) || 'Recipient',
-              recipientPhone: String(item.payload.recipientPhone || '').slice(0, 40),
+              senderName:
+                String(cleanBase.senderName || userAccount.displayName || 'Teacher').slice(0, 160) ||
+                'Teacher',
+              senderRole:
+                String(cleanBase.senderRole || userAccount.role || 'teacher').slice(0, 60) ||
+                'teacher',
+              recipientName: String(cleanBase.recipientName || 'Recipient').slice(0, 160) || 'Recipient',
+              recipientPhone: String(cleanBase.recipientPhone || '').slice(0, 40),
               createdAt: now,
             });
           } else if (item.kind === 'attendance') {
@@ -980,171 +939,96 @@ function SchoolAppContent() {
             const existingSnap = await getDoc(attRef).catch(() => null);
             if (existingSnap && existingSnap.exists()) {
               batch.update(attRef, {
-                eventType: item.payload.eventType,
-                timeLabel: String(item.payload.timeLabel || '').slice(0, 20),
-                subject: String(item.payload.subject || '').slice(0, 100),
-                deviceId: String(item.payload.deviceId || 'profile_attendance').slice(0, 128),
-                deviceName: String(item.payload.deviceName || 'Class Attendance').slice(0, 120),
-                operationId: String(item.payload.operationId || item.docId).slice(0, 128),
-                isLate: Boolean(item.payload.isLate),
-                isEarlyExit: Boolean(item.payload.isEarlyExit),
+                eventType: cleanBase.eventType,
+                timeLabel: String(cleanBase.timeLabel || '').slice(0, 20),
+                subject: String(cleanBase.subject || '').slice(0, 100),
+                deviceId: String(cleanBase.deviceId || 'profile_attendance').slice(0, 128),
+                deviceName: String(cleanBase.deviceName || 'Class Attendance').slice(0, 120),
+                operationId: String(cleanBase.operationId || item.docId).slice(0, 128),
+                isLate: Boolean(cleanBase.isLate),
+                isEarlyExit: Boolean(cleanBase.isEarlyExit),
                 recordedBy: firebaseUser.uid,
               });
             } else {
               batch.set(attRef, {
-                ...item.payload,
+                ...cleanBase,
                 recordedBy: firebaseUser.uid,
                 createdAt: now,
-              });
-            }
-          } else if (item.kind === 'student') {
-            const stuRef = doc(db, 'students', item.docId);
-            if (item.payload._deleted === true) {
-              batch.delete(stuRef);
-              batch.delete(doc(db, 'student_public_profiles', item.docId));
-            } else {
-              const existingSnap = await getDoc(stuRef).catch(() => null);
-              if (existingSnap && existingSnap.exists()) {
-                const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
-                void _cb;
-                void _ca;
-                batch.update(stuRef, { ...rest, updatedAt: now });
-              } else {
-                batch.set(stuRef, {
-                  ...item.payload,
-                  createdBy: firebaseUser.uid,
-                  createdAt: now,
-                  updatedAt: now,
-                });
-              }
-            }
-          } else if (item.kind === 'student_public') {
-            batch.set(
-              doc(db, 'student_public_profiles', item.docId),
-              {
-                ...item.payload,
-                updatedBy: firebaseUser.uid,
-                updatedAt: now,
-              },
-              { merge: true }
-            );
-          } else if (item.kind === 'teacher') {
-            const tchRef = doc(db, 'teachers', item.docId);
-            const existingSnap = await getDoc(tchRef).catch(() => null);
-            if (existingSnap && existingSnap.exists()) {
-              const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
-              void _cb;
-              void _ca;
-              batch.update(tchRef, { ...rest, updatedAt: now });
-            } else {
-              batch.set(tchRef, {
-                ...item.payload,
-                createdBy: firebaseUser.uid,
-                createdAt: now,
-                updatedAt: now,
-              });
-            }
-          } else if (item.kind === 'teacher_public') {
-            batch.set(
-              doc(db, 'teacher_public_profiles', item.docId),
-              {
-                ...item.payload,
-                updatedBy: firebaseUser.uid,
-                updatedAt: now,
-              },
-              { merge: true }
-            );
-          } else if (item.kind === 'qr_token') {
-            const qrRef = doc(db, 'qr_tokens', item.docId);
-            const existingSnap = await getDoc(qrRef).catch(() => null);
-            if (existingSnap && existingSnap.exists()) {
-              const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
-              void _cb;
-              void _ca;
-              batch.update(qrRef, { ...rest, updatedAt: now });
-            } else {
-              batch.set(qrRef, {
-                ...item.payload,
-                createdBy: firebaseUser.uid,
-                createdAt: now,
-                updatedAt: now,
               });
             }
           } else if (item.kind === 'exam_mark') {
-            const markRef = doc(db, 'exam_marks', item.docId);
-            if (item.payload._deleted === true) {
-              batch.delete(markRef);
-            } else {
-              const existingSnap = await getDoc(markRef).catch(() => null);
-              if (existingSnap && existingSnap.exists()) {
-                const { recordedBy: _rb, createdAt: _ca, ...rest } = item.payload;
-                void _rb;
-                void _ca;
-                batch.update(markRef, { ...rest, updatedAt: now });
-              } else {
-                batch.set(markRef, {
-                  ...item.payload,
-                  recordedBy: firebaseUser.uid,
-                  createdAt: now,
-                  updatedAt: now,
-                });
-              }
-            }
-          } else if (item.kind === 'fee') {
-            const feeRef = doc(db, 'student_fees', item.docId);
-            const existingSnap = await getDoc(feeRef).catch(() => null);
-            if (existingSnap && existingSnap.exists()) {
-              const { collectedBy: _cb, createdAt: _ca, ...rest } = item.payload;
-              void _cb;
-              void _ca;
-              batch.update(feeRef, { ...rest, updatedAt: now });
-            } else {
-              batch.set(feeRef, {
-                ...item.payload,
-                collectedBy: firebaseUser.uid,
-                createdAt: now,
+            await upsertDoc('exam_marks', item.docId, 'recordedBy', true);
+          } else if (item.kind === 'exam_mark_delete') {
+            batch.delete(doc(db, 'exam_marks', item.docId));
+          } else if (item.kind === 'student_upsert') {
+            await upsertDoc('students', item.docId, 'createdBy', true);
+            batch.set(
+              doc(db, 'student_public_profiles', item.docId),
+              {
+                studentCode: String(cleanBase.studentCode || ''),
+                nameBn: String(cleanBase.nameBn || ''),
+                nameEn: String(cleanBase.nameEn || ''),
+                className: String(cleanBase.className || ''),
+                section: String(cleanBase.section || ''),
+                roll: String(cleanBase.roll || ''),
+                academicYear: String(cleanBase.academicYear || ''),
+                photoUrl: String(cleanBase.photoUrl || ''),
+                status: String(cleanBase.status || 'Active'),
+                updatedBy: firebaseUser.uid,
                 updatedAt: now,
-              });
-            }
-          } else if (item.kind === 'ledger') {
-            const ledRef = doc(db, 'finance_ledger', item.docId);
-            if (item.payload._deleted === true) {
-              batch.delete(ledRef);
-            } else {
-              batch.set(ledRef, {
-                ...item.payload,
-                recordedBy: firebaseUser.uid,
-                createdAt: now,
-              });
-            }
-          } else if (item.kind === 'scanner_device') {
-            const devRef = doc(db, 'scanner_devices', item.docId);
-            const existingSnap = await getDoc(devRef).catch(() => null);
-            if (existingSnap && existingSnap.exists()) {
-              const { createdBy: _cb, createdAt: _ca, ...rest } = item.payload;
-              void _cb;
-              void _ca;
-              batch.update(devRef, { ...rest, updatedAt: now });
-            } else {
-              batch.set(devRef, {
-                ...item.payload,
-                createdBy: firebaseUser.uid,
-                createdAt: now,
+              },
+              { merge: true }
+            );
+          } else if (item.kind === 'teacher_upsert') {
+            await upsertDoc('teachers', item.docId, 'createdBy', true);
+            batch.set(
+              doc(db, 'teacher_public_profiles', item.docId),
+              {
+                teacherCode: String(cleanBase.teacherCode || ''),
+                roleType: String(cleanBase.roleType || 'teacher'),
+                nameBn: String(cleanBase.nameBn || ''),
+                nameEn: String(cleanBase.nameEn || ''),
+                designationBn: String(cleanBase.designationBn || ''),
+                designationEn: String(cleanBase.designationEn || ''),
+                subject: String(cleanBase.subject || ''),
+                photoUrl: String(cleanBase.photoUrl || ''),
+                status: String(cleanBase.status || 'Active'),
+                updatedBy: firebaseUser.uid,
                 updatedAt: now,
-              });
-            }
-          } else if (item.kind === 'notification') {
-            batch.set(doc(db, 'notification_queue', item.docId), {
-              ...item.payload,
-              createdBy: firebaseUser.uid,
-              createdAt: now,
-              updatedAt: now,
-            });
+              },
+              { merge: true }
+            );
+          } else if (item.kind === 'qr_token_upsert') {
+            await upsertDoc('qr_tokens', item.docId, 'createdBy', true);
+          } else if (item.kind === 'fee_upsert') {
+            await upsertDoc('student_fees', item.docId, 'collectedBy', true);
+          } else if (item.kind === 'fee_delete') {
+            batch.delete(doc(db, 'student_fees', item.docId));
+          } else if (item.kind === 'ledger_upsert') {
+            await upsertDoc('finance_ledger', item.docId, 'recordedBy', false);
+          } else if (item.kind === 'ledger_delete') {
+            batch.delete(doc(db, 'finance_ledger', item.docId));
+          } else if (item.kind === 'scanner_upsert') {
+            await upsertDoc('scanner_devices', item.docId, 'createdBy', true);
+          } else if (item.kind === 'notice_upsert') {
+            await upsertDoc('notices', item.docId, 'createdBy', true);
+          } else if (item.kind === 'notice_delete') {
+            batch.delete(doc(db, 'notices', item.docId));
+          } else if (item.kind === 'banner_upsert') {
+            await upsertDoc('home_banners', item.docId, 'createdBy', true);
+          } else if (item.kind === 'banner_delete') {
+            batch.delete(doc(db, 'home_banners', item.docId));
+          } else if (item.kind === 'settings_upsert') {
+            batch.set(
+              doc(db, 'school_settings', 'main'),
+              { ...cleanBase, updatedBy: firebaseUser.uid, updatedAt: now },
+              { merge: true }
+            );
           }
           await batch.commit();
           ackIds.push(item.id);
         } catch {
-          // skip item if current user lacks Firestore permission for this doc kind
+          // skip failed item and continue
         }
       }
       if (ackIds.length > 0) {
@@ -1166,16 +1050,13 @@ function SchoolAppContent() {
     void flushPortalPending();
   }, [flushPortalPending]);
 
-  const fetchPortalData = useCallback(async (token: string): Promise<PermissionKey[] | null> => {
+  const fetchPortalData = useCallback(async (token: string) => {
     const resp = await fetch('/api/portal/data', {
       cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) return null;
     const data = (await resp.json()) as {
-      resolvedPermissions?: PermissionKey[];
-      customPermissions?: PermissionKey[];
-      customRestrictions?: PermissionKey[];
       settings?: SchoolSettings | null;
       students?: StudentPrivateRecord[];
       teachers?: TeacherPrivateRecord[];
@@ -1187,27 +1068,11 @@ function SchoolAppContent() {
       examMarks?: ExamMark[];
       fees?: StudentFee[];
       ledger?: FinanceLedgerEntry[];
+      banners?: HomeBanner[];
       notices?: Notice[];
       messages?: SchoolMessage[];
       libraryBooks?: LibraryBook[];
     };
-    if (Array.isArray(data.resolvedPermissions)) {
-      setResolvedPortalPermissions(data.resolvedPermissions);
-    }
-    if (Array.isArray(data.customPermissions) || Array.isArray(data.customRestrictions)) {
-      setPortalSession((prev) =>
-        prev
-          ? {
-              ...prev,
-              user: {
-                ...prev.user,
-                customPermissions: data.customPermissions ?? prev.user.customPermissions,
-                customRestrictions: data.customRestrictions ?? prev.user.customRestrictions,
-              },
-            }
-          : prev
-      );
-    }
     if (data.settings) setSettings(data.settings);
     if (Array.isArray(data.students)) setStudents(data.students);
     if (Array.isArray(data.teachers)) setTeachers(data.teachers);
@@ -1219,97 +1084,94 @@ function SchoolAppContent() {
     if (Array.isArray(data.examMarks)) setExamMarks(data.examMarks);
     if (Array.isArray(data.fees)) setFees(data.fees);
     if (Array.isArray(data.ledger)) setLedger(data.ledger);
+    if (Array.isArray(data.banners) && data.banners.length > 0) setBanners(data.banners);
     if (Array.isArray(data.notices) && data.notices.length > 0) setNotices(data.notices);
     if (Array.isArray(data.messages)) setMessages(data.messages);
     if (Array.isArray(data.libraryBooks)) setLibraryBooks(data.libraryBooks);
-    return data.resolvedPermissions || null;
+    return data;
   }, []);
 
   const handleCredentialLogin = async (
-    identifierRaw: string,
+    identifier: string,
     password: string
   ): Promise<string | null> => {
     if (!navigator.onLine) {
       return t('noInternetLogin');
     }
-    const identifier = identifierRaw.trim();
-    if (!identifier || !password) {
-      return lang === 'bn'
-        ? 'Email / User ID এবং পাসওয়ার্ড দিন।'
-        : 'Email / User ID and password are required.';
-    }
-
-    let firebaseErrCode = '';
-    if (identifier.includes('@')) {
-      try {
-        await signInFirebaseEmail(identifier, password);
-        setAuthBannerMsg(null);
-        setPortalSession(null);
-        setResolvedPortalPermissions(null);
-        setMode('workspace');
-        return null;
-      } catch (err) {
-        firebaseErrCode =
-          typeof err === 'object' && err !== null && 'code' in err
-            ? String((err as { code?: string }).code || '')
-            : '';
-        if (firebaseErrCode === 'auth/too-many-requests') {
-          return lang === 'bn'
-            ? 'অতিরিক্ত ভুল চেষ্টার কারণে সাময়িকভাবে লগইন বন্ধ রয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
-            : 'Too many failed attempts. Please wait a moment and try again.';
-        }
-      }
-    }
-
+    const cleanId = identifier.trim();
     try {
       const resp = await fetch('/api/portal/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: identifier, password }),
+        body: JSON.stringify({ userId: cleanId, password }),
       });
       const data = (await resp.json()) as {
         token?: string;
         user?: UserAccount;
-        permissions?: PermissionKey[];
         error?: string;
       };
-      if (!resp.ok || !data.token || !data.user) {
-        if (firebaseErrCode === 'auth/operation-not-allowed') {
-          return lang === 'bn'
-            ? 'Firebase Console-এ Email/Password লগইন চালু করা নেই অথবা প্রদত্ত ইমেইল ও পাসওয়ার্ড সঠিক নয়।'
-            : 'Email/Password sign-in is not enabled in Firebase Console, or credentials are invalid.';
+      if (resp.ok && data.token && data.user) {
+        setPortalSession({ token: data.token, user: data.user });
+        const loaded = await fetchPortalData(data.token);
+        setActiveTab(getDefaultTabForUser(data.user, loaded?.settings || settingsRef.current));
+        setMode('workspace');
+        return null;
+      }
+      if (cleanId.includes('@')) {
+        try {
+          await signInWithEmailAndPassword(auth, cleanId, password);
+          setPortalSession(null);
+          setMode('workspace');
+          return null;
+        } catch (fbErr) {
+          const code = (fbErr as { code?: string })?.code || '';
+          if (
+            code === 'auth/invalid-credential' ||
+            code === 'auth/wrong-password' ||
+            code === 'auth/user-not-found'
+          ) {
+            return lang === 'bn'
+              ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'
+              : 'Invalid Email/User ID or password.';
+          }
+          if (code === 'auth/too-many-requests') {
+            return lang === 'bn'
+              ? 'অনেকবার ভুল প্রচেষ্টা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+              : 'Too many attempts. Please wait and try again.';
+          }
+          if (code === 'auth/user-disabled') {
+            return lang === 'bn'
+              ? 'এই অ্যাকাউন্টটি সাময়িকভাবে বন্ধ রয়েছে।'
+              : 'This account has been disabled.';
+          }
+          return fbErr instanceof Error
+            ? fbErr.message
+            : lang === 'bn'
+              ? 'ইমেইল লগইন ব্যর্থ হয়েছে।'
+              : 'Email sign-in failed.';
         }
-        return (
-          data.error ||
-          (lang === 'bn'
-            ? 'Email / User ID বা পাসওয়ার্ড সঠিক নয়।'
-            : 'Invalid Email / User ID or password.')
-        );
       }
-      setAuthBannerMsg(null);
-      setPortalSession({ token: data.token, user: data.user });
-      if (Array.isArray(data.permissions)) {
-        setResolvedPortalPermissions(data.permissions);
-      }
-      const latestPerms = await fetchPortalData(data.token);
-      const permSet = new Set<PermissionKey>(
-        latestPerms || data.permissions || Array.from(resolveUserPermissions(data.user, settings))
+      return (
+        data.error ||
+        (lang === 'bn'
+          ? 'ইমেইল/ইউজার আইডি বা পাসওয়ার্ড সঠিক নয়।'
+          : 'Invalid Email/User ID or password.')
       );
-      setActiveTab(getDefaultLandingTab(permSet, data.user.role));
-      setMode('workspace');
-      return null;
     } catch {
-      return lang === 'bn' ? 'সার্ভারে লগইন করতে ব্যর্থ হয়েছে।' : 'Unable to reach portal login service.';
+      return lang === 'bn'
+        ? 'সার্ভারে লগইন করতে ব্যর্থ হয়েছে।'
+        : 'Unable to reach portal login service.';
     }
   };
 
   const handleSignOut = async () => {
+    setAuthBannerMsg(null);
     if (portalSession) {
       setPortalSession(null);
-      setResolvedPortalPermissions(null);
       setStudents([]);
       setTeachers([]);
       setPeerTeachers([]);
+      setQrTokens([]);
       setScanners([]);
       setMessages([]);
       setAttendance([]);
@@ -1317,6 +1179,7 @@ function SchoolAppContent() {
       setExamMarks([]);
       setFees([]);
       setLedger([]);
+      setNotifications([]);
       setLibraryBooks([]);
       setMode('public');
       return;
@@ -1403,30 +1266,7 @@ function SchoolAppContent() {
     );
   }
 
-  const canOpenStudents =
-    hasPermission(userPerms, 'view_students') || hasPermission(userPerms, 'manage_students');
-  const canOpenTeachers =
-    hasPermission(userPerms, 'view_teachers') || hasPermission(userPerms, 'manage_teachers');
-  const canOpenDailyEval = hasPermission(userPerms, 'daily_evaluation');
-  const canOpenQrScanner =
-    hasPermission(userPerms, 'qr_scan') ||
-    hasPermission(userPerms, 'view_attendance_log') ||
-    hasPermission(userPerms, 'manage_scanner_devices');
-  const canOpenExams =
-    hasPermission(userPerms, 'view_exams') ||
-    hasPermission(userPerms, 'enter_marks') ||
-    hasPermission(userPerms, 'publish_marks');
-  const canOpenFinance =
-    hasPermission(userPerms, 'view_fees') ||
-    hasPermission(userPerms, 'collect_fees') ||
-    hasPermission(userPerms, 'manage_cashbook');
-  const canOpenSettings =
-    hasPermission(userPerms, 'manage_settings') || hasPermission(userPerms, 'manage_permissions');
-  const canOpenLibrary =
-    hasPermission(userPerms, 'view_library') || hasPermission(userPerms, 'manage_library');
-  const canOpenMyPortal = hasPermission(userPerms, 'view_my_portal');
-
-  const onPortalRefresh = () =>
+  const refreshPortal = () =>
     portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
 
   return (
@@ -1437,7 +1277,6 @@ function SchoolAppContent() {
       onToggleDark={() => setDarkMode((d) => !d)}
       user={activeUser}
       settings={settings}
-      permissions={userPerms}
       activeTab={activeTab}
       onTabChange={setActiveTab}
       isOffline={isOffline}
@@ -1446,11 +1285,11 @@ function SchoolAppContent() {
       onBackToPublic={() => setMode('public')}
       onSignOut={() => void handleSignOut()}
     >
-      {activeTab === 'dashboard' && hasPermission(userPerms, 'view_dashboard') && (
+      {activeTab === 'dashboard' && hasPermission(activeUser, settings, 'view_dashboard') && (
         <DashboardView
           lang={lang}
           user={activeUser}
-          permissions={userPerms}
+          settings={settings}
           students={students}
           teachers={teachers}
           attendance={attendance}
@@ -1461,7 +1300,6 @@ function SchoolAppContent() {
           notifications={notifications}
           pendingOps={pendingOps}
           isOffline={isOffline}
-          isCredentialSession={isCredentialSession}
           syncing={syncing}
           seeding={seeding}
           onSyncNow={() => void handleSyncNow()}
@@ -1470,161 +1308,163 @@ function SchoolAppContent() {
         />
       )}
 
-      {activeTab === 'students' && canOpenStudents && (
-        <StudentsView
-          lang={lang}
-          user={activeUser}
-          permissions={userPerms}
-          settings={settings}
-          students={students}
-          qrTokens={qrTokens}
-          attendance={attendance}
-          evaluations={evaluations}
-          examMarks={examMarks}
-          fees={fees}
-          portalToken={portalSession?.token || null}
-          onPortalRefresh={onPortalRefresh}
-          onOpenSettings={() => setActiveTab('settings')}
-        />
-      )}
+      {activeTab === 'students' &&
+        (hasPermission(activeUser, settings, 'students_view') ||
+          hasPermission(activeUser, settings, 'students_admission')) && (
+          <StudentsView
+            lang={lang}
+            user={activeUser}
+            settings={settings}
+            students={students}
+            qrTokens={qrTokens}
+            attendance={attendance}
+            evaluations={evaluations}
+            examMarks={examMarks}
+            fees={fees}
+            portalToken={portalSession?.token || null}
+            onPortalSyncSuccess={refreshPortal}
+            onOpenSettings={() => setActiveTab('settings')}
+          />
+        )}
 
-      {activeTab === 'teachers' && canOpenTeachers && (
+      {activeTab === 'teachers' && hasPermission(activeUser, settings, 'teachers_manage') && (
         <TeachersView
           lang={lang}
           user={activeUser}
-          permissions={userPerms}
           settings={settings}
           teachers={teachers}
           students={students}
           qrTokens={qrTokens}
           messages={messages}
           portalToken={portalSession?.token || null}
-          onPortalRefresh={onPortalRefresh}
+          onPortalSyncSuccess={refreshPortal}
           onOpenSettings={() => setActiveTab('settings')}
           onStartDailyEval={handleStartDailyEval}
         />
       )}
 
-      {activeTab === 'dailyEval' && canOpenDailyEval && (
-        <DailyEvaluationView
-          lang={lang}
-          user={activeUser}
-          permissions={userPerms}
-          settings={settings}
-          students={students}
-          teachers={fallbackPeerTeachers}
-          evaluations={evaluations}
-          examMarks={examMarks}
-          attendance={attendance}
-          isOffline={isOffline}
-          onPendingChanged={() => void refreshPending()}
-          initialClass={evalContext.className}
-          initialSection={evalContext.section}
-          initialSubject={evalContext.subject}
-          initialDate={evalContext.date}
-          fromProfile={evalContext.fromProfile}
-          portalToken={portalSession?.token || null}
-          onPortalEvalSuccess={onPortalRefresh}
-        />
-      )}
-
-      {activeTab === 'qrScanner' && canOpenQrScanner && (
-        <QrScannerView
-          lang={lang}
-          user={activeUser}
-          permissions={userPerms}
-          settings={settings}
-          students={students}
-          teachers={teachers}
-          qrTokens={qrTokens}
-          scanners={scanners}
-          attendance={attendance}
-          evaluations={evaluations}
-          isOffline={isOffline}
-          portalToken={portalSession?.token || null}
-          onPortalRefresh={onPortalRefresh}
-          onPendingChanged={() => void refreshPending()}
-        />
-      )}
-
-      {activeTab === 'exams' && canOpenExams && (
-        <ExamsResultsView
-          lang={lang}
-          user={activeUser}
-          permissions={userPerms}
-          settings={settings}
-          students={students}
-          examMarks={examMarks}
-          portalToken={portalSession?.token || null}
-          onPortalRefresh={onPortalRefresh}
-        />
-      )}
-
-      {activeTab === 'finance' && canOpenFinance && (
-        <FinanceView
-          lang={lang}
-          user={activeUser}
-          permissions={userPerms}
-          settings={settings}
-          students={students}
-          fees={fees}
-          ledger={ledger}
-          portalToken={portalSession?.token || null}
-          onPortalRefresh={onPortalRefresh}
-        />
-      )}
-
-      {activeTab === 'bannersNotices' &&
-        !isCredentialSession &&
-        hasPermission(userPerms, 'manage_notices') && (
-          <NoticesBannersView
+      {activeTab === 'dailyEval' &&
+        (hasPermission(activeUser, settings, 'daily_eval') ||
+          hasPermission(activeUser, settings, 'class_attendance')) && (
+          <DailyEvaluationView
             lang={lang}
             user={activeUser}
             settings={settings}
-            banners={banners}
-            notices={notices}
-            onOpenSettings={() => setActiveTab('settings')}
+            students={students}
+            teachers={fallbackPeerTeachers}
+            evaluations={evaluations}
+            examMarks={examMarks}
+            attendance={attendance}
+            isOffline={isOffline}
+            onPendingChanged={() => void refreshPending()}
+            initialClass={evalContext.className}
+            initialSection={evalContext.section}
+            initialSubject={evalContext.subject}
+            initialDate={evalContext.date}
+            fromProfile={evalContext.fromProfile}
+            portalToken={portalSession?.token || null}
+            onPortalEvalSuccess={refreshPortal}
           />
         )}
 
-      {activeTab === 'settings' && canOpenSettings && (
-        <SettingsAndLogsView
+      {activeTab === 'qrScanner' &&
+        (hasPermission(activeUser, settings, 'qr_scan') ||
+          hasPermission(activeUser, settings, 'scanner_status')) && (
+          <QrScannerView
+            lang={lang}
+            user={activeUser}
+            settings={settings}
+            students={students}
+            teachers={teachers}
+            qrTokens={qrTokens}
+            scanners={scanners}
+            attendance={attendance}
+            evaluations={evaluations}
+            isOffline={isOffline}
+            portalToken={portalSession?.token || null}
+            onPortalSyncSuccess={refreshPortal}
+            onPendingChanged={() => void refreshPending()}
+          />
+        )}
+
+      {activeTab === 'exams' && hasPermission(activeUser, settings, 'exams_marks') && (
+        <ExamsResultsView
           lang={lang}
           user={activeUser}
-          permissions={userPerms}
           settings={settings}
-          usersList={usersList}
           students={students}
-          teachers={teachers}
-          qrTokens={qrTokens}
-          notifications={notifications}
-          auditLogs={auditLogs}
-          serverCapabilities={serverCapabilities}
+          examMarks={examMarks}
           portalToken={portalSession?.token || null}
-          onPortalRefresh={onPortalRefresh}
-          onCapabilitiesChange={setServerCapabilities}
+          onPortalSyncSuccess={refreshPortal}
         />
       )}
 
-      {activeTab === 'library' && canOpenLibrary && (
-        <LibraryView
+      {activeTab === 'finance' &&
+        (hasPermission(activeUser, settings, 'finance_fees') ||
+          hasPermission(activeUser, settings, 'finance_ledger')) && (
+          <FinanceView
+            lang={lang}
+            user={activeUser}
+            settings={settings}
+            students={students}
+            fees={fees}
+            ledger={ledger}
+            portalToken={portalSession?.token || null}
+            onPortalSyncSuccess={refreshPortal}
+          />
+        )}
+
+      {activeTab === 'bannersNotices' && hasPermission(activeUser, settings, 'notices_manage') && (
+        <NoticesBannersView
           lang={lang}
           user={activeUser}
-          permissions={userPerms}
           settings={settings}
-          books={libraryBooks}
-          myStudents={students}
+          banners={banners}
+          notices={notices}
           portalToken={portalSession?.token || null}
-          isCredentialSession={isCredentialSession}
+          onPortalSyncSuccess={refreshPortal}
           onOpenSettings={() => setActiveTab('settings')}
         />
       )}
 
-      {activeTab === 'myPortal' && canOpenMyPortal && (
+      {activeTab === 'settings' &&
+        (hasPermission(activeUser, settings, 'settings_manage') ||
+          hasPermission(activeUser, settings, 'system_settings')) && (
+          <SettingsAndLogsView
+            lang={lang}
+            user={activeUser}
+            settings={settings}
+            usersList={usersList}
+            students={students}
+            teachers={teachers}
+            qrTokens={qrTokens}
+            notifications={notifications}
+            auditLogs={auditLogs}
+            serverCapabilities={serverCapabilities}
+            portalToken={portalSession?.token || null}
+            onPortalSyncSuccess={refreshPortal}
+            onCapabilitiesChange={setServerCapabilities}
+          />
+        )}
+
+      {activeTab === 'library' &&
+        hasPermission(activeUser, settings, 'library_access') && (
+          <LibraryView
+            lang={lang}
+            user={activeUser}
+            settings={settings}
+            books={libraryBooks}
+            myStudents={students}
+            portalToken={portalSession?.token || null}
+            isCredentialSession={isCredentialSession}
+            onOpenSettings={() => setActiveTab('settings')}
+          />
+        )}
+
+      {activeTab === 'myPortal' && (
         <PersonalPortalView
           lang={lang}
           user={activeUser}
-          permissions={userPerms}
           settings={settings}
           myStudents={students}
           myTeachers={teachers}
@@ -1642,7 +1482,7 @@ function SchoolAppContent() {
           onStartDailyEval={(subject, classSection, date) =>
             handleStartDailyEval(subject, classSection, date, true)
           }
-          onPortalMessageSent={onPortalRefresh}
+          onPortalMessageSent={refreshPortal}
         />
       )}
     </WorkspaceShell>

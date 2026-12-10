@@ -14,11 +14,9 @@ import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/fi
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
-import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
 import type {
   ExamMark,
   Language,
-  PermissionKey,
   SchoolSettings,
   StudentPrivateRecord,
   UserAccount,
@@ -27,12 +25,11 @@ import type {
 interface ExamsResultsViewProps {
   lang: Language;
   user: UserAccount;
-  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   examMarks: ExamMark[];
   portalToken?: string | null;
-  onPortalRefresh?: () => Promise<void>;
+  onPortalSyncSuccess?: () => void | Promise<void>;
 }
 
 function toBnDigits(input: string): string {
@@ -103,12 +100,11 @@ const STANDARD_SUBJECTS = [
 export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
   lang,
   user,
-  permissions,
   settings,
   students,
   examMarks,
   portalToken,
-  onPortalRefresh,
+  onPortalSyncSuccess,
 }) => {
   const t = useT(lang);
   const yearEn = (settings.academicYear || '2026').trim();
@@ -187,12 +183,9 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
   const [confirmDeleteMarkId, setConfirmDeleteMarkId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
 
-  const perms = permissions || resolveUserPermissions(user, settings);
   const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
-  const canEnterMarks = hasPermission(perms, 'enter_marks');
-  const canPublish = hasPermission(perms, 'publish_marks') || isAdmin;
-  const canDeleteMarks = hasPermission(perms, 'delete_marks') || isAdmin;
-  const usePortalProxy = Boolean(portalToken && !auth.currentUser);
+  const canPublish =
+    isAdmin || user.role === 'head_teacher';
 
   const handleClassChange = (nextClass: string) => {
     setSelectedClass(nextClass);
@@ -235,7 +228,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
 
   const handleSaveMark = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEnterMarks) return;
     const stu = students.find((s) => s.id === selectedStudentId);
     const cleanExamBn = examNameBn.trim().slice(0, 160);
     const cleanExamEn = examNameEn.trim().slice(0, 160);
@@ -266,7 +258,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
       );
       const targetDocId = matchedLocal?.id || computedDocId;
 
-      if (usePortalProxy && portalToken) {
+      if (portalToken) {
         if (!canPublish && matchedLocal?.published) {
           setSaveError(
             lang === 'bn'
@@ -276,44 +268,42 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           setSaving(false);
           return;
         }
+        const payload = {
+          examId,
+          examNameBn: cleanExamBn,
+          examNameEn: cleanExamEn,
+          academicYear: (settings.academicYear || '2026').trim().slice(0, 20),
+          studentId: stu.id,
+          studentCode: (stu.studentCode || stu.id).trim().slice(0, 40),
+          studentNameBn: (stu.nameBn || stu.nameEn || 'Student').trim().slice(0, 160),
+          studentNameEn: (stu.nameEn || stu.nameBn || 'Student').trim().slice(0, 160),
+          className: (stu.className || 'Class 9').trim().slice(0, 40),
+          section: (stu.section || 'A').trim().slice(0, 40),
+          roll: String(stu.roll || '01').trim().slice(0, 20),
+          subject: cleanSubject,
+          marksObtained: safeObtained,
+          fullMarks: safeFull,
+          passMarks: safePass,
+          grade,
+          gpa,
+          published: canPublish ? published : matchedLocal?.published ?? false,
+          ownerUid: stu.ownerUid || '',
+          parentUid: stu.parentUid || '',
+          recordedBy: matchedLocal?.recordedBy || user.uid,
+        };
         const resp = await fetch('/api/portal/exam-marks', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${portalToken}`,
           },
-          body: JSON.stringify({
-            action: 'save',
-            docId: targetDocId,
-            mark: {
-              examId,
-              examNameBn: cleanExamBn,
-              examNameEn: cleanExamEn,
-              academicYear: (settings.academicYear || '2026').trim().slice(0, 20),
-              studentId: stu.id,
-              studentCode: (stu.studentCode || stu.id).trim().slice(0, 40),
-              studentNameBn: (stu.nameBn || stu.nameEn || 'Student').trim().slice(0, 160),
-              studentNameEn: (stu.nameEn || stu.nameBn || 'Student').trim().slice(0, 160),
-              className: (stu.className || 'Class 9').trim().slice(0, 40),
-              section: (stu.section || 'A').trim().slice(0, 40),
-              roll: String(stu.roll || '01').trim().slice(0, 20),
-              subject: cleanSubject,
-              marksObtained: safeObtained,
-              fullMarks: safeFull,
-              passMarks: safePass,
-              grade,
-              gpa,
-              published: canPublish ? published : false,
-            },
-          }),
+          body: JSON.stringify({ items: [{ docId: targetDocId, payload }] }),
         });
         if (!resp.ok) {
           const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          setSaveError(errJson.error || 'Failed to save marks.');
-          setSaving(false);
-          return;
+          throw new Error(errJson.error || 'Failed to save exam mark.');
         }
-        await onPortalRefresh?.();
+        await onPortalSyncSuccess?.();
         setSavedNotice(
           lang === 'bn'
             ? `${stu.nameBn}-এর ${cleanSubject} নম্বর সংরক্ষিত হয়েছে এবং প্রোফাইল মার্কশিটে যুক্ত হয়েছে।`
@@ -354,7 +344,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
             published,
             updatedAt: now,
           });
-        } else if (user.role === 'head_teacher' || canPublish) {
+        } else if (user.role === 'head_teacher') {
           batch.update(markRef, {
             marksObtained: safeObtained,
             grade,
@@ -416,14 +406,17 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Saved ${cleanSubject} marks for ${stu.nameEn}. Updated student marksheet.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'exam_marks');
+      if (portalToken) {
+        setSaveError(err instanceof Error ? err.message : 'Failed to save marks.');
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'exam_marks');
+      }
     } finally {
       setSaving(false);
     }
   };
 
   const handleEditMarkFromStudent = (mark: ExamMark) => {
-    if (!canEnterMarks) return;
     setSelectedClass(mark.className);
     setSelectedStudentId(mark.studentId);
     setExamNameBn(mark.examNameBn);
@@ -449,19 +442,25 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
     if (drafts.length === 0) return;
     setBusyAction(true);
     try {
-      if (usePortalProxy && portalToken) {
-        await fetch('/api/portal/exam-marks', {
+      if (portalToken) {
+        const resp = await fetch('/api/portal/exam-marks', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${portalToken}`,
           },
           body: JSON.stringify({
-            action: 'publish_bulk',
-            docIds: drafts.map((m) => m.id),
+            items: drafts.map((m) => ({
+              docId: m.id,
+              payload: { ...m, published: true },
+            })),
           }),
         });
-        await onPortalRefresh?.();
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to publish draft marks.');
+        }
+        await onPortalSyncSuccess?.();
         setSavedNotice(
           lang === 'bn'
             ? `${drafts.length}টি ফলাফল অনুমোদন ও প্রকাশ করা হয়েছে।`
@@ -504,26 +503,34 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Published ${drafts.length} mark record(s).`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'exam_marks');
+      if (portalToken) {
+        setSaveError(err instanceof Error ? err.message : 'Failed to publish marks.');
+      } else {
+        handleFirestoreError(err, OperationType.UPDATE, 'exam_marks');
+      }
     } finally {
       setBusyAction(false);
     }
   };
 
   const handleDeleteMark = async (mark: ExamMark) => {
-    if (!canDeleteMarks) return;
+    if (!isAdmin) return;
     setBusyAction(true);
     try {
-      if (usePortalProxy && portalToken) {
-        await fetch('/api/portal/exam-marks', {
+      if (portalToken) {
+        const resp = await fetch('/api/portal/exam-marks', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${portalToken}`,
           },
-          body: JSON.stringify({ action: 'delete', docId: mark.id }),
+          body: JSON.stringify({ deleteIds: [mark.id] }),
         });
-        await onPortalRefresh?.();
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || 'Failed to delete mark entry.');
+        }
+        await onPortalSyncSuccess?.();
         setConfirmDeleteMarkId(null);
         setSavedNotice(
           lang === 'bn'
@@ -557,7 +564,11 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           : `Deleted ${mark.subject} mark entry.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `exam_marks/${mark.id}`);
+      if (portalToken) {
+        setSaveError(err instanceof Error ? err.message : 'Failed to delete mark.');
+      } else {
+        handleFirestoreError(err, OperationType.DELETE, `exam_marks/${mark.id}`);
+      }
     } finally {
       setBusyAction(false);
     }
@@ -784,7 +795,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
       </div>
 
       {/* Marks Entry Form */}
-      {canEnterMarks && (
       <form
         onSubmit={handleSaveMark}
         className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-xs no-print"
@@ -986,7 +996,6 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
           </div>
         </div>
       </form>
-      )}
 
       {/* Class-Wise Consolidated Saved Results Register (1 Unified Row Per Student) */}
       <div
@@ -1357,7 +1366,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
                         </td>
                         <td className="py-2.5 px-3 text-right no-print">
                           <div className="inline-flex items-center gap-1.5">
-                            {canEnterMarks && (canPublish || !m.published) && (
+                            {(canPublish || !m.published) && (
                               <button
                                 type="button"
                                 onClick={() => handleEditMarkFromStudent(m)}
@@ -1368,7 +1377,7 @@ export const ExamsResultsView: React.FC<ExamsResultsViewProps> = ({
                                 {lang === 'bn' ? 'সম্পাদনা' : 'Edit'}
                               </button>
                             )}
-                            {canDeleteMarks &&
+                            {isAdmin &&
                               (confirmDeleteMarkId === m.id ? (
                                 <button
                                   type="button"

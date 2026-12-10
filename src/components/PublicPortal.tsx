@@ -48,6 +48,7 @@ interface PublicPortalProps {
   publicBooks?: LibraryBook[];
   user: UserAccount | null;
   isOffline: boolean;
+  onSignInClick?: () => void;
   onCredentialLogin: (userId: string, password: string) => Promise<string | null>;
   onOpenPortal: () => void;
 }
@@ -65,6 +66,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   publicBooks = [],
   user,
   isOffline,
+  onSignInClick,
   onCredentialLogin,
   onOpenPortal,
 }) => {
@@ -116,12 +118,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
     .sort((a, b) => Number(b.pinned) - Number(a.pinned));
 
   const filteredTeachers = teachersPublic
-    .filter((item) => !['parent', 'scanner_device'].includes(item.roleType || 'teacher'))
     .filter((item) => {
-      const rt = item.roleType || 'teacher';
       if (directoryRoleFilter === 'all') return true;
-      if (directoryRoleFilter === 'teacher') return rt === 'teacher';
-      return rt !== 'teacher';
+      return (item.roleType || 'teacher') === directoryRoleFilter;
     })
     .filter((item) => {
       const q = directorySearch.trim().toLowerCase();
@@ -723,22 +722,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 </div>
                 <div className="min-w-0 space-y-1">
                   <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                    {teacher.teacherCode} ·{' '}
-                    {teacher.roleType === 'accountant'
-                      ? lang === 'bn'
-                        ? 'হিসাবরক্ষক'
-                        : 'Accountant'
-                      : teacher.roleType === 'receptionist'
-                        ? lang === 'bn'
-                          ? 'রিসেপশনিস্ট'
-                          : 'Receptionist'
-                        : teacher.roleType === 'staff'
-                          ? lang === 'bn'
-                            ? 'কর্মচারী'
-                            : 'Staff'
-                          : lang === 'bn'
-                            ? 'শিক্ষক'
-                            : 'Teacher'}
+                    {teacher.teacherCode} · {teacher.roleType === 'staff' ? (lang === 'bn' ? 'কর্মচারী' : 'Staff') : (lang === 'bn' ? 'শিক্ষক' : 'Teacher')}
                   </p>
                   <h3 className="text-sm font-bold text-slate-950 dark:text-white truncate">
                     {lang === 'bn' ? teacher.nameBn : teacher.nameEn}
@@ -994,31 +978,28 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               </h2>
               <button
                 type="button"
-                onClick={() => {
-                  setShowCredPassword(false);
-                  setLoginModalOpen(false);
-                }}
+                onClick={() => setLoginModalOpen(false)}
                 className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleCredSubmit} className="space-y-3 text-xs">
-              <p className="text-slate-500 dark:text-slate-400">
+            <form onSubmit={handleCredSubmit} className="space-y-3.5 text-xs">
+              <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
                 {lang === 'bn'
-                  ? 'শিক্ষক, হিসাবরক্ষক, রিসেপশনিস্ট, শিক্ষার্থী, অভিভাবক ও স্ক্যানার ডিভাইস নির্ধারিত Email / User ID এবং পাসওয়ার্ড দিয়ে লগইন করুন।'
-                  : 'Sign in using your assigned Email / User ID and Password (supports Teacher, Accountant, Receptionist, Student, Parent/Guardian, Scanner Device & Admin accounts).'}
+                  ? 'প্রশাসক, শিক্ষক, হিসাবরক্ষক, রিসেপশনিস্ট, শিক্ষার্থী, অভিভাবক ও স্ক্যানার ডিভাইস নির্ধারিত Email অথবা User ID এবং পাসওয়ার্ড দিয়ে প্রবেশ করুন।'
+                  : 'Sign in with your Firebase Email or assigned User ID and Password.'}
               </p>
               <div>
                 <label className="block mb-1 font-medium">Email / User ID</label>
                 <input
-                  type="text"
                   required
+                  type="text"
                   autoComplete="username"
                   value={credUserId}
                   onChange={(e) => setCredUserId(e.target.value)}
-                  placeholder="email@school.edu / TCH-101 / ACC-101 / STD-2026-001"
+                  placeholder="name@school.edu / STD-2026-001 / TCH-101"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>
@@ -1036,28 +1017,15 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   />
                   <button
                     type="button"
-                    onClick={() => setShowCredPassword((prev) => !prev)}
-                    aria-label={
-                      showCredPassword
-                        ? lang === 'bn'
-                          ? 'পাসওয়ার্ড লুকান'
-                          : 'Hide password'
-                        : lang === 'bn'
-                          ? 'পাসওয়ার্ড দেখুন'
-                          : 'Show password'
-                    }
-                    title={
-                      showCredPassword
-                        ? lang === 'bn'
-                          ? 'পাসওয়ার্ড লুকান'
-                          : 'Hide password'
-                        : lang === 'bn'
-                          ? 'পাসওয়ার্ড দেখুন'
-                          : 'Show password'
-                    }
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    onClick={() => setShowCredPassword((v) => !v)}
+                    aria-label={showCredPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                   >
-                    {showCredPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {showCredPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
                   </button>
                 </div>
               </div>

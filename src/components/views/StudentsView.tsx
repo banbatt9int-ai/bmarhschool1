@@ -14,18 +14,17 @@ import QRCode from 'qrcode';
 import { doc, serverTimestamp, writeBatch, deleteDoc } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
+import { hasPermission } from '../../lib/permissions';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import { ExamMarksheetSection } from '../ExamMarksheetSection';
 import { StandardIdCard } from '../StandardIdCard';
 import { downloadIdCardA4SheetPdf } from '../../lib/idCardPdf';
 import { isValidWhatsappPhone, pickValidPhone } from '../../lib/phone';
-import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
 import type {
   AttendanceEvent,
   DailyEvaluation,
   ExamMark,
   Language,
-  PermissionKey,
   QrToken,
   SchoolSettings,
   StudentFee,
@@ -36,7 +35,6 @@ import type {
 interface StudentsViewProps {
   lang: Language;
   user: UserAccount;
-  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   qrTokens: QrToken[];
@@ -45,14 +43,13 @@ interface StudentsViewProps {
   examMarks: ExamMark[];
   fees: StudentFee[];
   portalToken?: string | null;
-  onPortalRefresh?: () => Promise<void>;
+  onPortalSyncSuccess?: () => void | Promise<void>;
   onOpenSettings: () => void;
 }
 
 export const StudentsView: React.FC<StudentsViewProps> = ({
   lang,
   user,
-  permissions,
   settings,
   students,
   qrTokens,
@@ -61,21 +58,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   examMarks,
   fees,
   portalToken,
-  onPortalRefresh,
+  onPortalSyncSuccess,
   onOpenSettings,
 }) => {
   const t = useT(lang);
-  const perms = permissions || resolveUserPermissions(user, settings);
-  const canManage = hasPermission(perms, 'manage_students');
-  const canDelete = hasPermission(perms, 'delete_students');
-  const canViewSensitive = hasPermission(perms, 'view_student_sensitive');
-  const canViewPhone =
-    canViewSensitive || canManage || hasPermission(perms, 'guardian_communication');
-  const canViewAtt = hasPermission(perms, 'view_attendance_log');
-  const canViewEval = hasPermission(perms, 'daily_evaluation');
-  const canViewExams = hasPermission(perms, 'view_exams');
-  const canViewFees = hasPermission(perms, 'view_fees') || hasPermission(perms, 'collect_fees');
-  const usePortalProxy = Boolean(portalToken && !auth.currentUser);
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('All');
   const [showModal, setShowModal] = useState(false);
@@ -86,7 +72,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [exportingBatchCards, setExportingBatchCards] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [showPortalPassword, setShowPortalPassword] = useState(false);
+  const [showStudentPass, setShowStudentPass] = useState(false);
+  const [showParentPass, setShowParentPass] = useState(false);
   const [attMonthFilter, setAttMonthFilter] = useState<string>(() =>
     new Date().toISOString().slice(0, 7)
   );
@@ -116,10 +103,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     birthRegNo: '',
     portalUserId: '',
     portalPassword: '',
+    parentPortalUserId: '',
+    parentPortalPassword: '',
     photoUrl: '',
     cloudinaryPublicId: '',
     status: 'Active' as 'Active' | 'Leave' | 'Transferred',
   });
+
+  const canEditStudents = hasPermission(user, settings, 'students_admission');
 
   const activeToken = selectedStudent
     ? qrTokens.find((q) => q.studentId === selectedStudent.id && q.active)
@@ -277,7 +268,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const openCreate = () => {
     setEditing(null);
     setFormError(null);
-    setShowPortalPassword(false);
+    setShowStudentPass(false);
+    setShowParentPass(false);
     const nextNum = String(students.length + 1).padStart(3, '0');
     const code = `STD-${settings.academicYear}-${nextNum}`;
     setForm({
@@ -301,6 +293,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       birthRegNo: '',
       portalUserId: code,
       portalPassword: '',
+      parentPortalUserId: '',
+      parentPortalPassword: '',
       photoUrl: '',
       cloudinaryPublicId: '',
       status: 'Active',
@@ -311,7 +305,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const openEdit = (stu: StudentPrivateRecord) => {
     setEditing(stu);
     setFormError(null);
-    setShowPortalPassword(false);
+    setShowStudentPass(false);
+    setShowParentPass(false);
     const cleanPhone = stu.guardianPhone === '+8801' ? '' : stu.guardianPhone;
     const cleanWhatsapp = pickValidPhone(stu.guardianWhatsapp) || (stu.guardianWhatsapp === '+8801' ? '' : stu.guardianWhatsapp || '');
     setForm({
@@ -335,6 +330,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       birthRegNo: stu.birthRegNo || '',
       portalUserId: stu.portalUserId || stu.studentCode,
       portalPassword: '',
+      parentPortalUserId: stu.parentPortalUserId || '',
+      parentPortalPassword: '',
       photoUrl: stu.photoUrl || '',
       cloudinaryPublicId: stu.cloudinaryPublicId || '',
       status: stu.status,
@@ -344,11 +341,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canManage) return;
     setFormError(null);
 
     const trimmedPortalUserId = (form.portalUserId.trim() || form.studentCode.trim()).slice(0, 80);
     const trimmedPassword = form.portalPassword.trim();
+    const trimmedParentId = form.parentPortalUserId.trim().slice(0, 80);
+    const trimmedParentPass = form.parentPortalPassword.trim();
+
     if (!isValidWhatsappPhone(form.guardianPhone)) {
       setFormError(
         lang === 'bn'
@@ -373,105 +372,18 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       );
       return;
     }
+    if (trimmedParentPass.length > 0 && trimmedParentPass.length < 6) {
+      setFormError(
+        lang === 'bn'
+          ? 'অভিভাবক পোর্টাল পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'
+          : 'Parent portal password must be at least 6 characters.'
+      );
+      return;
+    }
 
     setSaving(true);
     try {
       const id = editing ? editing.id : `stu_${Date.now()}`;
-      const authToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
-
-      // Save hashed credential on server when creating or updating User ID / password
-      if (trimmedPortalUserId && (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId)) {
-        if (!authToken) {
-          setFormError(
-            lang === 'bn'
-              ? 'লগইন সেশন পাওয়া যায়নি; পুনরায় সাইন-ইন করে চেষ্টা করুন।'
-              : 'Authentication session unavailable. Please sign in again.'
-          );
-          setSaving(false);
-          return;
-        }
-        const credResp = await fetch('/api/admin/portal-credentials', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({
-            userId: trimmedPortalUserId,
-            password: trimmedPassword || undefined,
-            role: 'student',
-            recordId: id,
-            displayName: form.nameBn.trim() || form.nameEn.trim(),
-            className: form.className.trim(),
-            section: form.section.trim(),
-          }),
-        });
-        if (!credResp.ok) {
-          const credErr = (await credResp.json().catch(() => ({}))) as { error?: string };
-          setFormError(credErr.error || 'Failed to save student portal credentials.');
-          setSaving(false);
-          return;
-        }
-      }
-
-      if (usePortalProxy && portalToken) {
-        const newTokenId = !editing
-          ? `QR_${form.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`
-          : undefined;
-        const studentPayload = {
-          studentCode: form.studentCode.trim().slice(0, 40),
-          admissionNo: form.admissionNo.trim().slice(0, 40),
-          nameBn: form.nameBn.trim().slice(0, 160),
-          nameEn: form.nameEn.trim().slice(0, 160),
-          photoUrl: form.photoUrl.trim(),
-          cloudinaryPublicId: form.cloudinaryPublicId.trim(),
-          dob: form.dob,
-          gender: form.gender,
-          bloodGroup: form.bloodGroup,
-          address: form.address.trim().slice(0, 300),
-          className: form.className.trim().slice(0, 40),
-          section: form.section.trim().slice(0, 40),
-          roll: form.roll.trim().slice(0, 20),
-          academicYear: form.academicYear.trim().slice(0, 20),
-          guardianName: form.guardianName.trim().slice(0, 160),
-          guardianRelation: form.guardianRelation.trim().slice(0, 60),
-          guardianPhone: (pickValidPhone(form.guardianPhone) || form.guardianPhone.trim()).slice(0, 40),
-          guardianWhatsapp: pickValidPhone(form.guardianWhatsapp, form.guardianPhone).slice(0, 40),
-          guardianOptIn: form.guardianOptIn,
-          birthRegNo: form.birthRegNo.trim().slice(0, 80),
-          portalUserId: trimmedPortalUserId,
-          status: form.status,
-        };
-        const resp = await fetch('/api/portal/students', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            action: 'save',
-            docId: id,
-            newQrToken: newTokenId,
-            student: studentPayload,
-          }),
-        });
-        if (!resp.ok) {
-          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-          setFormError(errJson.error || 'Failed to save student record.');
-          setSaving(false);
-          return;
-        }
-        await onPortalRefresh?.();
-        if (editing && selectedStudent?.id === id) {
-          setSelectedStudent({ ...editing, ...studentPayload, id });
-        }
-        setShowModal(false);
-        return;
-      }
-
-      const batch = writeBatch(db);
-      const now = serverTimestamp();
-
       const privatePayload: Record<string, unknown> = {
         studentCode: form.studentCode.trim().slice(0, 40),
         admissionNo: form.admissionNo.trim().slice(0, 40),
@@ -494,13 +406,159 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         guardianOptIn: form.guardianOptIn,
         birthRegNo: form.birthRegNo.trim().slice(0, 80),
         portalUserId: trimmedPortalUserId,
+        parentPortalUserId: trimmedParentId,
         status: form.status,
-        updatedAt: now,
       };
 
+      const tokenId = `QR_${form.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
+      const qrTokenPayload = !editing
+        ? {
+            id: tokenId,
+            token: tokenId,
+            holderType: 'student',
+            studentId: id,
+            studentCode: privatePayload.studentCode,
+            nameBn: privatePayload.nameBn,
+            nameEn: privatePayload.nameEn,
+            className: privatePayload.className,
+            section: privatePayload.section,
+            roll: privatePayload.roll,
+            photoUrl: privatePayload.photoUrl,
+            active: true,
+          }
+        : undefined;
+
+      if (portalToken) {
+        const resp = await fetch('/api/portal/students', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            docId: id,
+            payload: {
+              ...privatePayload,
+              createdBy: editing?.createdBy || user.uid,
+              createdAt: editing?.createdAt || new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+            qrToken: qrTokenPayload,
+            portalCredential:
+              trimmedPortalUserId && (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId)
+                ? {
+                    userId: trimmedPortalUserId,
+                    password: trimmedPassword || undefined,
+                    displayName: form.nameBn.trim() || form.nameEn.trim(),
+                  }
+                : undefined,
+            parentCredential:
+              trimmedParentId && (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId)
+                ? {
+                    userId: trimmedParentId,
+                    password: trimmedParentPass || undefined,
+                    displayName: form.guardianName.trim() || `${form.nameBn.trim()} অভিভাবক`,
+                  }
+                : undefined,
+          }),
+        });
+        const respJson = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!resp.ok || !respJson.ok) {
+          setFormError(respJson.error || 'Failed to save student record.');
+          setSaving(false);
+          return;
+        }
+        await onPortalSyncSuccess?.();
+        if (editing && selectedStudent?.id === id) {
+          setSelectedStudent({
+            ...editing,
+            ...(privatePayload as Partial<StudentPrivateRecord>),
+            id,
+          });
+        }
+        setShowModal(false);
+        return;
+      }
+
+      // Save hashed credential on server when creating or updating User ID / password
+      const needsStudentCred =
+        trimmedPortalUserId && (trimmedPassword.length >= 6 || trimmedPortalUserId !== editing?.portalUserId);
+      const needsParentCred =
+        trimmedParentId && (trimmedParentPass.length >= 6 || trimmedParentId !== editing?.parentPortalUserId);
+
+      if (needsStudentCred || needsParentCred) {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) {
+          setFormError(
+            lang === 'bn'
+              ? 'লগইন সেশন পাওয়া যায়নি; পুনরায় সাইন-ইন করে চেষ্টা করুন।'
+              : 'Authentication session unavailable. Please sign in again.'
+          );
+          setSaving(false);
+          return;
+        }
+        if (needsStudentCred) {
+          const credResp = await fetch('/api/admin/portal-credentials', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              userId: trimmedPortalUserId,
+              password: trimmedPassword || undefined,
+              role: 'student',
+              recordId: id,
+              displayName: form.nameBn.trim() || form.nameEn.trim(),
+              className: form.className.trim(),
+              section: form.section.trim(),
+              linkedStudentIds: [id],
+            }),
+          });
+          if (!credResp.ok) {
+            const credErr = (await credResp.json().catch(() => ({}))) as { error?: string };
+            setFormError(credErr.error || 'Failed to save student portal credentials.');
+            setSaving(false);
+            return;
+          }
+        }
+        if (needsParentCred) {
+          const parResp = await fetch('/api/admin/portal-credentials', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              userId: trimmedParentId,
+              password: trimmedParentPass || undefined,
+              role: 'parent',
+              recordId: `parent_${id}`,
+              displayName: form.guardianName.trim() || `${form.nameBn.trim()} Guardian`,
+              linkedStudentIds: [id],
+            }),
+          });
+          if (!parResp.ok) {
+            const parErr = (await parResp.json().catch(() => ({}))) as { error?: string };
+            setFormError(parErr.error || 'Failed to save parent portal credentials.');
+            setSaving(false);
+            return;
+          }
+        }
+      }
+
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+
+      const hasFirestoreCreatedAt = Boolean(
+        editing?.createdAt &&
+          typeof (editing.createdAt as { toMillis?: unknown }).toMillis === 'function'
+      );
+
+      privatePayload.updatedAt = now;
       if (editing) {
         privatePayload.createdBy = editing.createdBy || user.uid;
-        privatePayload.createdAt = editing.createdAt || now;
+        privatePayload.createdAt = hasFirestoreCreatedAt ? editing.createdAt : now;
       } else {
         privatePayload.createdBy = user.uid;
         privatePayload.createdAt = now;
@@ -525,20 +583,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       });
 
       // Ensure active QR token exists for new student
-      if (!editing) {
-        const tokenId = `QR_${form.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
+      if (!editing && qrTokenPayload) {
+        const { id: _dropQrId, ...qrFirestoreFields } = qrTokenPayload;
+        void _dropQrId;
         batch.set(doc(db, 'qr_tokens', tokenId), {
-          token: tokenId,
-          holderType: 'student',
-          studentId: id,
-          studentCode: privatePayload.studentCode,
-          nameBn: privatePayload.nameBn,
-          nameEn: privatePayload.nameEn,
-          className: privatePayload.className,
-          section: privatePayload.section,
-          roll: privatePayload.roll,
-          photoUrl: privatePayload.photoUrl,
-          active: true,
+          ...qrFirestoreFields,
           createdBy: user.uid,
           createdAt: now,
           updatedAt: now,
@@ -573,33 +622,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   };
 
   const handleRegenerateQr = async (stu: StudentPrivateRecord) => {
-    if (!canManage) return;
     try {
-      const newToken = `QR_${stu.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
-      if (usePortalProxy && portalToken) {
-        await fetch('/api/portal/students', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({
-            action: 'regen_qr',
-            docId: stu.id,
-            token: newToken,
-            studentCode: stu.studentCode,
-            nameBn: stu.nameBn,
-            nameEn: stu.nameEn,
-            className: stu.className,
-            section: stu.section,
-            roll: stu.roll,
-            photoUrl: stu.photoUrl || '',
-          }),
-        });
-        await onPortalRefresh?.();
-        return;
-      }
-
       const batch = writeBatch(db);
       const now = serverTimestamp();
 
@@ -612,6 +635,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           });
         });
 
+      const newToken = `QR_${stu.studentCode.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now().toString(36)}`;
       batch.set(doc(db, 'qr_tokens', newToken), {
         token: newToken,
         studentId: stu.id,
@@ -646,20 +670,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   };
 
   const handleDelete = async (stu: StudentPrivateRecord) => {
-    if (!canDelete) return;
     try {
-      if (usePortalProxy && portalToken) {
-        await fetch('/api/portal/students', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${portalToken}`,
-          },
-          body: JSON.stringify({ action: 'delete', docId: stu.id }),
-        });
-        await onPortalRefresh?.();
-        return;
-      }
       await deleteDoc(doc(db, 'students', stu.id));
       await deleteDoc(doc(db, 'student_public_profiles', stu.id));
     } catch (err) {
@@ -668,7 +679,6 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   };
 
   const exportCsv = () => {
-    if (!canViewSensitive) return;
     const header = ['Student Code', 'Name (EN)', 'Name (BN)', 'Class', 'Section', 'Roll', 'Guardian', 'Phone', 'Status'];
     const rows = filtered.map((s) => [
       s.studentCode,
@@ -708,12 +718,12 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           subtitleBn: `${stu.className}-${stu.section} · রোল ${stu.roll}`,
           subtitleEn: `${stu.className}-${stu.section} · Roll ${stu.roll}`,
           bloodGroup: stu.bloodGroup,
-          dob: canViewSensitive ? stu.dob : undefined,
+          dob: stu.dob,
           joiningOrAdmissionDate: stu.admissionDate,
-          phone: canViewPhone ? stu.guardianPhone || stu.guardianWhatsapp : '',
+          phone: stu.guardianPhone || stu.guardianWhatsapp,
           guardianName: stu.guardianName,
-          guardianPhone: canViewPhone ? stu.guardianPhone || stu.guardianWhatsapp : '',
-          address: canViewSensitive ? stu.address : undefined,
+          guardianPhone: stu.guardianPhone || stu.guardianWhatsapp,
+          address: stu.address,
           academicYear: stu.academicYear,
           qrToken: tok?.token,
         };
@@ -729,6 +739,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       setExportingBatchCards(false);
     }
   };
+
+  const isAdmin = user.role === 'super_admin' || user.role === 'school_admin';
 
   return (
     <div className="space-y-6">
@@ -759,17 +771,15 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 ? 'আইডি কার্ড PDF শিট (CR80)'
                 : 'ID Card Sheet PDF (CR80)'}
           </button>
-          {canViewSensitive && (
-            <button
-              type="button"
-              onClick={exportCsv}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              {t('exportCsv')}
-            </button>
-          )}
-          {canManage && (
+          <button
+            type="button"
+            onClick={exportCsv}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {t('exportCsv')}
+          </button>
+          {canEditStudents && (
             <button
               type="button"
               onClick={openCreate}
@@ -851,9 +861,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 </td>
                 <td className="py-3 px-4">
                   <p className="font-medium text-slate-900 dark:text-slate-200">{stu.guardianName}</p>
-                  <p className="font-mono text-slate-500">
-                    {canViewPhone ? stu.guardianPhone : '••••••••••'}
-                  </p>
+                  <p className="font-mono text-slate-500">{stu.guardianPhone}</p>
                 </td>
                 <td className="py-3 px-4 font-medium text-emerald-700 dark:text-emerald-400">
                   {stu.status}
@@ -882,7 +890,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     >
                       <Eye className="w-4 h-4" />
                     </button>
-                    {canManage && (
+                    {canEditStudents && (
                       <button
                         type="button"
                         onClick={() => openEdit(stu)}
@@ -892,7 +900,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                         <Edit3 className="w-4 h-4" />
                       </button>
                     )}
-                    {canDelete && (
+                    {isAdmin && canEditStudents && !portalToken && (
                       <button
                         type="button"
                         onClick={() => handleDelete(stu)}
@@ -1105,7 +1113,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
               <div className="sm:col-span-2 pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block mb-1 font-medium">
-                    {lang === 'bn' ? 'পোর্টাল ইউজার আইডি (User ID) *' : 'Portal Login User ID *'}
+                    {lang === 'bn' ? 'শিক্ষার্থী পোর্টাল ইউজার আইডি (User ID) *' : 'Student Portal User ID *'}
                   </label>
                   <input
                     required
@@ -1127,38 +1135,56 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   </label>
                   <div className="relative">
                     <input
-                      type={showPortalPassword ? 'text' : 'password'}
+                      type={showStudentPass ? 'text' : 'password'}
                       required={!editing}
                       minLength={editing ? undefined : 6}
                       value={form.portalPassword}
                       onChange={(e) => setForm({ ...form, portalPassword: e.target.value })}
                       placeholder={editing ? 'Leave blank to keep existing password' : '••••••'}
-                      className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                      className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                     />
                     <button
                       type="button"
-                      onClick={() => setShowPortalPassword((prev) => !prev)}
-                      aria-label={
-                        showPortalPassword
-                          ? lang === 'bn'
-                            ? 'পাসওয়ার্ড লুকান'
-                            : 'Hide password'
-                          : lang === 'bn'
-                            ? 'পাসওয়ার্ড দেখুন'
-                            : 'Show password'
-                      }
-                      title={
-                        showPortalPassword
-                          ? lang === 'bn'
-                            ? 'পাসওয়ার্ড লুকান'
-                            : 'Hide password'
-                          : lang === 'bn'
-                            ? 'পাসওয়ার্ড দেখুন'
-                            : 'Show password'
-                      }
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      onClick={() => setShowStudentPass((v) => !v)}
+                      aria-label={showStudentPass ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                     >
-                      {showPortalPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showStudentPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">
+                    {lang === 'bn' ? 'অভিভাবক পোর্টাল ইউজার আইডি (ঐচ্ছিক)' : 'Parent/Guardian User ID (Optional)'}
+                  </label>
+                  <input
+                    value={form.parentPortalUserId}
+                    onChange={(e) => setForm({ ...form, parentPortalUserId: e.target.value })}
+                    placeholder={`PAR-${form.studentCode || '2026-001'}`}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">
+                    {lang === 'bn'
+                      ? 'অভিভাবক পোর্টাল পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)'
+                      : 'Parent Portal Password (optional, min 6 chars)'}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showParentPass ? 'text' : 'password'}
+                      value={form.parentPortalPassword}
+                      onChange={(e) => setForm({ ...form, parentPortalPassword: e.target.value })}
+                      placeholder={editing ? 'Leave blank to keep unchanged' : '••••••'}
+                      className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowParentPass((v) => !v)}
+                      aria-label={showParentPass ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      {showParentPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
                 </div>
@@ -1232,10 +1258,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 [
                   ['info', lang === 'bn' ? 'ব্যক্তিগত ও অভিভাবক' : 'Personal & Guardian'],
                   ['idcard', t('idCard')],
-                  ...(canViewAtt ? ([['attendance', lang === 'bn' ? 'উপস্থিতি' : 'Attendance']] as const) : []),
-                  ...(canViewEval ? ([['eval', lang === 'bn' ? 'মূল্যায়ন' : 'Evaluations']] as const) : []),
-                  ...(canViewExams ? ([['marks', lang === 'bn' ? 'ফলাফল' : 'Results']] as const) : []),
-                  ...(canViewFees ? ([['fees', lang === 'bn' ? 'ফি' : 'Fees']] as const) : []),
+                  ['attendance', lang === 'bn' ? 'উপস্থিতি' : 'Attendance'],
+                  ['eval', lang === 'bn' ? 'মূল্যায়ন' : 'Evaluations'],
+                  ['marks', lang === 'bn' ? 'ফলাফল' : 'Results'],
+                  ['fees', lang === 'bn' ? 'ফি' : 'Fees'],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -1266,24 +1292,24 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   subtitleBn: `${selectedStudent.className}-${selectedStudent.section} · রোল ${selectedStudent.roll}`,
                   subtitleEn: `${selectedStudent.className}-${selectedStudent.section} · Roll ${selectedStudent.roll}`,
                   bloodGroup: selectedStudent.bloodGroup,
-                  dob: canViewSensitive ? selectedStudent.dob : undefined,
+                  dob: selectedStudent.dob,
                   joiningOrAdmissionDate: selectedStudent.admissionDate,
-                  phone: canViewPhone ? selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp : '',
+                  phone: selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp,
                   guardianName: selectedStudent.guardianName,
-                  guardianPhone: canViewPhone ? selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp : '',
-                  address: canViewSensitive ? selectedStudent.address : undefined,
+                  guardianPhone: selectedStudent.guardianPhone || selectedStudent.guardianWhatsapp,
+                  address: selectedStudent.address,
                   academicYear: selectedStudent.academicYear,
                   qrToken: activeToken?.token,
                 }}
                 qrDataUrl={qrDataUrl}
-                onRegenerateQr={canManage ? () => handleRegenerateQr(selectedStudent) : undefined}
+                onRegenerateQr={() => handleRegenerateQr(selectedStudent)}
                 qrActionLabel={t('regenerateQr')}
               />
             )}
 
             {profileTab === 'info' && (
               <div className="space-y-3 text-xs">
-                {canManage && (
+                {canEditStudents && (
                   <div className="flex justify-end">
                     <button
                       type="button"
@@ -1299,24 +1325,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5">
                     <p className="text-slate-500">Admission No</p>
                     <p className="font-mono font-semibold">{selectedStudent.admissionNo}</p>
-                    {canViewSensitive ? (
-                      <>
-                        <p className="text-slate-500 pt-2">
-                          {lang === 'bn' ? 'ঠিকানা (Address)' : 'Address'}
-                        </p>
-                        <p>{selectedStudent.address || '-'}</p>
-                        <p className="text-slate-500 pt-2">
-                          {lang === 'bn' ? 'জন্ম নিবন্ধন নম্বর (Birth Reg No)' : 'Birth Reg No'}
-                        </p>
-                        <p className="font-mono">{selectedStudent.birthRegNo || '-'}</p>
-                      </>
-                    ) : (
-                      <p className="text-[11px] text-slate-400 pt-2">
-                        {lang === 'bn'
-                          ? 'সংবেদনশীল ব্যক্তিগত তথ্য (ঠিকানা ও জন্ম নিবন্ধন) সীমিত।'
-                          : 'Sensitive PII (address & birth registration) is restricted.'}
-                      </p>
-                    )}
+                    <p className="text-slate-500 pt-2">
+                      {lang === 'bn' ? 'ঠিকানা (Address)' : 'Address'}
+                    </p>
+                    <p>{selectedStudent.address || '-'}</p>
+                    <p className="text-slate-500 pt-2">
+                      {lang === 'bn' ? 'জন্ম নিবন্ধন নম্বর (Birth Reg No)' : 'Birth Reg No'}
+                    </p>
+                    <p className="font-mono">{selectedStudent.birthRegNo || '-'}</p>
                     <p className="text-slate-500 pt-2">
                       {lang === 'bn' ? 'পোর্টাল ইউজার আইডি' : 'Portal Login User ID'}
                     </p>
@@ -1330,9 +1346,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                       {selectedStudent.guardianName} ({selectedStudent.guardianRelation})
                     </p>
                     <p className="text-slate-500 pt-2">Phone / WhatsApp</p>
-                    <p className="font-mono">
-                      {canViewPhone ? selectedStudent.guardianPhone : '••••••••••'}
-                    </p>
+                    <p className="font-mono">{selectedStudent.guardianPhone}</p>
                     <p className="text-slate-500 pt-2">WhatsApp Consent</p>
                     <p>{selectedStudent.guardianOptIn ? 'Opted-in' : 'Opted-out'}</p>
                   </div>

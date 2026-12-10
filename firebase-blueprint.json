@@ -21,9 +21,10 @@
         "email": { "type": "string", "format": "email", "maxLength": 200 },
         "role": {
           "type": "string",
-          "enum": ["super_admin", "school_admin", "head_teacher", "teacher", "accountant", "receptionist", "student", "parent", "scanner_device"]
+          "enum": ["super_admin", "school_admin", "head_teacher", "teacher", "accountant", "receptionist", "student", "parent", "scanner"]
         },
         "linkedStudentId": { "type": "string", "maxLength": 128 },
+        "linkedStudentIds": { "type": "array" },
         "linkedTeacherId": { "type": "string", "maxLength": 128 },
         "photoUrl": { "type": "string", "maxLength": 1000 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -170,6 +171,7 @@
         "emergencyContact": { "type": "string", "maxLength": 40 },
         "birthRegNo": { "type": "string", "maxLength": 80 },
         "portalUserId": { "type": "string", "maxLength": 80 },
+        "parentPortalUserId": { "type": "string", "maxLength": 80 },
         "status": { "type": "string", "enum": ["Active", "Leave", "Transferred"] },
         "ownerUid": { "type": "string", "maxLength": 128 },
         "parentUid": { "type": "string", "maxLength": 128 },
@@ -185,7 +187,7 @@
       "type": "object",
       "properties": {
         "teacherCode": { "type": "string", "maxLength": 40 },
-        "roleType": { "type": "string", "enum": ["teacher", "accountant", "receptionist", "parent", "scanner_device", "staff"] },
+        "roleType": { "type": "string", "enum": ["teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
         "nameBn": { "type": "string", "maxLength": 160 },
         "nameEn": { "type": "string", "maxLength": 160 },
         "designationBn": { "type": "string", "maxLength": 120 },
@@ -211,7 +213,7 @@
       "type": "object",
       "properties": {
         "teacherCode": { "type": "string", "maxLength": 40 },
-        "roleType": { "type": "string", "enum": ["teacher", "accountant", "receptionist", "parent", "scanner_device", "staff"] },
+        "roleType": { "type": "string", "enum": ["teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
         "nameBn": { "type": "string", "maxLength": 160 },
         "nameEn": { "type": "string", "maxLength": 160 },
         "designationBn": { "type": "string", "maxLength": 120 },
@@ -227,7 +229,7 @@
         "bioBn": { "type": "string", "maxLength": 400 },
         "bioEn": { "type": "string", "maxLength": 400 },
         "portalUserId": { "type": "string", "maxLength": 80 },
-        "linkedStudentId": { "type": "string", "maxLength": 128 },
+        "linkedStudentIds": { "type": "array" },
         "phone": { "type": "string", "maxLength": 40 },
         "email": { "type": "string", "maxLength": 160 },
         "salaryAmount": { "type": "number" },
@@ -248,7 +250,7 @@
       "type": "object",
       "properties": {
         "token": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "holderType": { "type": "string", "enum": ["student", "teacher", "accountant", "receptionist", "parent", "scanner_device", "staff"] },
+        "holderType": { "type": "string", "enum": ["student", "teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
         "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "studentCode": { "type": "string", "maxLength": 40 },
         "nameBn": { "type": "string", "maxLength": 160 },
@@ -291,7 +293,7 @@
       "description": "QR or manual attendance event with duplicate-prevention operationId.",
       "type": "object",
       "properties": {
-        "personType": { "type": "string", "enum": ["student", "teacher", "accountant", "receptionist", "parent", "scanner_device", "staff"] },
+        "personType": { "type": "string", "enum": ["student", "teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
         "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "studentCode": { "type": "string", "maxLength": 40 },
         "studentNameBn": { "type": "string", "maxLength": 160 },
@@ -468,7 +470,7 @@
         "senderUid": { "type": "string", "maxLength": 128 },
         "senderName": { "type": "string", "maxLength": 160 },
         "senderRole": { "type": "string", "maxLength": 60 },
-        "recipientType": { "type": "string", "enum": ["teacher", "staff", "student", "all_staff", "accountant", "receptionist", "parent", "scanner_device"] },
+        "recipientType": { "type": "string", "enum": ["student", "all_staff", "teacher", "staff", "accountant", "receptionist", "parent", "scanner", "head_teacher", "school_admin", "super_admin"] },
         "recipientId": { "type": "string", "maxLength": 128 },
         "recipientUid": { "type": "string", "maxLength": 128 },
         "recipientName": { "type": "string", "maxLength": 160 },

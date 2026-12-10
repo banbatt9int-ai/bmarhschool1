@@ -1,19 +1,26 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, CheckSquare, Clock, Save, AlertTriangle, Ban } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  Save,
+  AlertTriangle,
+  Ban,
+  CheckSquare,
+  ClipboardCheck,
+  X,
+  Check,
+} from 'lucide-react';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
 import { STANDARD_SCHOOL_SUBJECTS, formatWhatsappTemplate } from '../../lib/whatsappTemplates';
 import { useT } from '../../i18n/translations';
-import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
-import { ClassAttendanceConfirmationPanel } from '../ClassAttendanceConfirmationPanel';
 import type {
   AttendanceEvent,
   DailyEvaluation,
   ExamMark,
   Language,
-  PermissionKey,
   SchoolSettings,
   StudentPrivateRecord,
   TeacherPrivateRecord,
@@ -23,7 +30,6 @@ import type {
 interface DailyEvaluationViewProps {
   lang: Language;
   user: UserAccount;
-  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   students: StudentPrivateRecord[];
   teachers?: TeacherPrivateRecord[];
@@ -66,7 +72,6 @@ function toSubjectKey(subject: string): string {
 export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   lang,
   user,
-  permissions,
   settings,
   students,
   teachers = [],
@@ -84,9 +89,6 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   onPortalEvalSuccess,
 }) => {
   const t = useT(lang);
-  const perms = permissions || resolveUserPermissions(user, settings);
-  const canEvaluate = hasPermission(perms, 'daily_evaluation');
-  const canConfirmAttendance = hasPermission(perms, 'confirm_attendance');
   const classOptions = useMemo(() => {
     const set = new Set<string>(DEFAULT_CLASSES);
     students.forEach((s) => {
@@ -100,12 +102,20 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
   const [subject, setSubject] = useState(initialSubject || 'বাংলা');
   const [customSubjectMode, setCustomSubjectMode] = useState(false);
   const [date, setDate] = useState(initialDate || new Date().toISOString().slice(0, 10));
-  const [attOpen, setAttOpen] = useState(false);
   const [sendImmediateAlert, setSendImmediateAlert] = useState(true);
   const [drafts, setDrafts] = useState<Record<string, DraftRow>>({});
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Two popup modal controls inside Daily Evaluation
+  const [attendanceModalOpen, setAttendanceModalOpen] = useState(false);
+  const [evaluationModalOpen, setEvaluationModalOpen] = useState(false);
+  const [attDrafts, setAttDrafts] = useState<Record<string, 'Present' | 'Late' | 'Absent'>>({});
+  const [attSendWhatsapp, setAttSendWhatsapp] = useState(true);
+  const [attSaving, setAttSaving] = useState(false);
+  const [attFeedback, setAttFeedback] = useState<string | null>(null);
+  const [attError, setAttError] = useState<string | null>(null);
 
   const subjectOptions = useMemo(() => {
     const set = new Set<string>(STANDARD_SCHOOL_SUBJECTS);
@@ -140,10 +150,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     const secs = Array.from(
       new Set(
         students
-          .filter(
-            (s) =>
-              s.status === 'Active' && s.className.toLowerCase() === selectedClass.toLowerCase()
-          )
+          .filter((s) => s.status === 'Active' && s.className === selectedClass)
           .map((s) => s.section)
           .filter(Boolean)
       )
@@ -156,9 +163,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     const secs = Array.from(
       new Set(
         students
-          .filter(
-            (s) => s.status === 'Active' && s.className.toLowerCase() === nextClass.toLowerCase()
-          )
+          .filter((s) => s.status === 'Active' && s.className === nextClass)
           .map((s) => s.section)
           .filter(Boolean)
       )
@@ -174,7 +179,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         .filter(
           (s) =>
             s.status === 'Active' &&
-            s.className.toLowerCase() === selectedClass.toLowerCase() &&
+            s.className === selectedClass &&
             s.section.toLowerCase() === selectedSection.toLowerCase()
         )
         .sort((a, b) => {
@@ -254,8 +259,364 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     }));
   };
 
+  const getInitialStudentAttStatus = (stuId: string): 'Present' | 'Late' | 'Absent' => {
+    if (attDrafts[stuId]) return attDrafts[stuId];
+    const subjNorm = subject.trim();
+    const dayEvents = attendance.filter((a) => a.studentId === stuId && a.date === date);
+    const subjEvents = dayEvents.filter((a) => a.subject && a.subject.trim() === subjNorm);
+    if (subjEvents.length > 0) {
+      const latest = [...subjEvents].sort((a, b) =>
+        String(a.operationId || '').localeCompare(String(b.operationId || ''))
+      )[subjEvents.length - 1];
+      if (latest.eventType === 'Manual_Absent') return 'Absent';
+      if (latest.eventType === 'Manual_Late' || latest.isLate) return 'Late';
+      return 'Present';
+    }
+    const generalEvents = dayEvents.filter((a) => !a.subject);
+    const hasAbsent = generalEvents.some((a) => a.eventType === 'Manual_Absent');
+    const hasPresent = generalEvents.some(
+      (a) => a.eventType === 'Entry' || a.eventType === 'Manual_Present' || a.eventType === 'Manual_Late'
+    );
+    if (hasAbsent && !hasPresent) return 'Absent';
+    if (generalEvents.some((a) => a.eventType === 'Manual_Late' || a.isLate)) return 'Late';
+    return 'Present';
+  };
+
+  const handleSaveClassAttendance = async () => {
+    if (classStudents.length === 0) return;
+    setAttSaving(true);
+    setAttFeedback(null);
+    setAttError(null);
+    const cleanSubject = subject.trim() || 'বাংলা';
+    const subjectSlug = toSubjectKey(cleanSubject);
+    const nowIso = new Date().toISOString();
+
+    const headTeacher = teachers.find((tch) =>
+      /head|principal|প্রধান/i.test(`${tch.designationEn || ''} ${tch.designationBn || ''}`)
+    );
+    const htPhone = pickValidPhone(settings.headTeacherPhone, headTeacher?.phone, settings.phone) || '';
+    const htRecipientId = headTeacher?.id || 'head_teacher';
+    const htRecipientUid = headTeacher?.ownerUid || '';
+    const htRecipientName =
+      settings.headTeacherNameBn ||
+      (headTeacher ? (lang === 'bn' ? headTeacher.nameBn : headTeacher.nameEn) : '') ||
+      (lang === 'bn' ? 'প্রধান শিক্ষক' : 'Head Teacher');
+
+    const resolvedRows = classStudents.map((stu) => {
+      const st = getInitialStudentAttStatus(stu.id);
+      const docId = `clsatt_${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      const eventType =
+        st === 'Absent' ? 'Manual_Absent' : st === 'Late' ? 'Manual_Late' : 'Manual_Present';
+      const dayEvents = attendance.filter((a) => a.studentId === stu.id && a.date === date);
+      const hasQrEntered = dayEvents.some(
+        (a) => a.eventType === 'Entry' || Boolean(a.qrToken && a.eventType !== 'Exit')
+      );
+      const hasExited = dayEvents.some((a) => a.eventType === 'Exit');
+      return {
+        stu,
+        status: st,
+        docId,
+        eventType,
+        qrEnteredNoExit: st === 'Absent' && hasQrEntered && !hasExited,
+      };
+    });
+
+    const absentRows = resolvedRows.filter((r) => r.status === 'Absent');
+    const headAlertRows = resolvedRows.filter((r) => r.qrEnteredNoExit);
+
+    try {
+      if (portalToken && !isOffline) {
+        const items = resolvedRows.map(({ stu, status, docId, eventType }) => ({
+          docId,
+          payload: {
+            studentId: stu.id,
+            studentCode: stu.studentCode,
+            studentName: stu.nameBn || stu.nameEn,
+            className: stu.className,
+            section: stu.section,
+            subject: cleanSubject,
+            date,
+            eventType,
+            status,
+            isLate: status === 'Late',
+            source: 'Teacher_Portal',
+            timeLabel: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+            timestamp: nowIso,
+            operationId: `att_${docId}_${Date.now()}`,
+            ownerUid: stu.ownerUid || '',
+            parentUid: stu.parentUid || '',
+          },
+        }));
+
+        const absentAlerts = absentRows.map(({ stu }) => ({
+          studentId: stu.id,
+          recipientName: stu.guardianName || stu.nameBn || stu.nameEn,
+          recipientPhone: pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '',
+          recipientUid: stu.parentUid || stu.ownerUid || '',
+          subject: cleanSubject,
+          messageBn: formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+            name: stu.nameBn || stu.nameEn,
+            date,
+            subject: cleanSubject,
+            className: stu.className,
+            section: stu.section,
+            roll: stu.roll,
+            studentCode: stu.studentCode,
+            school: settings.nameBn,
+          }),
+          sendWhatsapp: Boolean(attSendWhatsapp && settings.whatsappEnabled && stu.guardianOptIn),
+        }));
+
+        const headAlerts = headAlertRows.map(({ stu }) => ({
+          docId: `msg_htabs_${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120),
+          studentId: stu.id,
+          recipientId: htRecipientId,
+          recipientUid: htRecipientUid,
+          recipientName: htRecipientName,
+          recipientPhone: htPhone,
+          subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`,
+          messageBn: formatWhatsappTemplate('classAbsentHeadBn', settings, {
+            className: stu.className,
+            section: stu.section,
+            studentCode: stu.studentCode,
+            roll: stu.roll,
+            name: stu.nameBn || stu.nameEn,
+            date,
+            subject: cleanSubject,
+            school: settings.nameBn,
+          }),
+          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+        }));
+
+        let resp = await fetch('/api/portal/teacher-attendance', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({ items, absentAlerts, headAlerts }),
+        });
+
+        if (resp.status === 404) {
+          resp = await fetch('/api/portal/teacher-eval', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${portalToken}`,
+            },
+            body: JSON.stringify({ items: [], attendanceItems: items, absentAlerts, headAlerts }),
+          });
+        }
+
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `Server error (${resp.status})`);
+        }
+        await onPortalEvalSuccess?.();
+        setAttFeedback(
+          lang === 'bn'
+            ? `${resolvedRows.length} জন শিক্ষার্থীর উপস্থিতি নিশ্চিত করা হয়েছে (অনুপস্থিত: ${absentRows.length} জন)।`
+            : `Confirmed attendance for ${resolvedRows.length} students (${absentRows.length} absent).`
+        );
+        return;
+      }
+
+      if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        for (const { stu, status, docId, eventType } of resolvedRows) {
+          const opId = `att_${docId}_${Date.now()}`;
+          await enqueueOfflineOperation({
+            operationId: opId,
+            type: 'attendance',
+            docId,
+            payload: {
+              studentId: stu.id,
+              studentCode: stu.studentCode,
+              studentName: stu.nameBn || stu.nameEn,
+              className: stu.className,
+              section: stu.section,
+              subject: cleanSubject,
+              date,
+              eventType,
+              status,
+              isLate: status === 'Late',
+              source: 'Teacher_Portal',
+              timeLabel: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+              operationId: opId,
+              ownerUid: stu.ownerUid || '',
+              parentUid: stu.parentUid || '',
+            },
+          });
+        }
+        onPendingChanged();
+        setAttFeedback(
+          lang === 'bn'
+            ? 'অফলাইনে উপস্থিতি সংরক্ষিত হয়েছে; অনলাইনে আসলে সিঙ্ক হবে।'
+            : 'Attendance queued offline; will sync when online.'
+        );
+        return;
+      }
+
+      if (!auth.currentUser) {
+        throw new Error(lang === 'bn' ? 'পুনরায় লগইন করুন।' : 'Please sign in again.');
+      }
+
+      const batch = writeBatch(db);
+      const now = serverTimestamp();
+      const actorUid = auth.currentUser.uid;
+      const safeActorName = (user.displayName || 'Teacher').trim().slice(0, 160) || 'Teacher';
+
+      resolvedRows.forEach(({ stu, docId, eventType }) => {
+        batch.set(doc(db, 'attendance_events', docId), {
+          studentId: stu.id,
+          studentCode: (stu.studentCode || stu.id).slice(0, 40),
+          studentName: (stu.nameBn || stu.nameEn || 'Student').slice(0, 160),
+          className: (stu.className || selectedClass).slice(0, 40),
+          section: (stu.section || selectedSection).slice(0, 40),
+          subject: cleanSubject.slice(0, 100),
+          date,
+          eventType,
+          source: 'Manual',
+          timeLabel: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+          isLate: eventType === 'Manual_Late',
+          recordedBy: actorUid,
+          operationId: `att_${docId}_${Date.now()}`.slice(0, 128),
+          ownerUid: (stu.ownerUid || '').slice(0, 128),
+          parentUid: (stu.parentUid || '').slice(0, 128),
+          createdAt: now,
+          updatedAt: now,
+        });
+      });
+
+      const waDispatches: { phone: string; message: string }[] = [];
+      absentRows.forEach(({ stu }, i) => {
+        const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+          name: stu.nameBn || stu.nameEn,
+          date,
+          subject: cleanSubject,
+          className: stu.className,
+          section: stu.section,
+          roll: stu.roll,
+          studentCode: stu.studentCode,
+          school: settings.nameBn,
+        });
+        const phone = (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40);
+        const msgId = `msg_abs_${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+        batch.set(doc(db, 'messages', msgId), {
+          senderUid: actorUid,
+          senderName: safeActorName,
+          senderRole: user.role,
+          recipientType: 'student',
+          recipientId: stu.id,
+          recipientUid: (stu.parentUid || stu.ownerUid || '').slice(0, 128),
+          recipientName: (stu.nameBn || stu.nameEn).slice(0, 160),
+          recipientPhone: phone,
+          subject: `${cleanSubject} — অনুপস্থিতির বার্তা`.slice(0, 160),
+          body: messageBn.slice(0, 1500),
+          sendWhatsapp: Boolean(attSendWhatsapp && settings.whatsappEnabled && phone),
+          whatsappStatus: attSendWhatsapp && settings.whatsappEnabled && phone ? 'Pending' : 'None',
+          read: false,
+          createdAt: now,
+        });
+        if (attSendWhatsapp && settings.whatsappEnabled && stu.guardianOptIn && phone) {
+          const notifId = `notif_abs_${date}_${subjectSlug}_${stu.id}_${i}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+          batch.set(doc(db, 'notification_queue', notifId), {
+            eventId: notifId,
+            recipientName: (stu.guardianName || stu.nameBn || 'Guardian').slice(0, 160),
+            recipientPhone: phone,
+            studentId: stu.id,
+            channel: 'WhatsApp',
+            templateType: 'Absent',
+            messageBn: messageBn.slice(0, 1000),
+            messageEn: `Your child ${stu.nameEn || stu.nameBn} was absent in ${cleanSubject} on ${date}.`.slice(0, 1000),
+            status: 'Pending',
+            ownerUid: (stu.ownerUid || '').slice(0, 128),
+            parentUid: (stu.parentUid || '').slice(0, 128),
+            createdBy: actorUid,
+            createdAt: now,
+            updatedAt: now,
+          });
+          waDispatches.push({ phone, message: messageBn });
+        }
+      });
+
+      headAlertRows.forEach(({ stu }) => {
+        const messageBn = formatWhatsappTemplate('classAbsentHeadBn', settings, {
+          className: stu.className,
+          section: stu.section,
+          studentCode: stu.studentCode,
+          roll: stu.roll,
+          name: stu.nameBn || stu.nameEn,
+          date,
+          subject: cleanSubject,
+          school: settings.nameBn,
+        });
+        const htMsgId = `msg_htabs_${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+        batch.set(doc(db, 'messages', htMsgId), {
+          senderUid: actorUid,
+          senderName: safeActorName,
+          senderRole: user.role,
+          recipientType: 'teacher',
+          recipientId: htRecipientId,
+          recipientUid: htRecipientUid,
+          recipientName: htRecipientName.slice(0, 160),
+          recipientPhone: htPhone.slice(0, 40),
+          subject: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`.slice(0, 160),
+          body: messageBn.slice(0, 1500),
+          sendWhatsapp: Boolean(settings.whatsappEnabled && htPhone),
+          whatsappStatus: settings.whatsappEnabled && htPhone ? 'Pending' : 'None',
+          read: false,
+          createdAt: now,
+        });
+        if (settings.whatsappEnabled && htPhone) {
+          waDispatches.push({ phone: htPhone, message: messageBn });
+        }
+      });
+
+      batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
+        action: 'CONFIRM_CLASS_ATTENDANCE',
+        module: 'attendance_events',
+        targetId: `${selectedClass}_${selectedSection}_${date}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128),
+        summary: `Confirmed attendance for ${resolvedRows.length} students (${absentRows.length} absent) in ${cleanSubject}`,
+        actorUid,
+        actorEmail: (user.email || '').slice(0, 200),
+        actorRole: user.role,
+        createdAt: now,
+      });
+
+      await batch.commit();
+
+      if (waDispatches.length > 0) {
+        const idToken = await auth.currentUser.getIdToken().catch(() => null);
+        if (idToken) {
+          for (const d of waDispatches) {
+            void fetch('/api/whatsapp/dispatch', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({ to: d.phone, message: d.message }),
+            });
+          }
+        }
+      }
+
+      setAttFeedback(
+        lang === 'bn'
+          ? `${resolvedRows.length} জন শিক্ষার্থীর উপস্থিতি সংরক্ষণ করা হয়েছে (অনুপস্থিত: ${absentRows.length} জন)।`
+          : `Saved attendance for ${resolvedRows.length} students (${absentRows.length} absent).`
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      setAttError(
+        lang === 'bn' ? `উপস্থিতি সংরক্ষণ ব্যর্থ হয়েছে: ${detail}` : `Failed to save attendance: ${detail}`
+      );
+    } finally {
+      setAttSaving(false);
+    }
+  };
+
   const handleBulkSave = async () => {
-    if (!canEvaluate) return;
     const cleanSubject = subject.trim() || 'বাংলা';
     const subjectSlug = toSubjectKey(cleanSubject);
 
@@ -699,6 +1060,108 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
     }
   };
 
+  const classSelectorBar = (
+    <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+      <div>
+        <label className="block mb-1 font-medium text-slate-500">
+          {lang === 'bn' ? 'শ্রেণি (সকল শ্রেণি)' : 'Class (All Classes)'}
+        </label>
+        <select
+          value={selectedClass}
+          onChange={(e) => handleClassChange(e.target.value)}
+          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+        >
+          {classOptions.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div>
+        <label className="block mb-1 font-medium text-slate-500">
+          {lang === 'bn' ? 'শাখা' : 'Section'}
+        </label>
+        <input
+          list="daily-eval-section-options"
+          value={selectedSection}
+          onChange={(e) => setSelectedSection(e.target.value)}
+          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+        />
+        <datalist id="daily-eval-section-options">
+          {sectionOptions.map((sec) => (
+            <option key={sec} value={sec} />
+          ))}
+        </datalist>
+      </div>
+
+      <div>
+        <label className="block mb-1 font-medium text-slate-500">
+          {lang === 'bn' ? 'বিষয়' : 'Subject'}
+        </label>
+        {!customSubjectMode ? (
+          <select
+            value={subject}
+            onChange={(e) => {
+              if (e.target.value === '__custom__') {
+                setCustomSubjectMode(true);
+                setSubject('');
+              } else {
+                setSubject(e.target.value);
+              }
+            }}
+            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+          >
+            {subjectOptions.map((subj) => (
+              <option key={subj} value={subj}>
+                {subj}
+              </option>
+            ))}
+            <option value="__custom__">
+              {lang === 'bn' ? '+ অন্যান্য বিষয় লিখুন...' : '+ Custom Subject...'}
+            </option>
+          </select>
+        ) : (
+          <div className="flex gap-1.5">
+            <input
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              placeholder={lang === 'bn' ? 'বিষয়ের নাম লিখুন...' : 'Enter subject...'}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setCustomSubjectMode(false);
+                if (!subject.trim()) setSubject(subjectOptions[0] || 'বাংলা');
+              }}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] shrink-0 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {lang === 'bn' ? 'তালিকা' : 'List'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div>
+        <label className="block mb-1 font-medium text-slate-500">
+          {lang === 'bn' ? 'তারিখ' : 'Date'}
+        </label>
+        <input
+          type="date"
+          value={date}
+          onChange={(e) => setDate(e.target.value)}
+          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+        />
+      </div>
+    </div>
+  );
+
+  const savedEvalCountForClass = presentStudents.filter((stu) =>
+    evaluations.some((ev) => ev.studentId === stu.id && ev.date === date && ev.subject === subject)
+  ).length;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -708,202 +1171,94 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {lang === 'bn'
-              ? 'সকল শ্রেণির বিষয়ভিত্তিক বাড়ির কাজ, ক্লাসওয়ার্ক, অংশগ্রহণ ও আচরণ মূল্যায়ন (অনুপস্থিত শিক্ষার্থীদের মূল্যায়ন বন্ধ থাকে)'
-              : 'Record subject-wise homework, classwork, participation, and behavior across all classes.'}
+              ? 'উপস্থিতি নিশ্চিতকরণ এবং শ্রেণি ও বিষয়ভিত্তিক দৈনিক মূল্যায়ন — নিচের যেকোনো বাটনে ক্লিক করে পপআপে কাজ সম্পন্ন করুন।'
+              : 'Confirm class attendance and record daily subject evaluations using the popup actions below.'}
           </p>
         </div>
+      </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {canConfirmAttendance && (
-            <button
-              type="button"
-              onClick={() => setAttOpen((prev) => !prev)}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap border ${
-                attOpen
-                  ? 'bg-amber-700 text-white border-amber-700 hover:bg-amber-800'
-                  : 'bg-white dark:bg-slate-900 text-emerald-900 dark:text-emerald-300 border-emerald-700 hover:bg-emerald-50 dark:hover:bg-slate-800'
-              }`}
-            >
-              <CheckSquare className="w-4 h-4" />
+      {/* Primary Action Buttons (Open in Dedicated Popup Modals) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <button
+          type="button"
+          onClick={() => {
+            setAttFeedback(null);
+            setAttError(null);
+            setAttendanceModalOpen(true);
+          }}
+          className="p-5 rounded-2xl border-2 border-emerald-200 dark:border-emerald-900/70 bg-white dark:bg-slate-900 hover:border-emerald-700 dark:hover:border-emerald-500 hover:bg-emerald-50/40 dark:hover:bg-emerald-950/30 transition-all text-left flex items-center justify-between gap-4 shadow-xs"
+        >
+          <div className="space-y-1">
+            <span className="inline-flex items-center gap-2 text-base font-bold text-emerald-900 dark:text-emerald-300">
+              <CheckSquare className="w-5 h-5" />
               {lang === 'bn' ? 'উপস্থিতি নিশ্চিত করোন' : 'Confirm Attendance'}
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={!canEvaluate || saving || classStudents.length === 0}
-            onClick={handleBulkSave}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
-          >
-            <Save className="w-4 h-4" />
-            {saving ? '...' : t('saveEvaluations')}
-          </button>
-        </div>
-      </div>
-
-      {/* Selector Bar */}
-      <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-        <div>
-          <label className="block mb-1 font-medium text-slate-500">
-            {lang === 'bn' ? 'শ্রেণি (সকল শ্রেণি)' : 'Class (All Classes)'}
-          </label>
-          <select
-            value={selectedClass}
-            onChange={(e) => handleClassChange(e.target.value)}
-            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-          >
-            {classOptions.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div>
-          <label className="block mb-1 font-medium text-slate-500">
-            {lang === 'bn' ? 'শাখা' : 'Section'}
-          </label>
-          <input
-            list="daily-eval-section-options"
-            value={selectedSection}
-            onChange={(e) => setSelectedSection(e.target.value)}
-            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-          />
-          <datalist id="daily-eval-section-options">
-            {sectionOptions.map((sec) => (
-              <option key={sec} value={sec} />
-            ))}
-          </datalist>
-        </div>
-
-        <div>
-          <label className="block mb-1 font-medium text-slate-500">
-            {lang === 'bn' ? 'বিষয়' : 'Subject'}
-          </label>
-          {!customSubjectMode ? (
-            <select
-              value={subject}
-              onChange={(e) => {
-                if (e.target.value === '__custom__') {
-                  setCustomSubjectMode(true);
-                  setSubject('');
-                } else {
-                  setSubject(e.target.value);
-                }
-              }}
-              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-            >
-              {subjectOptions.map((subj) => (
-                <option key={subj} value={subj}>
-                  {subj}
-                </option>
-              ))}
-              <option value="__custom__">
-                {lang === 'bn' ? '+ অন্যান্য বিষয় লিখুন...' : '+ Custom Subject...'}
-              </option>
-            </select>
-          ) : (
-            <div className="flex gap-1.5">
-              <input
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                placeholder={lang === 'bn' ? 'বিষয়ের নাম লিখুন...' : 'Enter subject...'}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  setCustomSubjectMode(false);
-                  if (!subject.trim()) setSubject(subjectOptions[0] || 'বাংলা');
-                }}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] shrink-0 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                {lang === 'bn' ? 'তালিকা' : 'List'}
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div>
-          <label className="block mb-1 font-medium text-slate-500">
-            {lang === 'bn' ? 'তারিখ' : 'Date'}
-          </label>
-          <input
-            type="date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-          />
-        </div>
-      </div>
-
-      {canConfirmAttendance && attOpen && (
-        <ClassAttendanceConfirmationPanel
-          lang={lang}
-          user={user}
-          settings={settings}
-          students={students}
-          teachers={teachers}
-          attendance={attendance}
-          evaluations={evaluations}
-          examMarks={examMarks}
-          portalToken={portalToken}
-          isOffline={isOffline}
-          onPendingChanged={onPendingChanged}
-          onSaved={onPortalEvalSuccess}
-          onClose={() => setAttOpen(false)}
-          controlledClass={selectedClass}
-          controlledSection={selectedSection}
-          controlledSubject={subject}
-          controlledDate={date}
-          onControlledClassChange={handleClassChange}
-          onControlledSectionChange={setSelectedSection}
-          onControlledSubjectChange={setSubject}
-          onControlledDateChange={setDate}
-          hideSelectors
-        />
-      )}
-
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
-          <input
-            type="checkbox"
-            checked={sendImmediateAlert}
-            onChange={(e) => setSendImmediateAlert(e.target.checked)}
-          />
-          <span>
-            {lang === 'bn'
-              ? 'বাড়ির কাজ অসম্পন্ন থাকলে অভিভাবকের WhatsApp Queue-তে তাৎক্ষণিক বার্তা যোগ করুন'
-              : 'Queue immediate WhatsApp alert when homework is marked Incomplete'}
-          </span>
-        </label>
-
-        {classStudents.length > 0 && (
-          <div className="flex items-center gap-3 text-xs font-medium">
-            <span className="text-emerald-700 dark:text-emerald-400">
-              {lang === 'bn' ? `উপস্থিত: ${presentStudents.length} জন` : `Present: ${presentStudents.length}`}
             </span>
-            {absentStudents.length > 0 && (
-              <span className="text-rose-700 dark:text-rose-400">
-                {lang === 'bn'
-                  ? `অনুপস্থিত: ${absentStudents.length} জন (মূল্যায়ন বন্ধ)`
-                  : `Absent: ${absentStudents.length} (Evaluation disabled)`}
-              </span>
-            )}
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'bn'
+                ? 'টিক মার্ক দিয়ে শ্রেণি ও বিষয়ভিত্তিক উপস্থিতি নিশ্চিত ও অনুপস্থিত এলার্ট পাঠান (পপআপ)'
+                : 'Mark tick-check class attendance and trigger absent guardian alerts'}
+            </p>
           </div>
-        )}
+          <span className="px-3.5 py-2 rounded-lg bg-emerald-900 text-white text-xs font-semibold shrink-0">
+            {lang === 'bn' ? 'খুলুন' : 'Open'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setFeedback(null);
+            setError(null);
+            setEvaluationModalOpen(true);
+          }}
+          className="p-5 rounded-2xl border-2 border-sky-200 dark:border-sky-900/70 bg-white dark:bg-slate-900 hover:border-sky-700 dark:hover:border-sky-500 hover:bg-sky-50/40 dark:hover:bg-sky-950/30 transition-all text-left flex items-center justify-between gap-4 shadow-xs"
+        >
+          <div className="space-y-1">
+            <span className="inline-flex items-center gap-2 text-base font-bold text-sky-900 dark:text-sky-300">
+              <ClipboardCheck className="w-5 h-5" />
+              {lang === 'bn' ? 'দৈনিক মূল্যায়ন করোন' : 'Daily Evaluation'}
+            </span>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'bn'
+                ? 'উপস্থিত শিক্ষার্থীদের বাড়ির কাজ, ক্লাসওয়ার্ক, অংশগ্রহণ ও মন্তব্য মূল্যায়ন করুন (পপআপ)'
+                : 'Evaluate present students homework, classwork, participation, and notes'}
+            </p>
+          </div>
+          <span className="px-3.5 py-2 rounded-lg bg-sky-900 text-white text-xs font-semibold shrink-0">
+            {lang === 'bn' ? 'খুলুন' : 'Open'}
+          </span>
+        </button>
       </div>
 
-      {fromProfile && absentStudents.length > 0 && (
-        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-900 dark:text-rose-200 flex items-center gap-2">
-          <Ban className="w-4 h-4 shrink-0" />
-          <span>
-            {lang === 'bn'
-              ? `অনুপস্থিত ${absentStudents.length} জন শিক্ষার্থীর জন্য প্রোফাইল থেকে দৈনিক মূল্যায়নের কোনো অপশন রাখা হয়নি।`
-              : `${absentStudents.length} absent students have evaluation options disabled.`}
-          </span>
+      {/* Selector Bar & Quick Summary Overview */}
+      {classSelectorBar}
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <p className="text-slate-500">{lang === 'bn' ? 'মোট সক্রিয় শিক্ষার্থী' : 'Total Students'}</p>
+          <p className="text-xl font-bold font-mono text-slate-950 dark:text-white mt-1">
+            {classStudents.length}
+          </p>
         </div>
-      )}
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <p className="text-slate-500">{lang === 'bn' ? 'উপস্থিত' : 'Present'}</p>
+          <p className="text-xl font-bold font-mono text-emerald-700 dark:text-emerald-400 mt-1">
+            {presentStudents.length}
+          </p>
+        </div>
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <p className="text-slate-500">{lang === 'bn' ? 'অনুপস্থিত' : 'Absent'}</p>
+          <p className="text-xl font-bold font-mono text-rose-700 dark:text-rose-400 mt-1">
+            {absentStudents.length}
+          </p>
+        </div>
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <p className="text-slate-500">{lang === 'bn' ? 'মূল্যায়িত' : 'Evaluated'}</p>
+          <p className="text-xl font-bold font-mono text-sky-700 dark:text-sky-400 mt-1">
+            {savedEvalCountForClass}
+          </p>
+        </div>
+      </div>
 
       {feedback && (
         <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
@@ -912,177 +1267,463 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         </div>
       )}
 
-      {error && (
-        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{error}</span>
+      {attFeedback && (
+        <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{attFeedback}</span>
         </div>
       )}
 
-      {/* Checklist Grid */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-            <tr>
-              <th className="py-3 px-4 font-medium">Roll & Student</th>
-              <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'বাড়ির কাজ' : 'Homework'}</th>
-              <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'ক্লাসওয়ার্ক' : 'Classwork'}</th>
-              <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'অংশগ্রহণ' : 'Participation'}</th>
-              <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'আচরণ' : 'Behavior'}</th>
-              <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'মন্তব্য' : 'Comment'}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {classStudents.map((stu) => {
-              const isAbsent = absentStudentIds.has(stu.id);
-              if (isAbsent) {
-                return (
-                  <tr key={stu.id} className="bg-rose-50/40 dark:bg-rose-950/20">
-                    <td className="py-3 px-4">
-                      <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
-                        <span>
-                          <span className="font-mono text-slate-500 mr-2">#{stu.roll}</span>
-                          {lang === 'bn' ? stu.nameBn : stu.nameEn}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 text-[11px] font-semibold">
-                          {lang === 'bn' ? 'অনুপস্থিত' : 'Absent'}
-                        </span>
-                      </p>
-                      <p className="font-mono text-[11px] text-slate-500">{stu.studentCode}</p>
-                    </td>
-                    <td colSpan={5} className="py-3 px-4 text-rose-800 dark:text-rose-300 font-medium">
-                      <div className="inline-flex items-center gap-2">
-                        <Ban className="w-3.5 h-3.5 shrink-0" />
-                        <span>
-                          {lang === 'bn'
-                            ? 'অনুপস্থিত — মূল্যায়নের কোনো অপশন নেই'
-                            : 'Absent — Evaluation disabled'}
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              }
+      {/* Popup Modal 1: Confirm Attendance (উপস্থিতি নিশ্চিত করোন) */}
+      {attendanceModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="max-w-4xl w-full max-h-[92vh] flex flex-col rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-950 dark:text-white flex items-center gap-2">
+                  <CheckSquare className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
+                  <span>{lang === 'bn' ? 'উপস্থিতি নিশ্চিত করোন (শ্রেণি ও বিষয়ভিত্তিক)' : 'Confirm Class Attendance'}</span>
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {selectedClass} · {selectedSection} · {subject} · {date}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAttendanceModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
-              const row = getRow(stu.id);
-              return (
-                <tr key={stu.id}>
-                  <td className="py-3 px-4">
-                    <p className="font-semibold text-slate-900 dark:text-white">
-                      <span className="font-mono text-slate-500 mr-2">#{stu.roll}</span>
-                      {lang === 'bn' ? stu.nameBn : stu.nameEn}
-                    </p>
-                    <p className="font-mono text-[11px] text-slate-500">{stu.studentCode}</p>
-                  </td>
-                  <td className="py-3 px-4">
-                    <div className="inline-flex rounded-lg p-0.5 bg-slate-100 dark:bg-slate-800">
-                      <button
-                        type="button"
-                        onClick={() => updateRow(stu.id, { homeworkStatus: 'Done' })}
-                        className={`px-2.5 py-1 rounded-md font-medium ${
-                          row.homeworkStatus === 'Done'
-                            ? 'bg-emerald-800 text-white'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        {lang === 'bn' ? 'সম্পন্ন' : 'Done'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateRow(stu.id, { homeworkStatus: 'Incomplete' })}
-                        className={`px-2.5 py-1 rounded-md font-medium ${
-                          row.homeworkStatus === 'Incomplete'
-                            ? 'bg-rose-700 text-white'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        {lang === 'bn' ? 'অসম্পন্ন' : 'Incomplete'}
-                      </button>
-                    </div>
-                  </td>
-                  <td className="py-3 px-4">
-                    <div className="inline-flex rounded-lg p-0.5 bg-slate-100 dark:bg-slate-800">
-                      <button
-                        type="button"
-                        onClick={() => updateRow(stu.id, { classworkStatus: 'Done' })}
-                        className={`px-2.5 py-1 rounded-md font-medium ${
-                          row.classworkStatus === 'Done'
-                            ? 'bg-emerald-800 text-white'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        {lang === 'bn' ? 'সম্পন্ন' : 'Done'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateRow(stu.id, { classworkStatus: 'Incomplete' })}
-                        className={`px-2.5 py-1 rounded-md font-medium ${
-                          row.classworkStatus === 'Incomplete'
-                            ? 'bg-rose-700 text-white'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        {lang === 'bn' ? 'অসম্পন্ন' : 'Incomplete'}
-                      </button>
-                    </div>
-                  </td>
-                  <td className="py-3 px-4">
-                    <select
-                      value={row.participation}
-                      onChange={(e) =>
-                        updateRow(stu.id, {
-                          participation: e.target.value as DraftRow['participation'],
-                        })
-                      }
-                      className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="Good">{lang === 'bn' ? 'ভালো' : 'Good'}</option>
-                      <option value="Satisfactory">{lang === 'bn' ? 'সন্তোষজনক' : 'Satisfactory'}</option>
-                      <option value="Needs_Improvement">{lang === 'bn' ? 'উন্নতি প্রয়োজন' : 'Needs Work'}</option>
-                    </select>
-                  </td>
-                  <td className="py-3 px-4">
-                    <select
-                      value={row.behavior}
-                      onChange={(e) =>
-                        updateRow(stu.id, { behavior: e.target.value as DraftRow['behavior'] })
-                      }
-                      className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value="Good">{lang === 'bn' ? 'ভালো' : 'Good'}</option>
-                      <option value="Satisfactory">{lang === 'bn' ? 'সন্তোষজনক' : 'Satisfactory'}</option>
-                      <option value="Needs_Improvement">{lang === 'bn' ? 'উন্নতি প্রয়োজন' : 'Needs Work'}</option>
-                    </select>
-                  </td>
-                  <td className="py-3 px-4">
-                    <input
-                      type="text"
-                      value={row.comment}
-                      onChange={(e) => updateRow(stu.id, { comment: e.target.value })}
-                      placeholder={lang === 'bn' ? 'সংক্ষিপ্ত মন্তব্য...' : 'Short note...'}
-                      className="w-40 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                    />
-                  </td>
-                </tr>
-              );
-            })}
-            {classStudents.length === 0 && (
-              <tr>
-                <td colSpan={6} className="py-10 text-center text-slate-500">
-                  <div className="inline-flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-600" />
-                    <span>
-                      {lang === 'bn'
-                        ? `${selectedClass}-${selectedSection} শ্রেণিতে কোনো সক্রিয় শিক্ষার্থী নেই।`
-                        : `No active students found in ${selectedClass}-${selectedSection}.`}
+            <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {classSelectorBar}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={attSendWhatsapp}
+                    onChange={(e) => setAttSendWhatsapp(e.target.checked)}
+                  />
+                  <span>
+                    {lang === 'bn'
+                      ? 'অনুপস্থিত থাকলে অভিভাবকের কাছে মেসেজ ও WhatsApp বার্তা পাঠান'
+                      : 'Send absent notification & WhatsApp alerts to guardians'}
+                  </span>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, 'Present' | 'Late' | 'Absent'> = {};
+                    classStudents.forEach((s) => {
+                      next[s.id] = 'Present';
+                    });
+                    setAttDrafts(next);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 font-medium hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                >
+                  {lang === 'bn' ? 'সকলকে উপস্থিত মার্ক করুন' : 'Mark All Present'}
+                </button>
+              </div>
+
+              {attFeedback && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{attFeedback}</span>
+                </div>
+              )}
+
+              {attError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{attError}</span>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'রোল ও শিক্ষার্থী' : 'Roll & Student'}</th>
+                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'উপস্থিতি (টিক মার্ক)' : 'Attendance Check'}</th>
+                      <th className="py-2.5 px-4 font-medium">{lang === 'bn' ? 'QR গেট অবস্থা' : 'QR Gate Status'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {classStudents.map((stu) => {
+                      const st = getInitialStudentAttStatus(stu.id);
+                      const dayEvs = attendance.filter((a) => a.studentId === stu.id && a.date === date);
+                      const hasQrIn = dayEvs.some((a) => a.eventType === 'Entry');
+                      const hasQrOut = dayEvs.some((a) => a.eventType === 'Exit');
+                      return (
+                        <tr key={stu.id}>
+                          <td className="py-2.5 px-4">
+                            <p className="font-semibold text-slate-900 dark:text-white">
+                              <span className="font-mono text-slate-500 mr-2">#{stu.roll}</span>
+                              {lang === 'bn' ? stu.nameBn : stu.nameEn}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-500">{stu.studentCode}</p>
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <div className="inline-flex items-center gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => setAttDrafts((prev) => ({ ...prev, [stu.id]: 'Present' }))}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium border ${
+                                  st === 'Present'
+                                    ? 'bg-emerald-800 text-white border-emerald-800'
+                                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                {lang === 'bn' ? 'উপস্থিত' : 'Present'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setAttDrafts((prev) => ({ ...prev, [stu.id]: 'Late' }))}
+                                className={`px-2.5 py-1 rounded-md font-medium border ${
+                                  st === 'Late'
+                                    ? 'bg-amber-600 text-white border-amber-600'
+                                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {lang === 'bn' ? 'বিলম্ব' : 'Late'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setAttDrafts((prev) => ({ ...prev, [stu.id]: 'Absent' }))}
+                                className={`px-2.5 py-1 rounded-md font-medium border ${
+                                  st === 'Absent'
+                                    ? 'bg-rose-700 text-white border-rose-700'
+                                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {lang === 'bn' ? 'অনুপস্থিত' : 'Absent'}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-[11px]">
+                            {hasQrOut
+                              ? lang === 'bn'
+                                ? 'প্রস্থান সম্পন্ন'
+                                : 'Exited'
+                              : hasQrIn
+                                ? lang === 'bn'
+                                  ? 'স্কুলে প্রবেশ করেছে'
+                                  : 'Entered School'
+                                : lang === 'bn'
+                                  ? 'স্ক্যান নেই'
+                                  : 'No Scan'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {classStudents.length === 0 && (
+                      <tr>
+                        <td colSpan={3} className="py-8 text-center text-slate-500">
+                          {lang === 'bn'
+                            ? `${selectedClass}-${selectedSection} শ্রেণিতে কোনো শিক্ষার্থী নেই।`
+                            : 'No students found.'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2 bg-slate-50 dark:bg-slate-950/50">
+              <button
+                type="button"
+                onClick={() => setAttendanceModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={attSaving || classStudents.length === 0}
+                onClick={handleSaveClassAttendance}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                {attSaving ? '...' : lang === 'bn' ? 'উপস্থিতি সংরক্ষণ করুন' : 'Save Attendance'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Popup Modal 2: Daily Evaluation (দৈনিক মূল্যায়ন করোন) */}
+      {evaluationModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="max-w-5xl w-full max-h-[92vh] flex flex-col rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-950 dark:text-white flex items-center gap-2">
+                  <ClipboardCheck className="w-5 h-5 text-sky-700 dark:text-sky-400" />
+                  <span>{lang === 'bn' ? 'দৈনিক মূল্যায়ন করোন' : 'Record Daily Evaluation'}</span>
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {selectedClass} · {selectedSection} · {subject} · {date}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEvaluationModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {classSelectorBar}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={sendImmediateAlert}
+                    onChange={(e) => setSendImmediateAlert(e.target.checked)}
+                  />
+                  <span>
+                    {lang === 'bn'
+                      ? 'বাড়ির কাজ অসম্পন্ন থাকলে অভিভাবকের WhatsApp Queue-তে তাৎক্ষণিক বার্তা যোগ করুন'
+                      : 'Queue immediate WhatsApp alert when homework is marked Incomplete'}
+                  </span>
+                </label>
+
+                {classStudents.length > 0 && (
+                  <div className="flex items-center gap-3 font-medium">
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      {lang === 'bn' ? `উপস্থিত: ${presentStudents.length} জন` : `Present: ${presentStudents.length}`}
                     </span>
+                    {absentStudents.length > 0 && (
+                      <span className="text-rose-700 dark:text-rose-400">
+                        {lang === 'bn'
+                          ? `অনুপস্থিত: ${absentStudents.length} জন (মূল্যায়ন বন্ধ)`
+                          : `Absent: ${absentStudents.length} (Disabled)`}
+                      </span>
+                    )}
                   </div>
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+                )}
+              </div>
+
+              {(fromProfile || absentStudents.length > 0) && absentStudents.length > 0 && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-200 flex items-center gap-2">
+                  <Ban className="w-4 h-4 shrink-0" />
+                  <span>
+                    {lang === 'bn'
+                      ? `অনুপস্থিত ${absentStudents.length} জন শিক্ষার্থীর জন্য দৈনিক মূল্যায়নের কোনো অপশন রাখা হয়নি।`
+                      : `${absentStudents.length} absent students have evaluation options disabled.`}
+                  </span>
+                </div>
+              )}
+
+              {feedback && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+                  {isOffline ? <Clock className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                  <span>{feedback}</span>
+                </div>
+              )}
+
+              {error && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-3 px-4 font-medium">Roll & Student</th>
+                      <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'বাড়ির কাজ' : 'Homework'}</th>
+                      <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'ক্লাসওয়ার্ক' : 'Classwork'}</th>
+                      <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'অংশগ্রহণ' : 'Participation'}</th>
+                      <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'আচরণ' : 'Behavior'}</th>
+                      <th className="py-3 px-4 font-medium">{lang === 'bn' ? 'মন্তব্য' : 'Comment'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {classStudents.map((stu) => {
+                      const isAbsent = absentStudentIds.has(stu.id);
+                      if (isAbsent) {
+                        return (
+                          <tr key={stu.id} className="bg-rose-50/40 dark:bg-rose-950/20">
+                            <td className="py-3 px-4">
+                              <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                                <span>
+                                  <span className="font-mono text-slate-500 mr-2">#{stu.roll}</span>
+                                  {lang === 'bn' ? stu.nameBn : stu.nameEn}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 text-[11px] font-semibold">
+                                  {lang === 'bn' ? 'অনুপস্থিত' : 'Absent'}
+                                </span>
+                              </p>
+                              <p className="font-mono text-[11px] text-slate-500">{stu.studentCode}</p>
+                            </td>
+                            <td colSpan={5} className="py-3 px-4 text-rose-800 dark:text-rose-300 font-medium">
+                              <div className="inline-flex items-center gap-2">
+                                <Ban className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {lang === 'bn'
+                                    ? 'অনুপস্থিত — মূল্যায়নের কোনো অপশন নেই'
+                                    : 'Absent — Evaluation disabled'}
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      }
+
+                      const row = getRow(stu.id);
+                      return (
+                        <tr key={stu.id}>
+                          <td className="py-3 px-4">
+                            <p className="font-semibold text-slate-900 dark:text-white">
+                              <span className="font-mono text-slate-500 mr-2">#{stu.roll}</span>
+                              {lang === 'bn' ? stu.nameBn : stu.nameEn}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-500">{stu.studentCode}</p>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="inline-flex rounded-lg p-0.5 bg-slate-100 dark:bg-slate-800">
+                              <button
+                                type="button"
+                                onClick={() => updateRow(stu.id, { homeworkStatus: 'Done' })}
+                                className={`px-2.5 py-1 rounded-md font-medium ${
+                                  row.homeworkStatus === 'Done'
+                                    ? 'bg-emerald-800 text-white'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {lang === 'bn' ? 'সম্পন্ন' : 'Done'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateRow(stu.id, { homeworkStatus: 'Incomplete' })}
+                                className={`px-2.5 py-1 rounded-md font-medium ${
+                                  row.homeworkStatus === 'Incomplete'
+                                    ? 'bg-rose-700 text-white'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {lang === 'bn' ? 'অসম্পন্ন' : 'Incomplete'}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="inline-flex rounded-lg p-0.5 bg-slate-100 dark:bg-slate-800">
+                              <button
+                                type="button"
+                                onClick={() => updateRow(stu.id, { classworkStatus: 'Done' })}
+                                className={`px-2.5 py-1 rounded-md font-medium ${
+                                  row.classworkStatus === 'Done'
+                                    ? 'bg-emerald-800 text-white'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {lang === 'bn' ? 'সম্পন্ন' : 'Done'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateRow(stu.id, { classworkStatus: 'Incomplete' })}
+                                className={`px-2.5 py-1 rounded-md font-medium ${
+                                  row.classworkStatus === 'Incomplete'
+                                    ? 'bg-rose-700 text-white'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {lang === 'bn' ? 'অসম্পন্ন' : 'Incomplete'}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <select
+                              value={row.participation}
+                              onChange={(e) =>
+                                updateRow(stu.id, {
+                                  participation: e.target.value as DraftRow['participation'],
+                                })
+                              }
+                              className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                            >
+                              <option value="Good">{lang === 'bn' ? 'ভালো' : 'Good'}</option>
+                              <option value="Satisfactory">{lang === 'bn' ? 'সন্তোষজনক' : 'Satisfactory'}</option>
+                              <option value="Needs_Improvement">{lang === 'bn' ? 'উন্নতি প্রয়োজন' : 'Needs Work'}</option>
+                            </select>
+                          </td>
+                          <td className="py-3 px-4">
+                            <select
+                              value={row.behavior}
+                              onChange={(e) =>
+                                updateRow(stu.id, { behavior: e.target.value as DraftRow['behavior'] })
+                              }
+                              className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                            >
+                              <option value="Good">{lang === 'bn' ? 'ভালো' : 'Good'}</option>
+                              <option value="Satisfactory">{lang === 'bn' ? 'সন্তোষজনক' : 'Satisfactory'}</option>
+                              <option value="Needs_Improvement">{lang === 'bn' ? 'উন্নতি প্রয়োজন' : 'Needs Work'}</option>
+                            </select>
+                          </td>
+                          <td className="py-3 px-4">
+                            <input
+                              type="text"
+                              value={row.comment}
+                              onChange={(e) => updateRow(stu.id, { comment: e.target.value })}
+                              placeholder={lang === 'bn' ? 'সংক্ষিপ্ত মন্তব্য...' : 'Short note...'}
+                              className="w-40 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {classStudents.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-10 text-center text-slate-500">
+                          <div className="inline-flex items-center gap-2">
+                            <AlertTriangle className="w-4 h-4 text-amber-600" />
+                            <span>
+                              {lang === 'bn'
+                                ? `${selectedClass}-${selectedSection} শ্রেণিতে কোনো সক্রিয় শিক্ষার্থী নেই।`
+                                : `No active students found in ${selectedClass}-${selectedSection}.`}
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2 bg-slate-50 dark:bg-slate-950/50">
+              <button
+                type="button"
+                onClick={() => setEvaluationModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={saving || classStudents.length === 0}
+                onClick={handleBulkSave}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-900 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                {saving ? '...' : t('saveEvaluations')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

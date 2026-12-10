@@ -1,13 +1,5 @@
 import { deleteApp, initializeApp, type FirebaseApp } from 'firebase/app';
-import {
-  createUserWithEmailAndPassword,
-  getAuth,
-  GoogleAuthProvider,
-  signInWithEmailAndPassword,
-  signOut as firebaseSignOut,
-  type Auth,
-  type UserCredential,
-} from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import defaultFirebaseConfig from '../../firebase-applet-config.json';
 
@@ -65,34 +57,6 @@ export async function initFirebaseRuntime(): Promise<void> {
 
   initWithConfig(defaultFirebaseConfig, false);
   void testConnection();
-}
-
-export async function signInFirebaseEmail(
-  email: string,
-  password: string
-): Promise<UserCredential> {
-  return signInWithEmailAndPassword(auth, email.trim(), password);
-}
-
-export async function createFirebaseEmailUser(
-  email: string,
-  password: string
-): Promise<{ uid: string; email: string }> {
-  const helperName = `user_creator_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  let tempApp: FirebaseApp | null = null;
-  try {
-    tempApp = initializeApp(activeFirebaseConfig, helperName);
-    const tempAuth = getAuth(tempApp);
-    const cred = await createUserWithEmailAndPassword(tempAuth, email.trim(), password);
-    const uid = cred.user.uid;
-    const resolvedEmail = cred.user.email || email.trim();
-    await firebaseSignOut(tempAuth).catch(() => {});
-    return { uid, email: resolvedEmail };
-  } finally {
-    if (tempApp) {
-      await deleteApp(tempApp).catch(() => {});
-    }
-  }
 }
 
 export async function testFirebaseConfigConnection(

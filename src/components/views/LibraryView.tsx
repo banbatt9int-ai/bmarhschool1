@@ -20,13 +20,11 @@ import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebas
 import { useT } from '../../i18n/translations';
 import { uploadPdfToCloudinary } from '../../lib/cloudinary';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
-import { hasPermission, resolveUserPermissions } from '../../lib/permissions';
 import type {
   Language,
   LibraryBook,
   LibraryCategory,
   LibraryVisibility,
-  PermissionKey,
   SchoolSettings,
   StudentPrivateRecord,
   UserAccount,
@@ -35,7 +33,6 @@ import type {
 interface LibraryViewProps {
   lang: Language;
   user: UserAccount;
-  permissions?: Set<PermissionKey>;
   settings: SchoolSettings;
   books: LibraryBook[];
   myStudents: StudentPrivateRecord[];
@@ -64,7 +61,6 @@ const CATEGORY_LABELS: Record<LibraryCategory, { bn: string; en: string }> = {
 export const LibraryView: React.FC<LibraryViewProps> = ({
   lang,
   user,
-  permissions,
   settings,
   books,
   myStudents,
@@ -106,9 +102,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     published: true,
   });
 
-  const perms = permissions || resolveUserPermissions(user, settings);
-  const canManage = !isCredentialSession && hasPermission(perms, 'manage_library');
-  const isStaff = !['student', 'parent'].includes(user.role);
+  const canManage =
+    !isCredentialSession &&
+    ['super_admin', 'school_admin', 'head_teacher', 'teacher'].includes(user.role);
+  const isStaff = !['student', 'parent', 'scanner'].includes(user.role);
   const studentClassNames = new Set(myStudents.map((s) => s.className).filter(Boolean));
 
   // Filter books by visibility audience + search + category
