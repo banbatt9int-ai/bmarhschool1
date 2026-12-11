@@ -1,9 +1,17 @@
 import React, { useState } from 'react';
 import { Plus, Trash2, Pin } from 'lucide-react';
-import { deleteDoc, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { deleteDoc, doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useT } from '../../i18n/translations';
-import { formatWhatsappTemplate, isWhatsappTemplateEnabled } from '../../lib/whatsappTemplates';
+import {
+  formatWhatsappTemplate,
+  isAnyChannelTemplateEnabled,
+  isWhatsappTemplateEnabled,
+} from '../../lib/whatsappTemplates';
+import {
+  buildInitialQueueState,
+  dispatchMultiChannelNotification,
+} from '../../lib/notifications';
 import { CloudinaryImageUpload } from '../CloudinaryImageUpload';
 import type {
   HomeBanner,
@@ -274,22 +282,33 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
       });
 
       // Queue Notice Notification (SRS §8.3 & §22.3)
-      if (isWhatsappTemplateEnabled('noticeAlertBn', settings)) {
-        const eventId = `notif_notice_${id}`;
-        batch.set(doc(db, 'notification_queue', eventId), {
-          eventId,
+      const noticeMsgBn = (
+        formatWhatsappTemplate('noticeAlertBn', settings, {
+          title: noticeForm.titleBn,
+          date: publishDate,
+          category: noticeForm.category,
+          audience: noticeForm.audience,
+          school: settings.nameBn,
+        }) || `নতুন নোটিশ: ${noticeForm.titleBn}`
+      ).slice(0, 1000);
+      const anyNoticeOn = isAnyChannelTemplateEnabled('noticeAlertBn', settings);
+      const waNoticeOn = isWhatsappTemplateEnabled('noticeAlertBn', settings);
+      const noticeEventId = `notif_notice_${id}`;
+      if (anyNoticeOn) {
+        const qState = buildInitialQueueState(settings, {
+          allowWhatsapp: waNoticeOn,
+          hasPhone: true,
+        });
+        batch.set(doc(db, 'notification_queue', noticeEventId), {
+          eventId: noticeEventId,
           recipientName: `Audience: ${noticeForm.audience}`,
-          channel: 'Both',
+          channel: qState.channel,
           templateType: 'Notice',
-          messageBn: formatWhatsappTemplate('noticeAlertBn', settings, {
-            title: noticeForm.titleBn,
-            date: publishDate,
-            category: noticeForm.category,
-            audience: noticeForm.audience,
-            school: settings.nameBn,
-          }),
-          messageEn: `New Notice: ${noticeForm.titleEn}. Published: ${publishDate}.`,
-          status: 'Pending',
+          messageBn: noticeMsgBn,
+          messageEn: `New Notice: ${noticeForm.titleEn || noticeForm.titleBn}. Published: ${publishDate}.`.slice(0, 1000),
+          status: qState.status,
+          messengerStatus: qState.messengerStatus,
+          pushStatus: qState.pushStatus,
           createdBy: user.uid,
           createdAt: now,
           updatedAt: now,
@@ -308,6 +327,31 @@ export const NoticesBannersView: React.FC<NoticesBannersViewProps> = ({
       });
 
       await batch.commit();
+      if (anyNoticeOn && (settings.messengerEnabled || settings.pushEnabled)) {
+        void dispatchMultiChannelNotification({
+          settings,
+          targetType: 'broadcast',
+          titleBn: noticeForm.titleBn.trim() || 'নতুন নোটিশ',
+          messageBn: noticeMsgBn,
+          audience: noticeForm.audience as 'All' | 'Teachers' | 'Students' | 'Guardians',
+          skipWhatsapp: true,
+        }).then((mcRes) => {
+          const patch: Record<string, unknown> = {
+            messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+            pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+            updatedAt: serverTimestamp(),
+          };
+          if (!waNoticeOn) {
+            patch.status =
+              mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                ? 'Sent'
+                : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                  ? 'Failed'
+                  : 'Pending';
+          }
+          void updateDoc(doc(db, 'notification_queue', noticeEventId), patch).catch(() => {});
+        });
+      }
       setNoticeForm({
         titleBn: '',
         titleEn: '',

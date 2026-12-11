@@ -10,7 +10,7 @@ import {
   X,
   Check,
 } from 'lucide-react';
-import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../../lib/firebase';
 import { enqueueOfflineOperation } from '../../lib/offlineSync';
 import { pickValidPhone } from '../../lib/phone';
@@ -19,8 +19,13 @@ import {
   getConfiguredSubjectsEntry,
   getSchoolClassOptions,
   getSubjectsForClass,
+  isAnyChannelTemplateEnabled,
   isWhatsappTemplateEnabled,
 } from '../../lib/whatsappTemplates';
+import {
+  buildInitialQueueState,
+  dispatchMultiChannelNotification,
+} from '../../lib/notifications';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
@@ -498,7 +503,12 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         });
       });
 
-      const waDispatches: { phone: string; message: string }[] = [];
+      const waDispatches: { notifId: string; phone: string; message: string }[] = [];
+      const guardianAbsentNotifIds = new Map<string, string>();
+      const guardianAbsentWaOn = isWhatsappTemplateEnabled('classAbsentGuardianBn', settings);
+      const guardianAbsentAnyOn = isAnyChannelTemplateEnabled('classAbsentGuardianBn', settings);
+      const headAbsentNotifIds = new Map<string, string>();
+
       absentRows.forEach(({ stu }, i) => {
         const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
           name: stu.nameBn || stu.nameEn,
@@ -523,48 +533,52 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           recipientPhone: phone,
           subject: `${cleanSubject} — অনুপস্থিতির বার্তা`.slice(0, 160),
           body: messageBn.slice(0, 1500),
-          sendWhatsapp: Boolean(
-            attSendWhatsapp &&
-              isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) &&
-              phone
-          ),
-          whatsappStatus:
-            attSendWhatsapp &&
-            isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) &&
-            phone
-              ? 'Pending'
-              : 'None',
+          sendWhatsapp: Boolean(attSendWhatsapp && guardianAbsentWaOn && phone),
+          whatsappStatus: attSendWhatsapp && guardianAbsentWaOn && phone ? 'Pending' : 'None',
+          messengerStatus: attSendWhatsapp && guardianAbsentAnyOn && settings.messengerEnabled ? 'Pending' : 'None',
+          pushStatus: attSendWhatsapp && guardianAbsentAnyOn && settings.pushEnabled ? 'Pending' : 'None',
           read: false,
           createdAt: now,
         });
-        if (
+        const canQueueGuardianAbsent =
           attSendWhatsapp &&
-          isWhatsappTemplateEnabled('classAbsentGuardianBn', settings) &&
+          guardianAbsentAnyOn &&
           stu.guardianOptIn &&
-          phone
-        ) {
+          ((guardianAbsentWaOn && Boolean(phone)) || settings.messengerEnabled || settings.pushEnabled);
+        if (canQueueGuardianAbsent) {
           const notifId = `notif_abs_${date}_${subjectSlug}_${stu.id}_${i}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+          const qState = buildInitialQueueState(settings, {
+            allowWhatsapp: guardianAbsentWaOn,
+            hasPhone: Boolean(phone),
+          });
           batch.set(doc(db, 'notification_queue', notifId), {
             eventId: notifId,
             recipientName: (stu.guardianName || stu.nameBn || 'Guardian').slice(0, 160),
             recipientPhone: phone,
             studentId: stu.id,
-            channel: 'WhatsApp',
+            channel: qState.channel,
             templateType: 'Absent',
-            messageBn: messageBn.slice(0, 1000),
+            messageBn: (messageBn || `${stu.nameBn || stu.nameEn} অনুপস্থিত`).slice(0, 1000),
             messageEn: `Your child ${stu.nameEn || stu.nameBn} was absent in ${cleanSubject} on ${date}.`.slice(0, 1000),
-            status: 'Pending',
+            status: qState.status,
+            messengerStatus: qState.messengerStatus,
+            pushStatus: qState.pushStatus,
+            errorReason: qState.errorReason,
             ownerUid: (stu.ownerUid || '').slice(0, 128),
             parentUid: (stu.parentUid || '').slice(0, 128),
             createdBy: actorUid,
             createdAt: now,
             updatedAt: now,
           });
-          waDispatches.push({ phone, message: messageBn });
+          guardianAbsentNotifIds.set(stu.id, notifId);
+          if (guardianAbsentWaOn && phone) {
+            waDispatches.push({ notifId, phone, message: messageBn });
+          }
         }
       });
 
       const headAlertWaOn = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
+      const headAlertAnyOn = isAnyChannelTemplateEnabled('classAbsentHeadBn', settings);
       headAlertRows.forEach(({ stu }) => {
         const messageBn = formatWhatsappTemplate('classAbsentHeadBn', settings, {
           className: stu.className,
@@ -590,28 +604,43 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           body: messageBn.slice(0, 1500),
           sendWhatsapp: Boolean(headAlertWaOn && htPhone),
           whatsappStatus: headAlertWaOn && htPhone ? 'Pending' : 'None',
+          messengerStatus: headAlertAnyOn && settings.messengerEnabled ? 'Pending' : 'None',
+          pushStatus: headAlertAnyOn && settings.pushEnabled ? 'Pending' : 'None',
           read: false,
           createdAt: now,
         });
-        if (headAlertWaOn && htPhone) {
+        if (
+          headAlertAnyOn &&
+          ((headAlertWaOn && Boolean(htPhone)) || settings.messengerEnabled || settings.pushEnabled)
+        ) {
           const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+          const qState = buildInitialQueueState(settings, {
+            allowWhatsapp: headAlertWaOn,
+            hasPhone: Boolean(htPhone),
+          });
           batch.set(doc(db, 'notification_queue', htNotifId), {
             eventId: htNotifId,
             recipientName: htRecipientName.slice(0, 160),
             recipientPhone: htPhone.slice(0, 40),
             studentId: stu.id,
-            channel: 'WhatsApp',
+            channel: qState.channel,
             templateType: 'Absent',
-            messageBn: messageBn.slice(0, 1000),
+            messageBn: (messageBn || `${stu.nameBn || stu.nameEn} ক্লাশে অনুপস্থিত`).slice(0, 1000),
             messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn || stu.nameBn} absent in class.`.slice(0, 1000),
-            status: 'Pending',
+            status: qState.status,
+            messengerStatus: qState.messengerStatus,
+            pushStatus: qState.pushStatus,
+            errorReason: qState.errorReason,
             ownerUid: (stu.ownerUid || '').slice(0, 128),
             parentUid: (stu.parentUid || '').slice(0, 128),
             createdBy: actorUid,
             createdAt: now,
             updatedAt: now,
           });
-          waDispatches.push({ phone: htPhone, message: messageBn });
+          headAbsentNotifIds.set(stu.id, htNotifId);
+          if (headAlertWaOn && htPhone) {
+            waDispatches.push({ notifId: htNotifId, phone: htPhone, message: messageBn });
+          }
         }
       });
 
@@ -639,8 +668,105 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                 Authorization: `Bearer ${idToken}`,
               },
               body: JSON.stringify({ to: d.phone, message: d.message }),
-            });
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((resJson: { status?: 'Pending' | 'Sent' | 'Failed'; errorReason?: string } | null) => {
+                if (resJson?.status) {
+                  void updateDoc(doc(db, 'notification_queue', d.notifId), {
+                    status: resJson.status,
+                    errorReason: (resJson.errorReason || '').slice(0, 300),
+                    updatedAt: serverTimestamp(),
+                  }).catch(() => {});
+                }
+              })
+              .catch(() => {});
           }
+        }
+      }
+
+      if (attSendWhatsapp && guardianAbsentAnyOn && (settings.messengerEnabled || settings.pushEnabled)) {
+        for (const { stu } of absentRows) {
+          if (!stu.guardianOptIn) continue;
+          const messageBn = formatWhatsappTemplate('classAbsentGuardianBn', settings, {
+            name: stu.nameBn || stu.nameEn,
+            date,
+            subject: cleanSubject,
+            className: stu.className,
+            section: stu.section,
+            roll: stu.roll,
+            studentCode: stu.studentCode,
+            school: settings.nameBn,
+          });
+          const phone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '';
+          const notifId = guardianAbsentNotifIds.get(stu.id);
+          void dispatchMultiChannelNotification({
+            settings,
+            targetType: 'student',
+            studentId: stu.id,
+            recipientName: (stu.guardianName || stu.nameBn || 'Guardian').trim(),
+            recipientPhone: phone,
+            titleBn: `${cleanSubject} — ক্লাশে অনুপস্থিতি`,
+            messageBn,
+            skipWhatsapp: true,
+          }).then((mcRes) => {
+            if (!notifId) return;
+            const patch: Record<string, unknown> = {
+              messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+              pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+              updatedAt: serverTimestamp(),
+            };
+            if (!guardianAbsentWaOn || !phone) {
+              patch.status =
+                mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                  ? 'Sent'
+                  : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                    ? 'Failed'
+                    : 'Pending';
+            }
+            void updateDoc(doc(db, 'notification_queue', notifId), patch).catch(() => {});
+          });
+        }
+      }
+
+      if (headAlertAnyOn && headAlertRows.length > 0 && (settings.messengerEnabled || settings.pushEnabled)) {
+        for (const { stu } of headAlertRows) {
+          const messageBn = formatWhatsappTemplate('classAbsentHeadBn', settings, {
+            className: stu.className,
+            section: stu.section,
+            studentCode: stu.studentCode,
+            roll: stu.roll,
+            name: stu.nameBn || stu.nameEn,
+            date,
+            subject: cleanSubject,
+            school: settings.nameBn,
+          });
+          const notifId = headAbsentNotifIds.get(stu.id);
+          void dispatchMultiChannelNotification({
+            settings,
+            targetType: 'head_teacher',
+            teacherId: htRecipientId,
+            recipientName: htRecipientName,
+            recipientPhone: htPhone,
+            titleBn: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`,
+            messageBn,
+            skipWhatsapp: true,
+          }).then((mcRes) => {
+            if (!notifId) return;
+            const patch: Record<string, unknown> = {
+              messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+              pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+              updatedAt: serverTimestamp(),
+            };
+            if (!headAlertWaOn || !htPhone) {
+              patch.status =
+                mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                  ? 'Sent'
+                  : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                    ? 'Failed'
+                    : 'Pending';
+            }
+            void updateDoc(doc(db, 'notification_queue', notifId), patch).catch(() => {});
+          });
         }
       }
 
@@ -911,21 +1037,35 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
       }
 
       // Step 2: Best-effort notifications, messages, and audit log (never rolls back saved evaluations)
-      const htPendingWaDispatches: string[] = [];
+      const htPendingWaDispatches: { notifId: string; messageBn: string }[] = [];
+      const hwNotifIdMap = new Map<string, string>();
+      const htEvalNotifIdMap = new Map<string, string>();
+      const hwWaEnabled = isWhatsappTemplateEnabled('homeworkIncompleteBn', settings);
+      const hwAnyEnabled = isAnyChannelTemplateEnabled('homeworkIncompleteBn', settings);
+      const headAlertWaEnabled = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
+      const headAlertAnyEnabled = isAnyChannelTemplateEnabled('classAbsentHeadBn', settings);
+
       try {
         const metaBatch = writeBatch(db);
         let metaOps = 0;
 
-        if (sendImmediateAlert && isWhatsappTemplateEnabled('homeworkIncompleteBn', settings)) {
+        if (sendImmediateAlert && hwAnyEnabled) {
           for (const { stu, docId } of targetRows) {
             if (metaOps >= 350) break;
             const row = getRow(stu.id);
             if (!stu.guardianOptIn || row.homeworkStatus !== 'Incomplete') continue;
+            const targetPhone = (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40);
+            if (!(hwWaEnabled && targetPhone) && !settings.messengerEnabled && !settings.pushEnabled) continue;
+
             const eventId = `notif_hw_${docId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+            hwNotifIdMap.set(stu.id, eventId);
             const notifRef = doc(db, 'notification_queue', eventId);
             const notifSnap = await getDoc(notifRef).catch(() => null);
             if (!notifSnap || !notifSnap.exists()) {
-              const targetPhone = (pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '').slice(0, 40);
+              const qState = buildInitialQueueState(settings, {
+                allowWhatsapp: hwWaEnabled,
+                hasPhone: Boolean(targetPhone),
+              });
               const messageBn = (
                 formatWhatsappTemplate('homeworkIncompleteBn', settings, {
                   name: stu.nameBn || stu.nameEn,
@@ -945,11 +1085,14 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                 recipientName: (stu.guardianName || stu.nameBn || 'Guardian').trim().slice(0, 160) || 'Guardian',
                 recipientPhone: targetPhone,
                 studentId: stu.id,
-                channel: 'WhatsApp',
+                channel: qState.channel,
                 templateType: 'Daily_Evaluation',
                 messageBn,
                 messageEn,
-                status: 'Pending',
+                status: qState.status,
+                messengerStatus: qState.messengerStatus,
+                pushStatus: qState.pushStatus,
+                errorReason: qState.errorReason,
                 ownerUid: (stu.ownerUid || '').slice(0, 128),
                 parentUid: (stu.parentUid || '').slice(0, 128),
                 createdBy: actorUid,
@@ -961,27 +1104,37 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
           }
         }
 
-        const headAlertWaEnabled = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
         for (let i = 0; i < headAbsentAlertsToSend.length; i += 1) {
           if (metaOps >= 380) break;
           const { stu, messageBn } = headAbsentAlertsToSend[i];
-          if (headAlertWaEnabled && htPhone) {
+          if (
+            headAlertAnyEnabled &&
+            ((headAlertWaEnabled && Boolean(htPhone)) || settings.messengerEnabled || settings.pushEnabled)
+          ) {
             const htNotifId = `notif_htabs_${date}_${subjectSlug}_${stu.id}`
               .replace(/[^a-zA-Z0-9_-]/g, '_')
               .slice(0, 120);
+            htEvalNotifIdMap.set(stu.id, htNotifId);
             const htNotifRef = doc(db, 'notification_queue', htNotifId);
             const htNotifSnap = await getDoc(htNotifRef).catch(() => null);
             if (!htNotifSnap || !htNotifSnap.exists()) {
+              const qState = buildInitialQueueState(settings, {
+                allowWhatsapp: headAlertWaEnabled,
+                hasPhone: Boolean(htPhone),
+              });
               metaBatch.set(htNotifRef, {
                 eventId: htNotifId,
                 recipientName: htRecipientName.trim().slice(0, 160) || 'Head Teacher',
                 recipientPhone: htPhone.slice(0, 40),
                 studentId: stu.id,
-                channel: 'WhatsApp',
-                templateType: 'Daily_Evaluation',
-                messageBn: messageBn.slice(0, 1000),
+                channel: qState.channel,
+                templateType: 'Absent',
+                messageBn: (messageBn || `${stu.nameBn || stu.nameEn} ক্লাশে অনুপস্থিত`).slice(0, 1000),
                 messageEn: `${stu.className} ${stu.section} ${stu.studentCode} ${stu.roll} ${stu.nameEn || stu.nameBn} absent in class.`.slice(0, 1000),
-                status: 'Pending',
+                status: qState.status,
+                messengerStatus: qState.messengerStatus,
+                pushStatus: qState.pushStatus,
+                errorReason: qState.errorReason,
                 ownerUid: (stu.ownerUid || '').slice(0, 128),
                 parentUid: (stu.parentUid || '').slice(0, 128),
                 createdBy: actorUid,
@@ -989,7 +1142,9 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                 updatedAt: now,
               });
               metaOps += 1;
-              htPendingWaDispatches.push(messageBn);
+              if (headAlertWaEnabled && htPhone) {
+                htPendingWaDispatches.push({ notifId: htNotifId, messageBn });
+              }
             }
           }
 
@@ -1009,6 +1164,8 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
             body: messageBn.slice(0, 1500),
             sendWhatsapp: Boolean(headAlertWaEnabled && htPhone),
             whatsappStatus: headAlertWaEnabled && htPhone ? 'Pending' : 'None',
+            messengerStatus: headAlertAnyEnabled && settings.messengerEnabled ? 'Pending' : 'None',
+            pushStatus: headAlertAnyEnabled && settings.pushEnabled ? 'Pending' : 'None',
             read: false,
             createdAt: now,
           });
@@ -1031,9 +1188,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
         console.warn('Secondary evaluation alert/log write skipped:', metaErr);
       }
 
-      const hwWaEnabled = isWhatsappTemplateEnabled('homeworkIncompleteBn', settings);
-      const htWaEnabled = isWhatsappTemplateEnabled('classAbsentHeadBn', settings);
-      if (hwWaEnabled || htWaEnabled) {
+      if (hwWaEnabled || (headAlertWaEnabled && htPendingWaDispatches.length > 0)) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
           if (sendImmediateAlert && hwWaEnabled) {
@@ -1052,6 +1207,7 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                   studentCode: stu.studentCode,
                   school: settings.nameBn,
                 });
+                const nId = hwNotifIdMap.get(stu.id);
                 void fetch('/api/whatsapp/dispatch', {
                   method: 'POST',
                   headers: {
@@ -1062,12 +1218,23 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                     to: targetPhone,
                     message: messageBn,
                   }),
-                });
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((resJson: { status?: 'Pending' | 'Sent' | 'Failed'; errorReason?: string } | null) => {
+                    if (nId && resJson?.status) {
+                      void updateDoc(doc(db, 'notification_queue', nId), {
+                        status: resJson.status,
+                        errorReason: (resJson.errorReason || '').slice(0, 300),
+                        updatedAt: serverTimestamp(),
+                      }).catch(() => {});
+                    }
+                  })
+                  .catch(() => {});
               }
             }
           }
-          if (htWaEnabled) {
-            for (const htMsg of htPendingWaDispatches) {
+          if (headAlertWaEnabled && htPhone) {
+            for (const htItem of htPendingWaDispatches) {
               void fetch('/api/whatsapp/dispatch', {
                 method: 'POST',
                 headers: {
@@ -1076,11 +1243,101 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                 },
                 body: JSON.stringify({
                   to: htPhone,
-                  message: htMsg,
+                  message: htItem.messageBn,
                 }),
-              });
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((resJson: { status?: 'Pending' | 'Sent' | 'Failed'; errorReason?: string } | null) => {
+                  if (resJson?.status) {
+                    void updateDoc(doc(db, 'notification_queue', htItem.notifId), {
+                      status: resJson.status,
+                      errorReason: (resJson.errorReason || '').slice(0, 300),
+                      updatedAt: serverTimestamp(),
+                    }).catch(() => {});
+                  }
+                })
+                .catch(() => {});
             }
           }
+        }
+      }
+
+      if (sendImmediateAlert && hwAnyEnabled && (settings.messengerEnabled || settings.pushEnabled)) {
+        for (const stu of presentStudents) {
+          const row = getRow(stu.id);
+          if (stu.guardianOptIn && row.homeworkStatus === 'Incomplete') {
+            const messageBn = formatWhatsappTemplate('homeworkIncompleteBn', settings, {
+              name: stu.nameBn || stu.nameEn,
+              date,
+              subject: cleanSubject,
+              teacher: safeTeacherName,
+              className: stu.className,
+              section: stu.section,
+              roll: stu.roll,
+              studentCode: stu.studentCode,
+              school: settings.nameBn,
+            });
+            const targetPhone = pickValidPhone(stu.guardianWhatsapp, stu.guardianPhone) || '';
+            const nId = hwNotifIdMap.get(stu.id);
+            void dispatchMultiChannelNotification({
+              settings,
+              targetType: 'student',
+              studentId: stu.id,
+              recipientName: stu.guardianName || stu.nameBn,
+              recipientPhone: targetPhone,
+              titleBn: `${cleanSubject} — বাড়ির কাজ অসম্পন্ন`,
+              messageBn,
+              skipWhatsapp: true,
+            }).then((mcRes) => {
+              if (!nId) return;
+              const patch: Record<string, unknown> = {
+                messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+                pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+                updatedAt: serverTimestamp(),
+              };
+              if (!hwWaEnabled || !targetPhone) {
+                patch.status =
+                  mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                    ? 'Sent'
+                    : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                      ? 'Failed'
+                      : 'Pending';
+              }
+              void updateDoc(doc(db, 'notification_queue', nId), patch).catch(() => {});
+            });
+          }
+        }
+      }
+
+      if (headAlertAnyEnabled && headAbsentAlertsToSend.length > 0 && (settings.messengerEnabled || settings.pushEnabled)) {
+        for (const { stu, messageBn } of headAbsentAlertsToSend) {
+          const nId = htEvalNotifIdMap.get(stu.id);
+          void dispatchMultiChannelNotification({
+            settings,
+            targetType: 'head_teacher',
+            teacherId: htRecipientId,
+            recipientName: htRecipientName,
+            recipientPhone: htPhone,
+            titleBn: `${cleanSubject} — ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)`,
+            messageBn,
+            skipWhatsapp: true,
+          }).then((mcRes) => {
+            if (!nId) return;
+            const patch: Record<string, unknown> = {
+              messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+              pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+              updatedAt: serverTimestamp(),
+            };
+            if (!headAlertWaEnabled || !htPhone) {
+              patch.status =
+                mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                  ? 'Sent'
+                  : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                    ? 'Failed'
+                    : 'Pending';
+            }
+            void updateDoc(doc(db, 'notification_queue', nId), patch).catch(() => {});
+          });
         }
       }
 
@@ -1539,8 +1796,8 @@ export const DailyEvaluationView: React.FC<DailyEvaluationViewProps> = ({
                   />
                   <span>
                     {lang === 'bn'
-                      ? 'বাড়ির কাজ অসম্পন্ন থাকলে অভিভাবকের WhatsApp Queue-তে তাৎক্ষণিক বার্তা যোগ করুন'
-                      : 'Queue immediate WhatsApp alert when homework is marked Incomplete'}
+                      ? 'বাড়ির কাজ অসম্পন্ন থাকলে অভিভাবকের MASSEGE QUEUE-তে তাৎক্ষণিক বার্তা যোগ করুন'
+                      : 'Queue immediate alert in MASSEGE QUEUE when homework is marked Incomplete'}
                   </span>
                 </label>
 

@@ -6,6 +6,7 @@ import {
   type User as FirebaseUser,
 } from 'firebase/auth';
 import {
+  arrayUnion,
   collection,
   doc,
   getDoc,
@@ -19,6 +20,8 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
+import { Bell, X } from 'lucide-react';
+import { registerPushForActiveUser } from './lib/notifications';
 import {
   auth,
   db,
@@ -137,10 +140,22 @@ function SchoolAppContent() {
   const [pendingOps, setPendingOps] = useState<PendingOperation[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [seeding, setSeeding] = useState(false);
-  const [serverCapabilities, setServerCapabilities] = useState({
+  const [serverCapabilities, setServerCapabilities] = useState<{
+    cloudinarySignedReady: boolean;
+    whatsappReady: boolean;
+    messengerReady?: boolean;
+    pushReady?: boolean;
+    vapidPublicKey?: string;
+  }>({
     cloudinarySignedReady: false,
     whatsappReady: false,
+    messengerReady: false,
+    pushReady: false,
+    vapidPublicKey: '',
   });
+  const [showPushPrompt, setShowPushPrompt] = useState(false);
+  const [pushPromptBusy, setPushPromptBusy] = useState(false);
+  const pushAutoRegisteredUidRef = useRef<string | null>(null);
 
   const t = useT(lang);
   const activeUser = portalSession?.user || userAccount;
@@ -252,6 +267,9 @@ function SchoolAppContent() {
           setServerCapabilities({
             cloudinarySignedReady: Boolean(data.cloudinarySignedReady),
             whatsappReady: Boolean(data.whatsappReady),
+            messengerReady: Boolean(data.messengerReady),
+            pushReady: Boolean(data.pushReady),
+            vapidPublicKey: typeof data.vapidPublicKey === 'string' ? data.vapidPublicKey : '',
           });
         }
       })
@@ -801,6 +819,7 @@ function SchoolAppContent() {
             fees: isAccountant || role === 'receptionist' ? fees : undefined,
             ledger: isAccountant ? ledger : undefined,
             messages,
+            notifications: isHead || isAdmin ? notifications : undefined,
             libraryBooks,
           }),
         });
@@ -828,6 +847,7 @@ function SchoolAppContent() {
     fees,
     ledger,
     messages,
+    notifications,
     libraryBooks,
   ]);
 
@@ -1009,6 +1029,10 @@ function SchoolAppContent() {
             await upsertDoc('finance_ledger', item.docId, 'recordedBy', false);
           } else if (item.kind === 'ledger_delete') {
             batch.delete(doc(db, 'finance_ledger', item.docId));
+          } else if (item.kind === 'notification') {
+            await upsertDoc('notification_queue', item.docId, 'createdBy', true);
+          } else if (item.kind === 'notification_delete') {
+            batch.delete(doc(db, 'notification_queue', item.docId));
           } else if (item.kind === 'scanner_upsert') {
             await upsertDoc('scanner_devices', item.docId, 'createdBy', true);
           } else if (item.kind === 'notice_upsert') {
@@ -1025,6 +1049,36 @@ function SchoolAppContent() {
               { ...cleanBase, updatedBy: firebaseUser.uid, updatedAt: now },
               { merge: true }
             );
+          } else if (item.kind === 'student_messenger_update') {
+            batch.update(doc(db, 'students', item.docId), {
+              ...cleanBase,
+              updatedAt: now,
+            });
+          } else if (item.kind === 'teacher_messenger_update') {
+            batch.update(doc(db, 'teachers', item.docId), {
+              ...cleanBase,
+              updatedAt: now,
+            });
+          } else if (item.kind === 'student_push_update') {
+            const newTokens = Array.isArray(cleanBase.pushTokens)
+              ? (cleanBase.pushTokens as string[]).filter(Boolean)
+              : [];
+            if (newTokens.length > 0) {
+              batch.update(doc(db, 'students', item.docId), {
+                pushTokens: arrayUnion(...newTokens.slice(0, 5)),
+                updatedAt: now,
+              });
+            }
+          } else if (item.kind === 'teacher_push_update') {
+            const newTokens = Array.isArray(cleanBase.pushTokens)
+              ? (cleanBase.pushTokens as string[]).filter(Boolean)
+              : [];
+            if (newTokens.length > 0) {
+              batch.update(doc(db, 'teachers', item.docId), {
+                pushTokens: arrayUnion(...newTokens.slice(0, 5)),
+                updatedAt: now,
+              });
+            }
           }
           await batch.commit();
           ackIds.push(item.id);
@@ -1072,6 +1126,7 @@ function SchoolAppContent() {
       banners?: HomeBanner[];
       notices?: Notice[];
       messages?: SchoolMessage[];
+      notifications?: NotificationQueueItem[];
       libraryBooks?: LibraryBook[];
     };
     if (data.settings) setSettings(data.settings);
@@ -1088,6 +1143,7 @@ function SchoolAppContent() {
     if (Array.isArray(data.banners) && data.banners.length > 0) setBanners(data.banners);
     if (Array.isArray(data.notices) && data.notices.length > 0) setNotices(data.notices);
     if (Array.isArray(data.messages)) setMessages(data.messages);
+    if (Array.isArray(data.notifications)) setNotifications(data.notifications);
     if (Array.isArray(data.libraryBooks)) setLibraryBooks(data.libraryBooks);
     return data;
   }, []);
@@ -1241,6 +1297,93 @@ function SchoolAppContent() {
             status: tp.status,
           }));
 
+  useEffect(() => {
+    if (mode !== 'workspace' || !activeUser) {
+      setShowPushPrompt(false);
+      return;
+    }
+    if (settings.pushEnabled === false) {
+      setShowPushPrompt(false);
+      return;
+    }
+    if (
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      !('serviceWorker' in navigator)
+    ) {
+      return;
+    }
+
+    if (Notification.permission === 'granted') {
+      setShowPushPrompt(false);
+      if (pushAutoRegisteredUidRef.current !== activeUser.uid) {
+        pushAutoRegisteredUidRef.current = activeUser.uid;
+        void registerPushForActiveUser({
+          settings,
+          user: activeUser,
+          portalToken: portalSession?.token || null,
+          serverVapidPublicKey: serverCapabilities.vapidPublicKey,
+        });
+      }
+      return;
+    }
+
+    if (Notification.permission === 'denied') {
+      setShowPushPrompt(false);
+      return;
+    }
+
+    try {
+      const key = `notif_prompted_${activeUser.uid}`;
+      if (!window.localStorage.getItem(key)) {
+        setShowPushPrompt(true);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [
+    mode,
+    activeUser,
+    settings,
+    portalSession?.token,
+    serverCapabilities.vapidPublicKey,
+  ]);
+
+  const handleAllowPushPrompt = async () => {
+    if (!activeUser) return;
+    setPushPromptBusy(true);
+    try {
+      window.localStorage.setItem(`notif_prompted_${activeUser.uid}`, '1');
+    } catch {
+      // ignore
+    }
+    try {
+      await registerPushForActiveUser({
+        settings,
+        user: activeUser,
+        portalToken: portalSession?.token || null,
+        serverVapidPublicKey: serverCapabilities.vapidPublicKey,
+      });
+    } finally {
+      setPushPromptBusy(false);
+      setShowPushPrompt(false);
+    }
+  };
+
+  const handleDismissPushPrompt = () => {
+    if (activeUser) {
+      try {
+        window.localStorage.setItem(`notif_prompted_${activeUser.uid}`, '1');
+      } catch {
+        // ignore
+      }
+    }
+    setShowPushPrompt(false);
+  };
+
+  const refreshPortal = () =>
+    portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
+
   if (mode === 'public' || !activeUser) {
     return (
       <>
@@ -1268,9 +1411,6 @@ function SchoolAppContent() {
       </>
     );
   }
-
-  const refreshPortal = () =>
-    portalSession ? fetchPortalData(portalSession.token).then(() => undefined) : Promise.resolve();
 
   return (
     <WorkspaceShell
@@ -1480,6 +1620,7 @@ function SchoolAppContent() {
           notices={notices}
           messages={messages}
           portalToken={portalSession?.token || null}
+          serverVapidPublicKey={serverCapabilities.vapidPublicKey}
           isOffline={isOffline}
           onPendingChanged={() => void refreshPending()}
           onStartDailyEval={(subject, classSection, date) =>
@@ -1487,6 +1628,60 @@ function SchoolAppContent() {
           }
           onPortalMessageSent={refreshPortal}
         />
+      )}
+
+      {showPushPrompt && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-sm w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                  <Bell className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-950 dark:text-white">
+                    {lang === 'bn' ? 'Notification Allow করবেন?' : 'Allow Notifications?'}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    {lang === 'bn'
+                      ? 'তাৎক্ষণিক স্কুল সতর্কতা ও বার্তা পান'
+                      : 'Receive instant school alerts & messages'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleDismissPushPrompt}
+                aria-label="Close"
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {lang === 'bn'
+                ? 'উপস্থিতি (Entry/Exit), অনুপস্থিতি, দৈনিক মূল্যায়ন, জরুরি নোটিশ ও সরাসরি বার্তা ব্রাউজার বা মোবাইল বন্ধ থাকলেও সঙ্গে সঙ্গে পেতে Allow করুন।'
+                : 'Enable push notifications to get Entry/Exit, attendance, evaluation, notice, and direct message alerts even when the browser is closed.'}
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleDismissPushPrompt}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                {lang === 'bn' ? 'Later (পরে)' : 'Later'}
+              </button>
+              <button
+                type="button"
+                disabled={pushPromptBusy}
+                onClick={() => void handleAllowPushPrompt()}
+                className="px-4 py-2 rounded-lg bg-emerald-900 hover:bg-emerald-800 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {pushPromptBusy ? '...' : lang === 'bn' ? 'Allow (অনুমতি দিন)' : 'Allow'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </WorkspaceShell>
   );

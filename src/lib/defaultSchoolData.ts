@@ -47,6 +47,16 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
   cloudinaryCloudName: '',
   cloudinaryUploadPreset: '',
   whatsappEnabled: true,
+  messengerEnabled: false,
+  pushEnabled: false,
+  messengerPageUsername: '',
+  pushConfig: {
+    apiKey: '',
+    projectId: '',
+    vapidKey: '',
+    messagingSenderId: '',
+    appId: '',
+  },
   whatsappTemplates: {
     studentEntryBn:
       'প্রিয় অভিভাবক, আপনার সন্তান {name} আজ {date} {time}-এ {school}-এ প্রবেশ করেছে।',

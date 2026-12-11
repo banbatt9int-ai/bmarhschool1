@@ -19,8 +19,13 @@ import { useT } from '../../i18n/translations';
 import {
   formatWhatsappTemplate,
   getAllConfiguredSubjects,
+  isAnyChannelTemplateEnabled,
   isWhatsappTemplateEnabled,
 } from '../../lib/whatsappTemplates';
+import {
+  buildInitialQueueState,
+  dispatchMultiChannelNotification,
+} from '../../lib/notifications';
 import {
   getCategoryLabel,
   hasPermission,
@@ -107,6 +112,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     bioEn: '',
     phone: '',
     email: '',
+    facebookProfileUrl: '',
     salaryAmount: 30000,
     assignedClassesText: 'Class 9 - A, Class 10 - A',
     linkedStudentIds: [] as string[],
@@ -173,6 +179,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       bioEn: '',
       phone: '',
       email: '',
+      facebookProfileUrl: '',
       salaryAmount: 30000,
       assignedClassesText: 'Class 9 - A',
       linkedStudentIds: [],
@@ -209,6 +216,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       bioEn: item.bioEn || '',
       phone: item.phone === '+8801' ? '' : item.phone,
       email: item.email || '',
+      facebookProfileUrl: item.facebookProfileUrl || '',
       salaryAmount: item.salaryAmount ?? 0,
       assignedClassesText: (item.assignedClasses || []).join(', '),
       linkedStudentIds: Array.isArray(item.linkedStudentIds) ? item.linkedStudentIds : [],
@@ -291,6 +299,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         portalUserId: trimmedPortalId,
         phone: resolvedPhone.slice(0, 40),
         email: form.email.trim().slice(0, 160),
+        facebookProfileUrl: form.facebookProfileUrl.trim().slice(0, 300),
         assignedClasses,
         linkedStudentIds: linkedStudentsClean,
         photoUrl: form.photoUrl.trim(),
@@ -601,8 +610,19 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       }
 
       const waAllowed = isWhatsappTemplateEnabled('directMessageBn', settings);
+      const anyAllowed = isAnyChannelTemplateEnabled('directMessageBn', settings);
+      const directMsgFormatted =
+        formatWhatsappTemplate('directMessageBn', settings, {
+          subject: msgSubject.trim(),
+          body: msgBody.trim(),
+          sender: user.displayName,
+          recipient: selectedTeacher.nameBn || selectedTeacher.nameEn,
+          school: settings.nameBn,
+        }) || `[${msgSubject.trim()}] ${msgBody.trim()} — ${user.displayName}`;
+
       let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
         msgSendWa && waAllowed ? 'Pending' : 'None';
+      let waErrReason = '';
       if (msgSendWa && selectedTeacher.phone && waAllowed) {
         const idToken = await auth.currentUser?.getIdToken().catch(() => null);
         if (idToken) {
@@ -614,25 +634,48 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             },
             body: JSON.stringify({
               to: selectedTeacher.phone,
-              message: formatWhatsappTemplate('directMessageBn', settings, {
-                subject: msgSubject.trim(),
-                body: msgBody.trim(),
-                sender: user.displayName,
-                recipient: selectedTeacher.nameBn || selectedTeacher.nameEn,
-                school: settings.nameBn,
-              }),
+              message: directMsgFormatted,
             }),
           });
           if (waResp.ok) {
-            const waJson = (await waResp.json()) as { status?: 'Pending' | 'Sent' | 'Failed' };
+            const waJson = (await waResp.json()) as {
+              status?: 'Pending' | 'Sent' | 'Failed';
+              errorReason?: string;
+            };
             waStatus = waJson.status || 'Pending';
+            waErrReason = waJson.errorReason || '';
           }
+        }
+      }
+
+      let msStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
+        msgSendWa && anyAllowed && settings.messengerEnabled ? 'Pending' : 'None';
+      let psStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
+        msgSendWa && anyAllowed && settings.pushEnabled ? 'Pending' : 'None';
+
+      if (msgSendWa && anyAllowed && (settings.messengerEnabled || settings.pushEnabled)) {
+        const mcRes = await dispatchMultiChannelNotification({
+          settings,
+          targetType: 'teacher',
+          teacherId: selectedTeacher.id,
+          recipientName: lang === 'bn' ? selectedTeacher.nameBn : selectedTeacher.nameEn,
+          recipientPhone: selectedTeacher.phone || '',
+          titleBn: msgSubject.trim(),
+          messageBn: directMsgFormatted,
+          skipWhatsapp: true,
+        });
+        if (settings.messengerEnabled) {
+          msStatus = mcRes.messengerStatus || 'Failed';
+        }
+        if (settings.pushEnabled) {
+          psStatus = mcRes.pushStatus || 'Failed';
         }
       }
 
       const msgId = `msg_${Date.now()}`;
       const batch = writeBatch(db);
       const now = serverTimestamp();
+      const recName = (lang === 'bn' ? selectedTeacher.nameBn : selectedTeacher.nameEn || selectedTeacher.teacherCode || 'Teacher').slice(0, 160);
 
       batch.set(doc(db, 'messages', msgId), {
         senderUid: user.uid,
@@ -641,15 +684,54 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         recipientType: selectedTeacher.roleType,
         recipientId: selectedTeacher.id,
         recipientUid: selectedTeacher.ownerUid || '',
-        recipientName: lang === 'bn' ? selectedTeacher.nameBn : selectedTeacher.nameEn,
-        recipientPhone: selectedTeacher.phone || '',
+        recipientName: recName,
+        recipientPhone: (selectedTeacher.phone || '').slice(0, 40),
         subject: msgSubject.trim().slice(0, 160),
         body: msgBody.trim().slice(0, 1500),
         sendWhatsapp: msgSendWa,
         whatsappStatus: waStatus,
+        messengerStatus: msStatus,
+        pushStatus: psStatus,
         read: false,
         createdAt: now,
       });
+
+      if (msgSendWa && anyAllowed) {
+        const qState = buildInitialQueueState(settings, {
+          allowWhatsapp: waAllowed,
+          hasPhone: Boolean(selectedTeacher.phone),
+        });
+        const overallStatus =
+          waAllowed && selectedTeacher.phone
+            ? waStatus === 'None'
+              ? 'Pending'
+              : waStatus
+            : msStatus === 'Sent' || psStatus === 'Sent'
+              ? 'Sent'
+              : msStatus === 'Failed' || psStatus === 'Failed'
+                ? 'Failed'
+                : qState.status;
+
+        batch.set(doc(db, 'notification_queue', `notif_${msgId}`), {
+          eventId: `notif_${msgId}`,
+          recipientName: recName,
+          recipientPhone: (selectedTeacher.phone || '').slice(0, 40),
+          studentId: selectedTeacher.id,
+          channel: qState.channel,
+          templateType: 'Direct_Message',
+          messageBn: directMsgFormatted.slice(0, 1000),
+          messageEn: `[${msgSubject.trim()}] ${msgBody.trim()}`.slice(0, 1000),
+          status: overallStatus,
+          messengerStatus: msStatus,
+          pushStatus: psStatus,
+          errorReason: waErrReason.slice(0, 300),
+          ownerUid: (selectedTeacher.ownerUid || '').slice(0, 128),
+          parentUid: '',
+          createdBy: user.uid,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
 
       await batch.commit();
       setMsgSubject('');
@@ -1101,6 +1183,30 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
                 />
               </div>
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'Facebook প্রোফাইল লিংক (ঐচ্ছিক)' : 'Facebook Profile Link (Optional)'}
+                </label>
+                <input
+                  type="url"
+                  value={form.facebookProfileUrl}
+                  onChange={(e) => setForm({ ...form, facebookProfileUrl: e.target.value })}
+                  placeholder="https://facebook.com/..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'প্রোফাইল ছবির লিংক / URL (ঐচ্ছিক)' : 'Profile Pic Link / URL (Optional)'}
+                </label>
+                <input
+                  type="url"
+                  value={form.photoUrl}
+                  onChange={(e) => setForm({ ...form, photoUrl: e.target.value })}
+                  placeholder="https://example.com/photo.jpg"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="block mb-1 font-medium">Blood Group</label>
@@ -1472,7 +1578,9 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                         onChange={(e) => setMsgSendWa(e.target.checked)}
                       />
                       <span>
-                        {lang === 'bn' ? 'WhatsApp-এও পাঠান' : 'Also dispatch via WhatsApp'}
+                        {lang === 'bn'
+                          ? 'WhatsApp / Messenger / Push-এ পাঠান'
+                          : 'Also dispatch via WhatsApp / Messenger / Push'}
                       </span>
                     </label>
                     <button

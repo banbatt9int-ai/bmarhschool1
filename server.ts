@@ -6,6 +6,8 @@ import { promisify } from 'node:util';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
+import * as webpushNs from 'web-push';
+const webpush = (webpushNs as unknown as { default?: typeof webpushNs }).default || webpushNs;
 import {
   resolveUserPermissions,
   type PermissionKey,
@@ -86,6 +88,12 @@ export interface IntegrationSecrets {
   cloudinaryUploadPreset?: string;
   whatsappCloudToken?: string;
   whatsappPhoneNumberId?: string;
+  messengerPageAccessToken?: string;
+  messengerVerifyToken?: string;
+  vapidPublicKey?: string;
+  vapidPrivateKey?: string;
+  vapidSubject?: string;
+  fcmServerKey?: string;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -189,8 +197,44 @@ function getEffectiveIntegrations(): IntegrationSecrets {
       stored.whatsappCloudToken || process.env.WHATSAPP_CLOUD_TOKEN?.trim() || '',
     whatsappPhoneNumberId:
       stored.whatsappPhoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || '',
+    messengerPageAccessToken:
+      stored.messengerPageAccessToken || process.env.MESSENGER_PAGE_ACCESS_TOKEN?.trim() || '',
+    messengerVerifyToken:
+      stored.messengerVerifyToken || process.env.MESSENGER_VERIFY_TOKEN?.trim() || 'provati_messenger_verify',
+    vapidPublicKey:
+      stored.vapidPublicKey || process.env.VAPID_PUBLIC_KEY?.trim() || '',
+    vapidPrivateKey:
+      stored.vapidPrivateKey || process.env.VAPID_PRIVATE_KEY?.trim() || '',
+    vapidSubject:
+      stored.vapidSubject || process.env.VAPID_SUBJECT?.trim() || 'mailto:admin@school.local',
+    fcmServerKey:
+      stored.fcmServerKey || process.env.FCM_SERVER_KEY?.trim() || '',
     updatedAt: stored.updatedAt,
     updatedBy: stored.updatedBy,
+  };
+}
+
+function ensureServerVapidKeys(): { publicKey: string; privateKey: string; subject: string } {
+  const eff = getEffectiveIntegrations();
+  if (eff.vapidPublicKey && eff.vapidPrivateKey) {
+    return {
+      publicKey: eff.vapidPublicKey,
+      privateKey: eff.vapidPrivateKey,
+      subject: eff.vapidSubject || 'mailto:admin@school.local',
+    };
+  }
+  const generated = webpush.generateVAPIDKeys();
+  const stored = readStoredIntegrations();
+  writeStoredIntegrations({
+    ...stored,
+    vapidPublicKey: generated.publicKey,
+    vapidPrivateKey: generated.privateKey,
+    vapidSubject: stored.vapidSubject || 'mailto:admin@school.local',
+  });
+  return {
+    publicKey: generated.publicKey,
+    privateKey: generated.privateKey,
+    subject: stored.vapidSubject || 'mailto:admin@school.local',
   };
 }
 
@@ -371,7 +415,10 @@ interface PortalSnapshot {
   fees?: Record<string, unknown>[];
   ledger?: Record<string, unknown>[];
   messages?: Record<string, unknown>[];
+  notifications?: Record<string, unknown>[];
   libraryBooks?: Record<string, unknown>[];
+  messengerIdsMap?: Record<string, string>;
+  pushTokensMap?: Record<string, string[]>;
   syncedAt?: string;
 }
 
@@ -383,12 +430,17 @@ type PendingWriteKind =
   | 'exam_mark_delete'
   | 'student_upsert'
   | 'teacher_upsert'
+  | 'student_messenger_update'
+  | 'teacher_messenger_update'
+  | 'student_push_update'
+  | 'teacher_push_update'
   | 'qr_token_upsert'
   | 'fee_upsert'
   | 'fee_delete'
   | 'ledger_upsert'
   | 'ledger_delete'
   | 'notification'
+  | 'notification_delete'
   | 'scanner_upsert'
   | 'notice_upsert'
   | 'notice_delete'
@@ -756,6 +808,316 @@ async function dispatchWhatsAppText(
   }
 }
 
+async function dispatchMessengerText(
+  psidRaw: unknown,
+  messageText: string
+): Promise<'None' | 'Pending' | 'Sent' | 'Failed'> {
+  const msgText = messageText.trim().slice(0, 1900);
+  const psid = typeof psidRaw === 'string' ? psidRaw.trim() : '';
+  if (!msgText || !psid) return 'None';
+  const eff = getEffectiveIntegrations();
+  if (!eff.messengerPageAccessToken) return 'Pending';
+  const sendWithPayload = async (bodyObj: Record<string, unknown>) => {
+    return fetch(
+      `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(
+        eff.messengerPageAccessToken || ''
+      )}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyObj),
+      }
+    );
+  };
+  try {
+    let resp = await sendWithPayload({
+      recipient: { id: psid },
+      messaging_type: 'RESPONSE',
+      message: { text: msgText },
+    });
+    if (!resp.ok) {
+      resp = await sendWithPayload({
+        recipient: { id: psid },
+        messaging_type: 'MESSAGE_TAG',
+        tag: 'CONFIRMED_EVENT_UPDATE',
+        message: { text: msgText },
+      });
+    }
+    return resp.ok ? 'Sent' : 'Failed';
+  } catch {
+    return 'Failed';
+  }
+}
+
+async function dispatchPushToTokens(
+  tokensRaw: string[] | undefined,
+  title: string,
+  bodyText: string,
+  url = '/'
+): Promise<'None' | 'Pending' | 'Sent' | 'Failed'> {
+  const tokens = Array.from(new Set((tokensRaw || []).map((t) => String(t || '').trim()).filter(Boolean)));
+  if (tokens.length === 0) return 'None';
+  const eff = getEffectiveIntegrations();
+  const vapid = ensureServerVapidKeys();
+  const safeTitle = title.trim().slice(0, 140) || 'স্কুল নোটিফিকেশন';
+  const safeBody = bodyText.trim().slice(0, 600);
+  if (!safeBody) return 'None';
+
+  let sentAny = false;
+  let hadFailure = false;
+
+  webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+
+  for (const entry of tokens.slice(0, 15)) {
+    if (entry.startsWith('{')) {
+      try {
+        const sub = JSON.parse(entry) as webpushNs.PushSubscription;
+        if (sub && typeof sub.endpoint === 'string') {
+          await webpush.sendNotification(
+            sub,
+            JSON.stringify({
+              title: safeTitle,
+              body: safeBody,
+              url,
+              tag: 'school-alert',
+            })
+          );
+          sentAny = true;
+        }
+      } catch {
+        hadFailure = true;
+      }
+    } else if (eff.fcmServerKey) {
+      try {
+        const fcmResp = await fetch('https://fcm.googleapis.com/fcm/send', {
+          method: 'POST',
+          headers: {
+            Authorization: `key=${eff.fcmServerKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            to: entry,
+            notification: { title: safeTitle, body: safeBody },
+            data: { title: safeTitle, body: safeBody, url },
+          }),
+        });
+        if (fcmResp.ok) sentAny = true;
+        else hadFailure = true;
+      } catch {
+        hadFailure = true;
+      }
+    }
+  }
+
+  if (sentAny) return 'Sent';
+  return hadFailure ? 'Failed' : 'Pending';
+}
+
+function collectStudentNotificationTargets(
+  snap: PortalSnapshot,
+  studentId: string
+): { phone: string; messengerId: string; pushTokens: string[]; name: string; uid: string } {
+  const stu = (snap.students || []).find((s) => String(s.id || '') === studentId);
+  const phone = String(stu?.guardianWhatsapp || stu?.guardianPhone || '').trim();
+  const messengerId = String(
+    stu?.guardianMessengerId || snap.messengerIdsMap?.[studentId] || snap.messengerIdsMap?.[`parent_${studentId}`] || ''
+  ).trim();
+  const pushSet = new Set<string>([
+    ...((Array.isArray(stu?.pushTokens) ? stu.pushTokens : []) as string[]),
+    ...(snap.pushTokensMap?.[studentId] || []),
+    ...(snap.pushTokensMap?.[`parent_${studentId}`] || []),
+  ]);
+  return {
+    phone,
+    messengerId,
+    pushTokens: Array.from(pushSet).filter(Boolean),
+    name: String(stu?.nameBn || stu?.nameEn || 'Student'),
+    uid: String(stu?.ownerUid || stu?.parentUid || ''),
+  };
+}
+
+function collectTeacherNotificationTargets(
+  snap: PortalSnapshot,
+  teacherId: string
+): { phone: string; messengerId: string; pushTokens: string[]; name: string; uid: string } {
+  const tch = (snap.teachers || []).find((t) => String(t.id || '') === teacherId);
+  const phone = String(tch?.phone || '').trim();
+  const messengerId = String(tch?.messengerId || snap.messengerIdsMap?.[teacherId] || '').trim();
+  const pushSet = new Set<string>([
+    ...((Array.isArray(tch?.pushTokens) ? tch.pushTokens : []) as string[]),
+    ...(snap.pushTokensMap?.[teacherId] || []),
+  ]);
+  return {
+    phone,
+    messengerId,
+    pushTokens: Array.from(pushSet).filter(Boolean),
+    name: String(tch?.nameBn || tch?.nameEn || 'Staff'),
+    uid: String(tch?.ownerUid || ''),
+  };
+}
+
+async function dispatchAllEnabledChannels(params: {
+  snap: PortalSnapshot;
+  phone?: string;
+  messengerId?: string;
+  pushTokens?: string[];
+  title?: string;
+  messageBn: string;
+  wantWhatsapp?: boolean;
+  wantMessenger?: boolean;
+  wantPush?: boolean;
+}): Promise<{
+  whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed';
+  messengerStatus: 'None' | 'Pending' | 'Sent' | 'Failed';
+  pushStatus: 'None' | 'Pending' | 'Sent' | 'Failed';
+}> {
+  const schoolName = String(params.snap.settings?.nameBn || 'স্কুল অ্যালার্ট');
+  const title = params.title || schoolName;
+  const [waRes, msgRes, pushRes] = await Promise.all([
+    params.wantWhatsapp && params.phone
+      ? dispatchWhatsAppText(params.phone, params.messageBn)
+      : Promise.resolve<'None'>('None'),
+    params.wantMessenger && params.messengerId
+      ? dispatchMessengerText(params.messengerId, params.messageBn)
+      : Promise.resolve<'None'>('None'),
+    params.wantPush && params.pushTokens && params.pushTokens.length > 0
+      ? dispatchPushToTokens(params.pushTokens, title, params.messageBn)
+      : Promise.resolve<'None'>('None'),
+  ]);
+  return {
+    whatsappStatus: waRes,
+    messengerStatus: msgRes,
+    pushStatus: pushRes,
+  };
+}
+
+type QueueChannelStatus = 'None' | 'Pending' | 'Sent' | 'Failed';
+type QueueChannelType = 'WhatsApp' | 'Messenger' | 'Push' | 'Both' | 'All';
+type QueueTemplateType =
+  | 'Attendance_Entry'
+  | 'Attendance_Exit_Evaluation'
+  | 'Daily_Evaluation'
+  | 'Absent'
+  | 'Notice'
+  | 'Fee_Update'
+  | 'Direct_Message';
+
+function resolveServerQueueChannel(flags: {
+  whatsapp?: boolean;
+  messenger?: boolean;
+  push?: boolean;
+}): QueueChannelType {
+  const wa = Boolean(flags.whatsapp);
+  const ms = Boolean(flags.messenger);
+  const pu = Boolean(flags.push);
+  const count = (wa ? 1 : 0) + (ms ? 1 : 0) + (pu ? 1 : 0);
+  if (count >= 3) return 'All';
+  if (count === 2) return 'Both';
+  if (ms) return 'Messenger';
+  if (pu) return 'Push';
+  return 'WhatsApp';
+}
+
+function enqueueServerQueueItem(params: {
+  notificationsArr: Record<string, unknown>[];
+  pending: PendingPortalWrite[];
+  docId: string;
+  eventId?: string;
+  recipientName: string;
+  recipientPhone?: string;
+  studentId?: string;
+  templateType: QueueTemplateType;
+  messageBn: string;
+  messageEn?: string;
+  whatsappEnabled: boolean;
+  messengerEnabled: boolean;
+  pushEnabled: boolean;
+  whatsappStatus: QueueChannelStatus;
+  messengerStatus: QueueChannelStatus;
+  pushStatus: QueueChannelStatus;
+  errorReason?: string;
+  ownerUid?: string;
+  parentUid?: string;
+  createdBy: string;
+}): void {
+  const waActive = params.whatsappEnabled || params.whatsappStatus !== 'None';
+  const msActive = params.messengerEnabled || params.messengerStatus !== 'None';
+  const puActive = params.pushEnabled || params.pushStatus !== 'None';
+  if (!waActive && !msActive && !puActive) return;
+
+  const channel = resolveServerQueueChannel({
+    whatsapp: waActive,
+    messenger: msActive,
+    push: puActive,
+  });
+
+  const effectiveStatus: 'Pending' | 'Sent' | 'Failed' = (() => {
+    if (waActive && params.whatsappStatus !== 'None') {
+      return params.whatsappStatus;
+    }
+    const statuses = [msActive ? params.messengerStatus : 'None', puActive ? params.pushStatus : 'None'];
+    if (statuses.includes('Sent')) return 'Sent';
+    if (statuses.includes('Pending')) return 'Pending';
+    if (statuses.includes('Failed')) return 'Failed';
+    return 'Pending';
+  })();
+
+  const safeDocId =
+    String(params.docId || `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`)
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 128) || `notif_${Date.now()}`;
+  const safeBn = String(params.messageBn || '').trim().slice(0, 1000) || 'School alert';
+  const safeEn = String(params.messageEn || safeBn).trim().slice(0, 1000) || safeBn;
+  const safeStudentId = String(params.studentId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const nowIso = new Date().toISOString();
+
+  const payload: Record<string, unknown> = {
+    eventId: String(params.eventId || safeDocId).slice(0, 128),
+    recipientName: String(params.recipientName || 'Recipient').trim().slice(0, 160) || 'Recipient',
+    recipientPhone: String(params.recipientPhone || '').trim().slice(0, 40),
+    ...(safeStudentId ? { studentId: safeStudentId } : {}),
+    channel,
+    templateType: params.templateType,
+    messageBn: safeBn,
+    messageEn: safeEn,
+    status: effectiveStatus,
+    messengerStatus: msActive
+      ? params.messengerStatus === 'None'
+        ? 'Pending'
+        : params.messengerStatus
+      : 'None',
+    pushStatus: puActive ? (params.pushStatus === 'None' ? 'Pending' : params.pushStatus) : 'None',
+    errorReason: String(params.errorReason || '').trim().slice(0, 300),
+    ...(params.ownerUid ? { ownerUid: String(params.ownerUid).slice(0, 128) } : {}),
+    ...(params.parentUid ? { parentUid: String(params.parentUid).slice(0, 128) } : {}),
+  };
+
+  params.pending.push({
+    id: `pnotif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'notification',
+    docId: safeDocId,
+    payload,
+    createdAt: nowIso,
+  });
+
+  const snapshotEntry: Record<string, unknown> = {
+    id: safeDocId,
+    ...payload,
+    createdBy: params.createdBy,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  const existingIdx = params.notificationsArr.findIndex((n) => n.id === safeDocId);
+  if (existingIdx >= 0) {
+    params.notificationsArr[existingIdx] = snapshotEntry;
+  } else {
+    params.notificationsArr.unshift(snapshotEntry);
+  }
+  if (params.notificationsArr.length > 200) {
+    params.notificationsArr.length = 200;
+  }
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   const port = 3000;
@@ -766,14 +1128,20 @@ async function startServer(): Promise<void> {
   // Public health & non-secret client capability probe
   app.get('/api/health', (_req: Request, res: Response) => {
     const eff = getEffectiveIntegrations();
+    const vapid = ensureServerVapidKeys();
     const cloudinarySignedReady = Boolean(
       eff.cloudinaryCloudName && eff.cloudinaryApiKey && eff.cloudinaryApiSecret
     );
     const whatsappReady = Boolean(eff.whatsappCloudToken && eff.whatsappPhoneNumberId);
+    const messengerReady = Boolean(eff.messengerPageAccessToken);
+    const pushReady = Boolean(vapid.publicKey && vapid.privateKey);
     res.json({
       ok: true,
       cloudinarySignedReady,
       whatsappReady,
+      messengerReady,
+      pushReady,
+      vapidPublicKey: vapid.publicKey,
       publicCloudName: eff.viteCloudinaryCloudName || eff.cloudinaryCloudName || '',
       publicUploadPreset: eff.cloudinaryUploadPreset || '',
     });
@@ -796,6 +1164,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const eff = getEffectiveIntegrations();
+    const vapid = ensureServerVapidKeys();
     res.json({
       cloudinaryCloudName: eff.cloudinaryCloudName || '',
       cloudinaryApiKey: eff.cloudinaryApiKey || '',
@@ -806,12 +1175,20 @@ async function startServer(): Promise<void> {
       hasWhatsappCloudToken: Boolean(eff.whatsappCloudToken),
       whatsappCloudTokenMasked: maskSecret(eff.whatsappCloudToken),
       whatsappPhoneNumberId: eff.whatsappPhoneNumberId || '',
+      hasMessengerPageAccessToken: Boolean(eff.messengerPageAccessToken),
+      messengerPageAccessTokenMasked: maskSecret(eff.messengerPageAccessToken),
+      messengerVerifyToken: eff.messengerVerifyToken || 'provati_messenger_verify',
+      vapidPublicKey: eff.vapidPublicKey || vapid.publicKey || '',
+      hasVapidPrivateKey: Boolean(eff.vapidPrivateKey || vapid.privateKey),
+      vapidPrivateKeyMasked: maskSecret(eff.vapidPrivateKey || vapid.privateKey),
+      hasFcmServerKey: Boolean(eff.fcmServerKey),
+      fcmServerKeyMasked: maskSecret(eff.fcmServerKey),
       updatedAt: eff.updatedAt || null,
       updatedBy: eff.updatedBy || null,
     });
   });
 
-  // Super Admin: Update Cloudinary & WhatsApp credentials (stored encrypted on server)
+  // Super Admin: Update Cloudinary, WhatsApp, Messenger & Push credentials (stored encrypted on server)
   app.post('/api/admin/integrations', async (req: Request, res: Response) => {
     const admin = await verifySuperAdmin(req);
     if (!admin) {
@@ -836,6 +1213,10 @@ async function startServer(): Promise<void> {
         cleanStr(body.cloudinaryUploadPreset, 120) ?? current.cloudinaryUploadPreset,
       whatsappPhoneNumberId:
         cleanStr(body.whatsappPhoneNumberId, 120) ?? current.whatsappPhoneNumberId,
+      messengerVerifyToken:
+        cleanStr(body.messengerVerifyToken, 120) ?? current.messengerVerifyToken,
+      vapidPublicKey:
+        cleanStr(body.vapidPublicKey, 240) ?? current.vapidPublicKey,
       updatedAt: new Date().toISOString(),
       updatedBy: admin.email,
     };
@@ -855,19 +1236,57 @@ async function startServer(): Promise<void> {
       if (tokenVal) next.whatsappCloudToken = tokenVal;
     }
 
+    if (body.clearMessengerPageAccessToken === true) {
+      delete next.messengerPageAccessToken;
+    } else {
+      const msgTok = cleanStr(body.messengerPageAccessToken, 512);
+      if (msgTok) next.messengerPageAccessToken = msgTok;
+    }
+
+    if (body.clearVapidPrivateKey === true) {
+      delete next.vapidPrivateKey;
+    } else {
+      const vPriv = cleanStr(body.vapidPrivateKey, 256);
+      if (vPriv) next.vapidPrivateKey = vPriv;
+    }
+
+    if (body.clearFcmServerKey === true) {
+      delete next.fcmServerKey;
+    } else {
+      const fcmVal = cleanStr(body.fcmServerKey, 512);
+      if (fcmVal) next.fcmServerKey = fcmVal;
+    }
+
+    if (body.generateVapidKeys === true) {
+      const generated = webpush.generateVAPIDKeys();
+      next.vapidPublicKey = generated.publicKey;
+      next.vapidPrivateKey = generated.privateKey;
+    }
+
     writeStoredIntegrations(next);
 
     const eff = getEffectiveIntegrations();
+    const vapid = ensureServerVapidKeys();
     res.json({
       ok: true,
       cloudinarySignedReady: Boolean(
         eff.cloudinaryCloudName && eff.cloudinaryApiKey && eff.cloudinaryApiSecret
       ),
       whatsappReady: Boolean(eff.whatsappCloudToken && eff.whatsappPhoneNumberId),
+      messengerReady: Boolean(eff.messengerPageAccessToken),
+      pushReady: Boolean(vapid.publicKey && vapid.privateKey),
+      vapidPublicKey: vapid.publicKey,
       hasCloudinaryApiSecret: Boolean(eff.cloudinaryApiSecret),
       cloudinaryApiSecretMasked: maskSecret(eff.cloudinaryApiSecret),
       hasWhatsappCloudToken: Boolean(eff.whatsappCloudToken),
       whatsappCloudTokenMasked: maskSecret(eff.whatsappCloudToken),
+      hasMessengerPageAccessToken: Boolean(eff.messengerPageAccessToken),
+      messengerPageAccessTokenMasked: maskSecret(eff.messengerPageAccessToken),
+      messengerVerifyToken: eff.messengerVerifyToken || 'provati_messenger_verify',
+      hasVapidPrivateKey: Boolean(eff.vapidPrivateKey || vapid.privateKey),
+      vapidPrivateKeyMasked: maskSecret(eff.vapidPrivateKey || vapid.privateKey),
+      hasFcmServerKey: Boolean(eff.fcmServerKey),
+      fcmServerKeyMasked: maskSecret(eff.fcmServerKey),
     });
   });
 
@@ -1037,6 +1456,397 @@ async function startServer(): Promise<void> {
         errorReason: err instanceof Error ? err.message : 'Network failure contacting WhatsApp API',
       });
     }
+  });
+
+  // Meta Facebook Messenger Webhook Verification (GET) & Incoming Message / PSID Auto-Connect (POST)
+  app.get('/api/webhooks/messenger', (req: Request, res: Response) => {
+    const mode = req.query['hub.mode'];
+    const token = req.query['hub.verify_token'];
+    const challenge = req.query['hub.challenge'];
+    const eff = getEffectiveIntegrations();
+    const expectedToken = eff.messengerVerifyToken || 'provati_messenger_verify';
+    if (mode === 'subscribe' && token === expectedToken && typeof challenge === 'string') {
+      res.status(200).send(challenge);
+      return;
+    }
+    res.sendStatus(403);
+  });
+
+  app.post('/api/webhooks/messenger', async (req: Request, res: Response) => {
+    const body = req.body as {
+      object?: string;
+      entry?: {
+        messaging?: {
+          sender?: { id?: string };
+          referral?: { ref?: string };
+          postback?: { referral?: { ref?: string }; payload?: string };
+          message?: { text?: string };
+        }[];
+      }[];
+    };
+
+    if (body?.object !== 'page' && !Array.isArray(body?.entry)) {
+      res.status(200).send('EVENT_RECEIVED');
+      return;
+    }
+
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+    const studentsArr = [...(snap.students || [])];
+    const teachersArr = [...(snap.teachers || [])];
+    const messengerIdsMap = { ...(snap.messengerIdsMap || {}) };
+    let changed = false;
+
+    const findMatch = (rawCandidate: string): { kind: 'student' | 'teacher'; index: number; id: string; name: string } | null => {
+      const cleaned = rawCandidate.trim();
+      if (!cleaned) return null;
+      const firstToken = cleaned.split(/\s+/)[0]?.trim() || cleaned;
+      const candidates = Array.from(new Set([cleaned.toLowerCase(), firstToken.toLowerCase()]));
+
+      for (let i = 0; i < studentsArr.length; i += 1) {
+        const s = studentsArr[i];
+        const fields = [s.studentCode, s.id, s.admissionNo, s.portalUserId]
+          .map((v) => String(v || '').trim().toLowerCase())
+          .filter(Boolean);
+        if (candidates.some((c) => fields.includes(c))) {
+          return {
+            kind: 'student',
+            index: i,
+            id: String(s.id || ''),
+            name: String(s.nameBn || s.nameEn || s.studentCode || 'Student'),
+          };
+        }
+      }
+
+      for (let i = 0; i < teachersArr.length; i += 1) {
+        const t = teachersArr[i];
+        const fields = [t.teacherCode, t.id, t.portalUserId]
+          .map((v) => String(v || '').trim().toLowerCase())
+          .filter(Boolean);
+        if (candidates.some((c) => fields.includes(c))) {
+          return {
+            kind: 'teacher',
+            index: i,
+            id: String(t.id || ''),
+            name: String(t.nameBn || t.nameEn || t.teacherCode || 'Teacher'),
+          };
+        }
+      }
+      return null;
+    };
+
+    for (const entry of body.entry || []) {
+      for (const ev of entry.messaging || []) {
+        const psid = String(ev.sender?.id || '').trim();
+        if (!psid) continue;
+
+        const refVal =
+          ev.referral?.ref ||
+          ev.postback?.referral?.ref ||
+          ev.postback?.payload ||
+          ev.message?.text ||
+          '';
+
+        const matched = findMatch(String(refVal || ''));
+        if (matched && matched.id) {
+          messengerIdsMap[matched.id] = psid;
+          if (matched.kind === 'student') {
+            studentsArr[matched.index] = {
+              ...studentsArr[matched.index],
+              guardianMessengerId: psid,
+            };
+            pending.push({
+              id: `pmsg_stu_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'student_messenger_update',
+              docId: matched.id,
+              payload: { guardianMessengerId: psid },
+              createdAt: new Date().toISOString(),
+            });
+          } else {
+            teachersArr[matched.index] = {
+              ...teachersArr[matched.index],
+              messengerId: psid,
+            };
+            pending.push({
+              id: `pmsg_tch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'teacher_messenger_update',
+              docId: matched.id,
+              payload: { messengerId: psid },
+              createdAt: new Date().toISOString(),
+            });
+          }
+          changed = true;
+          await dispatchMessengerText(
+            psid,
+            `ধন্যবাদ! ${matched.name}-এর সাথে আপনার Facebook Messenger সফলভাবে সংযুক্ত হয়েছে। এখন থেকে স্কুলের সকল গুরুত্বপূর্ণ বার্তা এখানে পাবেন।`
+          );
+        } else if (ev.message?.text) {
+          await dispatchMessengerText(
+            psid,
+            'স্কুল নোটিফিকেশন চালু করতে অনুগ্রহ করে আপনার পোর্টালে থাকা "Facebook Messenger এ মেসেজ পেতে Connect করুন" বাটনে ক্লিক করুন অথবা আপনার আইডি কোড (যেমন: ST-101) লিখুন।'
+          );
+        }
+      }
+    }
+
+    if (changed) {
+      writePortalPending(pending);
+      writePortalSnapshot({
+        ...snap,
+        students: studentsArr,
+        teachers: teachersArr,
+        messengerIdsMap,
+      });
+    }
+    res.status(200).send('EVENT_RECEIVED');
+  });
+
+  // Register Browser Web Push subscription or FCM token for current logged-in user (Portal OR Firebase Auth)
+  app.post('/api/portal/push-token', async (req: Request, res: Response) => {
+    const portalSess = verifyPortalToken(req);
+    const fbUser = portalSess ? null : await verifyAuthenticatedUser(req);
+    if (!portalSess && !fbUser) {
+      res.status(401).json({ error: 'Authentication required to register push notifications.' });
+      return;
+    }
+
+    const incomingTokens = Array.isArray(req.body?.tokens)
+      ? (req.body.tokens as unknown[])
+          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0 && t.trim().length <= 1000)
+          .map((t) => t.trim())
+          .slice(0, 5)
+      : typeof req.body?.token === 'string' && req.body.token.trim()
+        ? [req.body.token.trim().slice(0, 1000)]
+        : [];
+
+    if (incomingTokens.length === 0) {
+      res.status(400).json({ error: 'At least one valid push token or subscription is required.' });
+      return;
+    }
+
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+    const studentsArr = [...(snap.students || [])];
+    const teachersArr = [...(snap.teachers || [])];
+    const pushTokensMap = { ...(snap.pushTokensMap || {}) };
+
+    const targetIds = new Set<string>();
+    const reqStuId = typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : '';
+    const reqTchId = typeof req.body?.teacherId === 'string' ? req.body.teacherId.trim() : '';
+    if (reqStuId) targetIds.add(reqStuId);
+    if (reqTchId) targetIds.add(reqTchId);
+    if (portalSess) {
+      targetIds.add(portalSess.recordId);
+      (portalSess.linkedStudentIds || []).forEach((sid) => targetIds.add(sid));
+    }
+    if (fbUser) {
+      targetIds.add(fbUser.uid);
+      studentsArr.forEach((s) => {
+        if (s.ownerUid === fbUser.uid || s.parentUid === fbUser.uid) {
+          if (s.id) targetIds.add(String(s.id));
+        }
+      });
+      teachersArr.forEach((t) => {
+        if (t.ownerUid === fbUser.uid && t.id) {
+          targetIds.add(String(t.id));
+        }
+      });
+    }
+
+    const mergeTokens = (existing: unknown) => {
+      const arr = Array.isArray(existing) ? existing.map((v) => String(v || '')) : [];
+      return Array.from(new Set([...incomingTokens, ...arr].filter(Boolean))).slice(0, 10);
+    };
+
+    targetIds.forEach((tid) => {
+      if (!tid) return;
+      pushTokensMap[tid] = mergeTokens(pushTokensMap[tid]);
+      const sIdx = studentsArr.findIndex((s) => String(s.id || '') === tid);
+      if (sIdx >= 0) {
+        const nextTokens = mergeTokens(studentsArr[sIdx].pushTokens);
+        studentsArr[sIdx] = { ...studentsArr[sIdx], pushTokens: nextTokens };
+        if (portalSess) {
+          pending.push({
+            id: `ppush_stu_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'student_push_update',
+            docId: tid,
+            payload: { pushTokens: nextTokens },
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+      const tIdx = teachersArr.findIndex((t) => String(t.id || '') === tid);
+      if (tIdx >= 0) {
+        const nextTokens = mergeTokens(teachersArr[tIdx].pushTokens);
+        teachersArr[tIdx] = { ...teachersArr[tIdx], pushTokens: nextTokens };
+        if (portalSess) {
+          pending.push({
+            id: `ppush_tch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'teacher_push_update',
+            docId: tid,
+            payload: { pushTokens: nextTokens },
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+    });
+
+    writePortalSnapshot({
+      ...snap,
+      students: studentsArr,
+      teachers: teachersArr,
+      pushTokensMap,
+    });
+    if (portalSess) writePortalPending(pending);
+    res.json({ ok: true, targetCount: targetIds.size });
+  });
+
+  // Multi-channel Simultaneous Notification Dispatch (WhatsApp + Facebook Messenger + Web Push)
+  app.post('/api/notifications/dispatch', async (req: Request, res: Response) => {
+    const portalSess = verifyPortalToken(req);
+    const fbUser = portalSess ? null : await verifyAuthenticatedUser(req);
+    if (!portalSess && !fbUser) {
+      res.status(401).json({ error: 'Authentication required to dispatch notifications.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const messageBn = typeof body.messageBn === 'string' ? body.messageBn.trim().slice(0, 1500) : '';
+    if (!messageBn) {
+      res.status(400).json({ error: 'Message content is required.' });
+      return;
+    }
+
+    const snap = readPortalSnapshot();
+    const settingsObj = snap.settings || {};
+    const wantWhatsapp =
+      body.skipWhatsapp !== true &&
+      (body.whatsappEnabled !== undefined ? Boolean(body.whatsappEnabled) : Boolean(settingsObj.whatsappEnabled));
+    const wantMessenger =
+      body.messengerEnabled !== undefined ? Boolean(body.messengerEnabled) : Boolean(settingsObj.messengerEnabled);
+    const wantPush =
+      body.pushEnabled !== undefined ? Boolean(body.pushEnabled) : Boolean(settingsObj.pushEnabled);
+
+    const targetType = String(body.targetType || 'student');
+    const titleBn = typeof body.titleBn === 'string' && body.titleBn.trim()
+      ? body.titleBn.trim()
+      : String(settingsObj.nameBn || 'স্কুল অ্যালার্ট');
+
+    let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+    let messengerStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+    let pushStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+
+    if (targetType === 'student' && typeof body.studentId === 'string' && body.studentId.trim()) {
+      const target = collectStudentNotificationTargets(snap, body.studentId.trim());
+      const resChannels = await dispatchAllEnabledChannels({
+        snap,
+        phone: typeof body.recipientPhone === 'string' && body.recipientPhone.trim() ? body.recipientPhone : target.phone,
+        messengerId: target.messengerId,
+        pushTokens: target.pushTokens,
+        title: titleBn,
+        messageBn,
+        wantWhatsapp,
+        wantMessenger,
+        wantPush,
+      });
+      whatsappStatus = resChannels.whatsappStatus;
+      messengerStatus = resChannels.messengerStatus;
+      pushStatus = resChannels.pushStatus;
+    } else if (targetType === 'teacher' && typeof body.teacherId === 'string' && body.teacherId.trim()) {
+      const target = collectTeacherNotificationTargets(snap, body.teacherId.trim());
+      const resChannels = await dispatchAllEnabledChannels({
+        snap,
+        phone: typeof body.recipientPhone === 'string' && body.recipientPhone.trim() ? body.recipientPhone : target.phone,
+        messengerId: target.messengerId,
+        pushTokens: target.pushTokens,
+        title: titleBn,
+        messageBn,
+        wantWhatsapp,
+        wantMessenger,
+        wantPush,
+      });
+      whatsappStatus = resChannels.whatsappStatus;
+      messengerStatus = resChannels.messengerStatus;
+      pushStatus = resChannels.pushStatus;
+    } else if (targetType === 'head_teacher') {
+      const headTeachers = (snap.teachers || []).filter(
+        (t) =>
+          t.roleType === 'head_teacher' ||
+          /head|principal|প্রধান/i.test(`${String(t.designationEn || '')} ${String(t.designationBn || '')}`)
+      );
+      const phone = String(body.recipientPhone || body.headTeacherPhone || settingsObj.headTeacherPhone || headTeachers[0]?.phone || '');
+      const messengerId = headTeachers.map((h) => String(h.messengerId || snap.messengerIdsMap?.[String(h.id || '')] || '')).find(Boolean) || '';
+      const pushTokens = headTeachers.flatMap((h) => [
+        ...((Array.isArray(h.pushTokens) ? h.pushTokens : []) as string[]),
+        ...(snap.pushTokensMap?.[String(h.id || '')] || []),
+      ]);
+      const resChannels = await dispatchAllEnabledChannels({
+        snap,
+        phone,
+        messengerId,
+        pushTokens,
+        title: titleBn,
+        messageBn,
+        wantWhatsapp,
+        wantMessenger,
+        wantPush,
+      });
+      whatsappStatus = resChannels.whatsappStatus;
+      messengerStatus = resChannels.messengerStatus;
+      pushStatus = resChannels.pushStatus;
+    } else if (targetType === 'broadcast' || targetType === 'all_students' || targetType === 'all_staff') {
+      const audience = String(body.audience || 'All');
+      const targetClass = typeof body.targetClass === 'string' ? body.targetClass.trim() : '';
+      const pushSet = new Set<string>();
+      const psidSet = new Set<string>();
+
+      const includeTeachers = targetType === 'all_staff' || audience === 'All' || audience === 'Teachers';
+      const includeStudents = targetType === 'all_students' || audience === 'All' || audience === 'Students' || audience === 'Guardians';
+
+      if (includeTeachers) {
+        (snap.teachers || []).forEach((t) => {
+          const tid = String(t.id || '');
+          const psid = String(t.messengerId || snap.messengerIdsMap?.[tid] || '').trim();
+          if (psid) psidSet.add(psid);
+          ((Array.isArray(t.pushTokens) ? t.pushTokens : []) as string[]).forEach((tk) => tk && pushSet.add(tk));
+          (snap.pushTokensMap?.[tid] || []).forEach((tk) => tk && pushSet.add(tk));
+        });
+      }
+      if (includeStudents) {
+        (snap.students || []).forEach((s) => {
+          if (s.status === 'Transferred') return;
+          if (targetClass && String(s.className || '') !== targetClass) return;
+          const sid = String(s.id || '');
+          const psid = String(s.guardianMessengerId || snap.messengerIdsMap?.[sid] || snap.messengerIdsMap?.[`parent_${sid}`] || '').trim();
+          if (psid) psidSet.add(psid);
+          ((Array.isArray(s.pushTokens) ? s.pushTokens : []) as string[]).forEach((tk) => tk && pushSet.add(tk));
+          (snap.pushTokensMap?.[sid] || []).forEach((tk) => tk && pushSet.add(tk));
+        });
+      }
+
+      if (wantPush && pushSet.size > 0) {
+        pushStatus = await dispatchPushToTokens(Array.from(pushSet), titleBn, messageBn);
+      }
+      if (wantMessenger && psidSet.size > 0) {
+        let anyMsgSent = false;
+        for (const psid of Array.from(psidSet).slice(0, 60)) {
+          const st = await dispatchMessengerText(psid, messageBn);
+          if (st === 'Sent') anyMsgSent = true;
+          else if (messengerStatus === 'None') messengerStatus = st;
+        }
+        if (anyMsgSent) messengerStatus = 'Sent';
+      }
+    }
+
+    res.json({
+      ok: true,
+      whatsappSent: whatsappStatus === 'Sent',
+      messengerSent: messengerStatus === 'Sent',
+      pushSent: pushStatus === 'Sent',
+      whatsappStatus,
+      messengerStatus,
+      pushStatus,
+    });
   });
 
   // Super Admin: Finance Account Purge Password Status / Setup / Verification
@@ -1340,8 +2150,44 @@ async function startServer(): Promise<void> {
     let nextSettings = body.settings ? { ...(prev.settings || {}), ...body.settings } : prev.settings;
     const nextBanners = Array.isArray(body.banners) ? [...body.banners] : [...(prev.banners || [])];
     const nextNotices = Array.isArray(body.notices) ? [...body.notices] : [...(prev.notices || [])];
-    const nextStudents = Array.isArray(body.students) ? [...body.students] : [...(prev.students || [])];
-    const nextTeachers = Array.isArray(body.teachers) ? [...body.teachers] : [...(prev.teachers || [])];
+    const nextStudents = Array.isArray(body.students)
+      ? body.students.map((s) => {
+          const sid = String(s.id || '');
+          const prevStu = (prev.students || []).find((ps) => String(ps.id || '') === sid);
+          const mergedMsgr = s.guardianMessengerId || prev.messengerIdsMap?.[sid] || prevStu?.guardianMessengerId;
+          const mergedPush = Array.from(
+            new Set([
+              ...((Array.isArray(s.pushTokens) ? s.pushTokens : []) as string[]),
+              ...(prev.pushTokensMap?.[sid] || []),
+              ...((Array.isArray(prevStu?.pushTokens) ? prevStu.pushTokens : []) as string[]),
+            ].filter(Boolean))
+          ).slice(0, 10);
+          return {
+            ...s,
+            ...(mergedMsgr ? { guardianMessengerId: mergedMsgr } : {}),
+            ...(mergedPush.length > 0 ? { pushTokens: mergedPush } : {}),
+          };
+        })
+      : [...(prev.students || [])];
+    const nextTeachers = Array.isArray(body.teachers)
+      ? body.teachers.map((t) => {
+          const tid = String(t.id || '');
+          const prevTch = (prev.teachers || []).find((pt) => String(pt.id || '') === tid);
+          const mergedMsgr = t.messengerId || prev.messengerIdsMap?.[tid] || prevTch?.messengerId;
+          const mergedPush = Array.from(
+            new Set([
+              ...((Array.isArray(t.pushTokens) ? t.pushTokens : []) as string[]),
+              ...(prev.pushTokensMap?.[tid] || []),
+              ...((Array.isArray(prevTch?.pushTokens) ? prevTch.pushTokens : []) as string[]),
+            ].filter(Boolean))
+          ).slice(0, 10);
+          return {
+            ...t,
+            ...(mergedMsgr ? { messengerId: mergedMsgr } : {}),
+            ...(mergedPush.length > 0 ? { pushTokens: mergedPush } : {}),
+          };
+        })
+      : [...(prev.teachers || [])];
     const nextQrTokens = Array.isArray(body.qrTokens) ? [...body.qrTokens] : [...(prev.qrTokens || [])];
     const nextScanners = Array.isArray(body.scanners) ? [...body.scanners] : [...(prev.scanners || [])];
     const nextAttendance = Array.isArray(body.attendance) ? [...body.attendance] : [...(prev.attendance || [])];
@@ -1350,11 +2196,18 @@ async function startServer(): Promise<void> {
     const nextFees = Array.isArray(body.fees) ? [...body.fees] : [...(prev.fees || [])];
     const nextLedger = Array.isArray(body.ledger) ? [...body.ledger] : [...(prev.ledger || [])];
     const nextMessages = Array.isArray(body.messages) ? [...body.messages] : [...(prev.messages || [])];
+    const nextNotifications = Array.isArray(body.notifications)
+      ? [...body.notifications]
+      : [...(prev.notifications || [])];
 
     const upsertById = (arr: Record<string, unknown>[], docId: string, merged: Record<string, unknown>) => {
       const idx = arr.findIndex((item) => item.id === docId);
       if (idx >= 0) arr[idx] = merged;
       else arr.unshift(merged);
+    };
+    const patchById = (arr: Record<string, unknown>[], docId: string, patch: Record<string, unknown>) => {
+      const idx = arr.findIndex((item) => item.id === docId);
+      if (idx >= 0) arr[idx] = { ...arr[idx], ...patch };
     };
     const removeById = (arr: Record<string, unknown>[], docId: string) => {
       const idx = arr.findIndex((item) => item.id === docId);
@@ -1368,11 +2221,17 @@ async function startServer(): Promise<void> {
       else if (p.kind === 'evaluation') upsertById(nextEvaluations, p.docId, merged);
       else if (p.kind === 'message') {
         if (!nextMessages.some((m) => m.id === p.docId)) nextMessages.unshift(merged);
-      } else if (p.kind === 'exam_mark') upsertById(nextExamMarks, p.docId, merged);
+      } else if (p.kind === 'notification') upsertById(nextNotifications, p.docId, merged);
+      else if (p.kind === 'notification_delete') removeById(nextNotifications, p.docId);
+      else if (p.kind === 'exam_mark') upsertById(nextExamMarks, p.docId, merged);
       else if (p.kind === 'exam_mark_delete') removeById(nextExamMarks, p.docId);
       else if (p.kind === 'student_upsert') upsertById(nextStudents, p.docId, merged);
       else if (p.kind === 'teacher_upsert') upsertById(nextTeachers, p.docId, merged);
-      else if (p.kind === 'qr_token_upsert') upsertById(nextQrTokens, p.docId, merged);
+      else if (p.kind === 'student_messenger_update' || p.kind === 'student_push_update') {
+        patchById(nextStudents, p.docId, p.payload);
+      } else if (p.kind === 'teacher_messenger_update' || p.kind === 'teacher_push_update') {
+        patchById(nextTeachers, p.docId, p.payload);
+      } else if (p.kind === 'qr_token_upsert') upsertById(nextQrTokens, p.docId, merged);
       else if (p.kind === 'fee_upsert') upsertById(nextFees, p.docId, merged);
       else if (p.kind === 'fee_delete') removeById(nextFees, p.docId);
       else if (p.kind === 'ledger_upsert') upsertById(nextLedger, p.docId, merged);
@@ -1401,9 +2260,12 @@ async function startServer(): Promise<void> {
       fees: nextFees,
       ledger: nextLedger,
       messages: nextMessages,
+      notifications: nextNotifications.slice(0, 200),
       libraryBooks: Array.isArray(body.libraryBooks)
         ? body.libraryBooks
         : prev.libraryBooks || [],
+      messengerIdsMap: prev.messengerIdsMap || {},
+      pushTokensMap: prev.pushTokensMap || {},
       syncedAt: new Date().toISOString(),
     });
     res.json({ ok: true });
@@ -1613,9 +2475,26 @@ async function startServer(): Promise<void> {
           })
         : [];
 
+      const enrichedStu = stuProfile.map((s) => {
+        const sid = String(s.id || rid);
+        const msgr = s.guardianMessengerId || snap.messengerIdsMap?.[sid] || snap.messengerIdsMap?.[`parent_${sid}`];
+        const pts = Array.from(
+          new Set([
+            ...((Array.isArray(s.pushTokens) ? s.pushTokens : []) as string[]),
+            ...(snap.pushTokensMap?.[sid] || []),
+            ...(snap.pushTokensMap?.[`parent_${sid}`] || []),
+          ].filter(Boolean))
+        );
+        return {
+          ...s,
+          ...(msgr ? { guardianMessengerId: msgr } : {}),
+          ...(pts.length > 0 ? { pushTokens: pts } : {}),
+        };
+      });
+
       res.json({
         settings: snap.settings || null,
-        students: stuProfile,
+        students: enrichedStu,
         teachers: [],
         scanners: [],
         qrTokens: (snap.qrTokens || []).filter((q) => q.studentId === rid && q.active !== false),
@@ -1658,9 +2537,26 @@ async function startServer(): Promise<void> {
           })
         : [];
 
+      const enrichedChildren = myChildren.map((s) => {
+        const sid = String(s.id || '');
+        const msgr = s.guardianMessengerId || snap.messengerIdsMap?.[sid] || snap.messengerIdsMap?.[`parent_${sid}`];
+        const pts = Array.from(
+          new Set([
+            ...((Array.isArray(s.pushTokens) ? s.pushTokens : []) as string[]),
+            ...(snap.pushTokensMap?.[sid] || []),
+            ...(snap.pushTokensMap?.[`parent_${sid}`] || []),
+          ].filter(Boolean))
+        );
+        return {
+          ...s,
+          ...(msgr ? { guardianMessengerId: msgr } : {}),
+          ...(pts.length > 0 ? { pushTokens: pts } : {}),
+        };
+      });
+
       res.json({
         settings: snap.settings || null,
-        students: myChildren,
+        students: enrichedChildren,
         teachers: [],
         scanners: [],
         qrTokens: (snap.qrTokens || []).filter(
@@ -1753,10 +2649,26 @@ async function startServer(): Promise<void> {
         /head|principal|প্রধান/i.test(`${String(t.designationEn || '')} ${String(t.designationBn || '')}`)
       );
 
+    const enrichedMyTeacher = myTeacher.map((t) => {
+      const tid = String(t.id || rid);
+      const msgr = t.messengerId || snap.messengerIdsMap?.[tid];
+      const pts = Array.from(
+        new Set([
+          ...((Array.isArray(t.pushTokens) ? t.pushTokens : []) as string[]),
+          ...(snap.pushTokensMap?.[tid] || []),
+        ].filter(Boolean))
+      );
+      return {
+        ...t,
+        ...(msgr ? { messengerId: msgr } : {}),
+        ...(pts.length > 0 ? { pushTokens: pts } : {}),
+      };
+    });
+
     res.json({
       settings: snap.settings || null,
       students: activeStudents,
-      teachers: canManageTeachers ? snap.teachers || [] : myTeacher,
+      teachers: canManageTeachers ? snap.teachers || [] : enrichedMyTeacher,
       peerTeachers:
         perms.has('guardian_contact') || canManageTeachers ? directoryTeachers : [],
       qrTokens:
@@ -1790,6 +2702,10 @@ async function startServer(): Promise<void> {
           : [],
       banners: perms.has('notices_manage') ? snap.banners || [] : undefined,
       notices: perms.has('notices_manage') ? snap.notices || [] : allNotices,
+      notifications:
+        perms.has('settings_manage') || perms.has('system_settings')
+          ? snap.notifications || []
+          : [],
       messages: allMessages.filter(
         (m) =>
           m.recipientId === rid ||
@@ -1808,6 +2724,17 @@ async function startServer(): Promise<void> {
   ): boolean {
     if (!settingsObj?.whatsappEnabled) return false;
     const disabledMap = settingsObj.whatsappTemplatesDisabled as Record<string, boolean> | undefined;
+    return !disabledMap?.[key];
+  }
+
+  function isServerTemplateAllowed(
+    settingsObj: Record<string, unknown> | undefined,
+    key: string
+  ): boolean {
+    if (!settingsObj?.whatsappEnabled && !settingsObj?.messengerEnabled && !settingsObj?.pushEnabled) {
+      return false;
+    }
+    const disabledMap = settingsObj?.whatsappTemplatesDisabled as Record<string, boolean> | undefined;
     return !disabledMap?.[key];
   }
 
@@ -1859,6 +2786,7 @@ async function startServer(): Promise<void> {
     const evals = [...(snap.evaluations || [])];
     const attArr = [...(snap.attendance || [])];
     const msgArr = [...(snap.messages || [])];
+    const notifArr = [...(snap.notifications || [])];
 
     for (const item of items.slice(0, 80)) {
       const safeDocId = String(item.docId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
@@ -1901,14 +2829,28 @@ async function startServer(): Promise<void> {
       else attArr.unshift(merged);
     }
 
+    const evalAbsentGuardianAllowed = isServerTemplateAllowed(snap.settings, 'classAbsentGuardianBn');
     const evalAbsentGuardianWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentGuardianBn');
+    const evalMessengerOn = Boolean(snap.settings?.messengerEnabled);
+    const evalPushOn = Boolean(snap.settings?.pushEnabled);
     for (const alert of absentAlerts.slice(0, 150)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
       if (!alert.studentId || !msgText) continue;
       const shouldSendWa = Boolean(alert.sendWhatsapp && evalAbsentGuardianWaOn);
-      const whatsappStatus = shouldSendWa
-        ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
-        : 'None';
+      const stuTargets = collectStudentNotificationTargets(snap, String(alert.studentId));
+      const resolvedPhone = alert.recipientPhone || stuTargets.phone;
+      const { whatsappStatus, messengerStatus, pushStatus } = evalAbsentGuardianAllowed
+        ? await dispatchAllEnabledChannels({
+            snap,
+            phone: resolvedPhone,
+            messengerId: stuTargets.messengerId,
+            pushTokens: stuTargets.pushTokens,
+            messageBn: msgText,
+            wantWhatsapp: shouldSendWa,
+            wantMessenger: evalMessengerOn,
+            wantPush: evalPushOn,
+          })
+        : { whatsappStatus: 'None' as const, messengerStatus: 'None' as const, pushStatus: 'None' as const };
       const msgDocId = `msg_abs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const msgPayload: Record<string, unknown> = {
         senderUid: actor.uid,
@@ -1918,11 +2860,13 @@ async function startServer(): Promise<void> {
         recipientId: String(alert.studentId).slice(0, 128),
         recipientUid: String(alert.recipientUid || '').slice(0, 128),
         recipientName: String(alert.recipientName || 'Student').slice(0, 160),
-        recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
+        recipientPhone: String(resolvedPhone || '').slice(0, 40),
         subject: `${String(alert.subject || 'Class').slice(0, 80)} — অনুপস্থিতির বার্তা`,
         body: msgText,
         sendWhatsapp: shouldSendWa,
         whatsappStatus,
+        messengerStatus,
+        pushStatus,
         read: false,
       };
       pending.push({
@@ -1933,8 +2877,32 @@ async function startServer(): Promise<void> {
         createdAt: new Date().toISOString(),
       });
       msgArr.unshift({ id: msgDocId, ...msgPayload, createdAt: new Date().toISOString() });
+
+      if (evalAbsentGuardianAllowed && (shouldSendWa || evalMessengerOn || evalPushOn)) {
+        enqueueServerQueueItem({
+          notificationsArr: notifArr,
+          pending,
+          docId: `notif_${msgDocId}`,
+          eventId: msgDocId,
+          recipientName: String(alert.recipientName || 'Student'),
+          recipientPhone: resolvedPhone,
+          studentId: String(alert.studentId),
+          templateType: 'Absent',
+          messageBn: msgText,
+          messageEn: msgText,
+          whatsappEnabled: shouldSendWa,
+          messengerEnabled: evalMessengerOn,
+          pushEnabled: evalPushOn,
+          whatsappStatus,
+          messengerStatus,
+          pushStatus,
+          errorReason: shouldSendWa && !resolvedPhone ? 'Missing valid phone number' : '',
+          createdBy: actor.uid,
+        });
+      }
     }
 
+    const evalHeadAlertAllowed = isServerTemplateAllowed(snap.settings, 'classAbsentHeadBn');
     const evalHeadAlertWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentHeadBn');
     for (const alert of headAlerts.slice(0, 80)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
@@ -1947,9 +2915,32 @@ async function startServer(): Promise<void> {
       }
 
       const shouldSendWa = Boolean(alert.sendWhatsapp && evalHeadAlertWaOn);
-      const whatsappStatus = shouldSendWa
-        ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
-        : 'None';
+      const headTeachers = (snap.teachers || []).filter(
+        (t) => t.roleType === 'head_teacher' || /head|principal|প্রধান/i.test(`${String(t.designationEn || '')} ${String(t.designationBn || '')}`)
+      );
+      const headTargets = alert.recipientId && alert.recipientId !== 'head_teacher'
+        ? collectTeacherNotificationTargets(snap, String(alert.recipientId))
+        : {
+            phone: String(alert.recipientPhone || ''),
+            messengerId: headTeachers.map((h) => String(h.messengerId || snap.messengerIdsMap?.[String(h.id || '')] || '')).find(Boolean) || '',
+            pushTokens: headTeachers.flatMap((h) => [
+              ...((Array.isArray(h.pushTokens) ? h.pushTokens : []) as string[]),
+              ...(snap.pushTokensMap?.[String(h.id || '')] || []),
+            ]),
+          };
+      const resolvedPhone = alert.recipientPhone || headTargets.phone;
+      const { whatsappStatus, messengerStatus, pushStatus } = evalHeadAlertAllowed
+        ? await dispatchAllEnabledChannels({
+            snap,
+            phone: resolvedPhone,
+            messengerId: headTargets.messengerId,
+            pushTokens: headTargets.pushTokens,
+            messageBn: msgText,
+            wantWhatsapp: shouldSendWa,
+            wantMessenger: evalMessengerOn,
+            wantPush: evalPushOn,
+          })
+        : { whatsappStatus: 'None' as const, messengerStatus: 'None' as const, pushStatus: 'None' as const };
 
       const msgPayload: Record<string, unknown> = {
         senderUid: actor.uid,
@@ -1959,11 +2950,13 @@ async function startServer(): Promise<void> {
         recipientId: String(alert.recipientId || 'head_teacher').slice(0, 128),
         recipientUid: String(alert.recipientUid || '').slice(0, 128),
         recipientName: String(alert.recipientName || 'Head Teacher').slice(0, 160),
-        recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
+        recipientPhone: String(resolvedPhone || '').slice(0, 40),
         subject: String(alert.subject || 'ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)').slice(0, 160),
         body: msgText,
         sendWhatsapp: shouldSendWa,
         whatsappStatus,
+        messengerStatus,
+        pushStatus,
         read: false,
       };
       pending.push({
@@ -1974,10 +2967,39 @@ async function startServer(): Promise<void> {
         createdAt: new Date().toISOString(),
       });
       msgArr.unshift({ id: safeDocId, ...msgPayload, createdAt: new Date().toISOString() });
+
+      if (evalHeadAlertAllowed && (shouldSendWa || evalMessengerOn || evalPushOn)) {
+        enqueueServerQueueItem({
+          notificationsArr: notifArr,
+          pending,
+          docId: `notif_${safeDocId}`,
+          eventId: safeDocId,
+          recipientName: String(alert.recipientName || 'Head Teacher'),
+          recipientPhone: resolvedPhone,
+          studentId: String(alert.studentId),
+          templateType: 'Absent',
+          messageBn: msgText,
+          messageEn: msgText,
+          whatsappEnabled: shouldSendWa,
+          messengerEnabled: evalMessengerOn,
+          pushEnabled: evalPushOn,
+          whatsappStatus,
+          messengerStatus,
+          pushStatus,
+          errorReason: shouldSendWa && !resolvedPhone ? 'Missing valid phone number' : '',
+          createdBy: actor.uid,
+        });
+      }
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, evaluations: evals, attendance: attArr, messages: msgArr });
+    writePortalSnapshot({
+      ...snap,
+      evaluations: evals,
+      attendance: attArr,
+      messages: msgArr,
+      notifications: notifArr,
+    });
     res.json({ ok: true, count: items.length || attendanceItems.length });
   });
 
@@ -2026,6 +3048,7 @@ async function startServer(): Promise<void> {
     const snap = readPortalSnapshot();
     const attArr = [...(snap.attendance || [])];
     const msgArr = [...(snap.messages || [])];
+    const notifArr = [...(snap.notifications || [])];
 
     for (const item of items.slice(0, 150)) {
       const safeDocId = String(item.docId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
@@ -2048,14 +3071,28 @@ async function startServer(): Promise<void> {
     }
 
     let waSentCount = 0;
+    const attAbsentGuardianAllowed = isServerTemplateAllowed(snap.settings, 'classAbsentGuardianBn');
     const attAbsentGuardianWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentGuardianBn');
+    const attMessengerOn = Boolean(snap.settings?.messengerEnabled);
+    const attPushOn = Boolean(snap.settings?.pushEnabled);
     for (const alert of absentAlerts.slice(0, 150)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
       if (!alert.studentId || !msgText) continue;
       const shouldSendWa = Boolean(alert.sendWhatsapp && attAbsentGuardianWaOn);
-      const whatsappStatus = shouldSendWa
-        ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
-        : 'None';
+      const stuTargets = collectStudentNotificationTargets(snap, String(alert.studentId));
+      const resolvedPhone = alert.recipientPhone || stuTargets.phone;
+      const { whatsappStatus, messengerStatus, pushStatus } = attAbsentGuardianAllowed
+        ? await dispatchAllEnabledChannels({
+            snap,
+            phone: resolvedPhone,
+            messengerId: stuTargets.messengerId,
+            pushTokens: stuTargets.pushTokens,
+            messageBn: msgText,
+            wantWhatsapp: shouldSendWa,
+            wantMessenger: attMessengerOn,
+            wantPush: attPushOn,
+          })
+        : { whatsappStatus: 'None' as const, messengerStatus: 'None' as const, pushStatus: 'None' as const };
       if (whatsappStatus === 'Sent') waSentCount += 1;
 
       const msgDocId = `msg_abs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -2067,11 +3104,13 @@ async function startServer(): Promise<void> {
         recipientId: String(alert.studentId).slice(0, 128),
         recipientUid: String(alert.recipientUid || '').slice(0, 128),
         recipientName: String(alert.recipientName || 'Student').slice(0, 160),
-        recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
+        recipientPhone: String(resolvedPhone || '').slice(0, 40),
         subject: `${String(alert.subject || 'Class').slice(0, 80)} — অনুপস্থিতির বার্তা`,
         body: msgText,
         sendWhatsapp: shouldSendWa,
         whatsappStatus,
+        messengerStatus,
+        pushStatus,
         read: false,
       };
       pending.push({
@@ -2082,8 +3121,32 @@ async function startServer(): Promise<void> {
         createdAt: new Date().toISOString(),
       });
       msgArr.unshift({ id: msgDocId, ...msgPayload, createdAt: new Date().toISOString() });
+
+      if (attAbsentGuardianAllowed && (shouldSendWa || attMessengerOn || attPushOn)) {
+        enqueueServerQueueItem({
+          notificationsArr: notifArr,
+          pending,
+          docId: `notif_${msgDocId}`,
+          eventId: msgDocId,
+          recipientName: String(alert.recipientName || 'Student'),
+          recipientPhone: resolvedPhone,
+          studentId: String(alert.studentId),
+          templateType: 'Absent',
+          messageBn: msgText,
+          messageEn: msgText,
+          whatsappEnabled: shouldSendWa,
+          messengerEnabled: attMessengerOn,
+          pushEnabled: attPushOn,
+          whatsappStatus,
+          messengerStatus,
+          pushStatus,
+          errorReason: shouldSendWa && !resolvedPhone ? 'Missing valid phone number' : '',
+          createdBy: actor.uid,
+        });
+      }
     }
 
+    const attHeadAlertAllowed = isServerTemplateAllowed(snap.settings, 'classAbsentHeadBn');
     const attHeadAlertWaOn = isServerWhatsappTemplateEnabled(snap.settings, 'classAbsentHeadBn');
     for (const alert of headAlerts.slice(0, 150)) {
       const msgText = String(alert.messageBn || '').trim().slice(0, 1500);
@@ -2096,9 +3159,32 @@ async function startServer(): Promise<void> {
       }
 
       const shouldSendWa = Boolean(alert.sendWhatsapp && attHeadAlertWaOn);
-      const whatsappStatus = shouldSendWa
-        ? await dispatchWhatsAppText(alert.recipientPhone, msgText)
-        : 'None';
+      const headTeachers = (snap.teachers || []).filter(
+        (t) => t.roleType === 'head_teacher' || /head|principal|প্রধান/i.test(`${String(t.designationEn || '')} ${String(t.designationBn || '')}`)
+      );
+      const headTargets = alert.recipientId && alert.recipientId !== 'head_teacher'
+        ? collectTeacherNotificationTargets(snap, String(alert.recipientId))
+        : {
+            phone: String(alert.recipientPhone || ''),
+            messengerId: headTeachers.map((h) => String(h.messengerId || snap.messengerIdsMap?.[String(h.id || '')] || '')).find(Boolean) || '',
+            pushTokens: headTeachers.flatMap((h) => [
+              ...((Array.isArray(h.pushTokens) ? h.pushTokens : []) as string[]),
+              ...(snap.pushTokensMap?.[String(h.id || '')] || []),
+            ]),
+          };
+      const resolvedPhone = alert.recipientPhone || headTargets.phone;
+      const { whatsappStatus, messengerStatus, pushStatus } = attHeadAlertAllowed
+        ? await dispatchAllEnabledChannels({
+            snap,
+            phone: resolvedPhone,
+            messengerId: headTargets.messengerId,
+            pushTokens: headTargets.pushTokens,
+            messageBn: msgText,
+            wantWhatsapp: shouldSendWa,
+            wantMessenger: attMessengerOn,
+            wantPush: attPushOn,
+          })
+        : { whatsappStatus: 'None' as const, messengerStatus: 'None' as const, pushStatus: 'None' as const };
       if (whatsappStatus === 'Sent') waSentCount += 1;
 
       const msgPayload: Record<string, unknown> = {
@@ -2109,11 +3195,13 @@ async function startServer(): Promise<void> {
         recipientId: String(alert.recipientId || 'head_teacher').slice(0, 128),
         recipientUid: String(alert.recipientUid || '').slice(0, 128),
         recipientName: String(alert.recipientName || 'Head Teacher').slice(0, 160),
-        recipientPhone: String(alert.recipientPhone || '').slice(0, 40),
+        recipientPhone: String(resolvedPhone || '').slice(0, 40),
         subject: String(alert.subject || 'ক্লাশে অনুপস্থিত (প্রধান শিক্ষক এলার্ট)').slice(0, 160),
         body: msgText,
         sendWhatsapp: shouldSendWa,
         whatsappStatus,
+        messengerStatus,
+        pushStatus,
         read: false,
       };
       pending.push({
@@ -2124,10 +3212,33 @@ async function startServer(): Promise<void> {
         createdAt: new Date().toISOString(),
       });
       msgArr.unshift({ id: safeDocId, ...msgPayload, createdAt: new Date().toISOString() });
+
+      if (attHeadAlertAllowed && (shouldSendWa || attMessengerOn || attPushOn)) {
+        enqueueServerQueueItem({
+          notificationsArr: notifArr,
+          pending,
+          docId: `notif_${safeDocId}`,
+          eventId: safeDocId,
+          recipientName: String(alert.recipientName || 'Head Teacher'),
+          recipientPhone: resolvedPhone,
+          studentId: String(alert.studentId),
+          templateType: 'Absent',
+          messageBn: msgText,
+          messageEn: msgText,
+          whatsappEnabled: shouldSendWa,
+          messengerEnabled: attMessengerOn,
+          pushEnabled: attPushOn,
+          whatsappStatus,
+          messengerStatus,
+          pushStatus,
+          errorReason: shouldSendWa && !resolvedPhone ? 'Missing valid phone number' : '',
+          createdBy: actor.uid,
+        });
+      }
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, attendance: attArr, messages: msgArr });
+    writePortalSnapshot({ ...snap, attendance: attArr, messages: msgArr, notifications: notifArr });
     res.json({
       ok: true,
       count: items.length,
@@ -2155,6 +3266,7 @@ async function startServer(): Promise<void> {
     const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 160) : '';
     const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 1500) : '';
     const sendWhatsapp = Boolean(body.sendWhatsapp);
+    const sendAlerts = body.sendAlerts !== undefined ? Boolean(body.sendAlerts) : sendWhatsapp;
 
     if (!subject || !messageBody) {
       res.status(400).json({ error: 'Subject and message body are required.' });
@@ -2221,8 +3333,12 @@ async function startServer(): Promise<void> {
 
     const pending = readPortalPending();
     const newMsgs: Record<string, unknown>[] = [];
+    const notifArr = [...(snap.notifications || [])];
+    const directMsgAllowed = isServerTemplateAllowed(snap.settings, 'directMessageBn');
     const directMsgWaEnabled = isServerWhatsappTemplateEnabled(snap.settings, 'directMessageBn');
-    const allowWaDispatch = Boolean(sendWhatsapp && directMsgWaEnabled);
+    const directMsgMessengerOn = Boolean(sendAlerts && snap.settings?.messengerEnabled && directMsgAllowed);
+    const directMsgPushOn = Boolean(sendAlerts && snap.settings?.pushEnabled && directMsgAllowed);
+    const allowWaDispatch = Boolean((sendWhatsapp || sendAlerts) && directMsgWaEnabled);
     let lastWhatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = allowWaDispatch ? 'Pending' : 'None';
 
     const directTplRaw =
@@ -2233,26 +3349,70 @@ async function startServer(): Promise<void> {
     let waSentCount = 0;
     for (let idx = 0; idx < targets.length; idx += 1) {
       const target = targets[idx];
-      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' =
-        allowWaDispatch && target.recipientPhone ? 'Pending' : 'None';
-      if (allowWaDispatch && target.recipientPhone) {
-        const waVars: Record<string, string> = {
-          subject,
-          body: messageBody,
-          sender: actor.displayName,
-          recipient: target.recipientName,
-          school: schoolName,
-        };
-        const formattedWa = directTplRaw
+      const waVars: Record<string, string> = {
+        subject,
+        body: messageBody,
+        sender: actor.displayName,
+        recipient: target.recipientName,
+        school: schoolName,
+      };
+      const formattedText =
+        directTplRaw
           .replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, tok: string) => waVars[tok] ?? '')
           .replace(/\s{2,}/g, ' ')
-          .trim();
-        whatsappStatus = await dispatchWhatsAppText(
-          target.recipientPhone,
-          formattedWa || `[${subject}] ${messageBody} — ${actor.displayName}`
-        );
-        if (whatsappStatus === 'Sent') waSentCount += 1;
+          .trim() || `[${subject}] ${messageBody} — ${actor.displayName}`;
+
+      let whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+      let messengerStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+      let pushStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+      let resolvedPhone = target.recipientPhone;
+
+      if (target.recipientType === 'all_staff') {
+        const staffList = (snap.teachers || []).filter((t) => String(t.status || 'Active') !== 'Inactive');
+        for (const staff of staffList) {
+          const staffTargets = collectTeacherNotificationTargets(snap, String(staff.id || ''));
+          const multiRes = await dispatchAllEnabledChannels({
+            snap,
+            messengerId: staffTargets.messengerId,
+            pushTokens: staffTargets.pushTokens,
+            title: subject,
+            messageBn: formattedText,
+            wantWhatsapp: false,
+            wantMessenger: directMsgMessengerOn,
+            wantPush: directMsgPushOn,
+          });
+          if (multiRes.messengerStatus === 'Sent') messengerStatus = 'Sent';
+          else if (messengerStatus === 'None' && multiRes.messengerStatus !== 'None') {
+            messengerStatus = multiRes.messengerStatus;
+          }
+          if (multiRes.pushStatus === 'Sent') pushStatus = 'Sent';
+          else if (pushStatus === 'None' && multiRes.pushStatus !== 'None') {
+            pushStatus = multiRes.pushStatus;
+          }
+        }
+      } else {
+        const personChannels =
+          target.recipientType === 'student'
+            ? collectStudentNotificationTargets(snap, target.recipientId)
+            : collectTeacherNotificationTargets(snap, target.recipientId);
+        resolvedPhone = target.recipientPhone || personChannels.phone;
+
+        const multiRes = await dispatchAllEnabledChannels({
+          snap,
+          phone: allowWaDispatch ? resolvedPhone : '',
+          messengerId: personChannels.messengerId,
+          pushTokens: personChannels.pushTokens,
+          title: subject,
+          messageBn: formattedText,
+          wantWhatsapp: allowWaDispatch && Boolean(resolvedPhone),
+          wantMessenger: directMsgMessengerOn,
+          wantPush: directMsgPushOn,
+        });
+        whatsappStatus = multiRes.whatsappStatus;
+        messengerStatus = multiRes.messengerStatus;
+        pushStatus = multiRes.pushStatus;
       }
+      if (whatsappStatus === 'Sent') waSentCount += 1;
       lastWhatsappStatus = whatsappStatus;
 
       const docId = `msg_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
@@ -2264,11 +3424,13 @@ async function startServer(): Promise<void> {
         recipientId: target.recipientId,
         recipientUid: target.recipientUid,
         recipientName: target.recipientName,
-        recipientPhone: target.recipientPhone,
+        recipientPhone: resolvedPhone,
         subject,
         body: messageBody,
         sendWhatsapp: allowWaDispatch,
         whatsappStatus,
+        messengerStatus,
+        pushStatus,
         read: false,
       };
 
@@ -2280,12 +3442,36 @@ async function startServer(): Promise<void> {
         createdAt: new Date().toISOString(),
       });
       newMsgs.push({ id: docId, ...payload, createdAt: new Date().toISOString() });
+
+      if (sendAlerts && directMsgAllowed && (allowWaDispatch || directMsgMessengerOn || directMsgPushOn)) {
+        enqueueServerQueueItem({
+          notificationsArr: notifArr,
+          pending,
+          docId: `notif_${docId}`,
+          eventId: docId,
+          recipientName: target.recipientName,
+          recipientPhone: resolvedPhone,
+          studentId: target.recipientType === 'student' ? target.recipientId : '',
+          templateType: 'Direct_Message',
+          messageBn: formattedText,
+          messageEn: formattedText,
+          whatsappEnabled: allowWaDispatch,
+          messengerEnabled: directMsgMessengerOn,
+          pushEnabled: directMsgPushOn,
+          whatsappStatus: allowWaDispatch ? (resolvedPhone ? whatsappStatus : 'Failed') : 'None',
+          messengerStatus,
+          pushStatus,
+          errorReason: allowWaDispatch && !resolvedPhone ? 'Missing valid phone number' : '',
+          createdBy: actor.uid,
+        });
+      }
     }
 
     writePortalPending(pending);
     writePortalSnapshot({
       ...snap,
       messages: [...newMsgs, ...(snap.messages || [])],
+      notifications: notifArr,
     });
 
     res.json({ ok: true, count: newMsgs.length, waSentCount, whatsappStatus: lastWhatsappStatus });
@@ -2880,18 +4066,80 @@ async function startServer(): Promise<void> {
           ? 'studentExitBn'
           : 'studentEntryBn'
         : 'staffScanBn';
+    const qrTplAllowed = isServerTemplateAllowed(snap.settings, qrTplKey);
     const qrWaAllowed = isServerWhatsappTemplateEnabled(snap.settings, qrTplKey);
+    const qrMessengerOn = Boolean(snap.settings?.messengerEnabled);
+    const qrPushOn = Boolean(snap.settings?.pushEnabled);
+    const shouldSendAlerts = req.body?.sendAlerts !== false;
+    const notifArr = [...(snap.notifications || [])];
     let waStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
-    if (req.body?.sendWhatsapp && qrWaAllowed && student && student.guardianOptIn && student.guardianPhone) {
+    let messengerStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+    let pushStatus: 'None' | 'Pending' | 'Sent' | 'Failed' = 'None';
+    if (qrTplAllowed && shouldSendAlerts) {
+      const defaultMsg = `${personNameBn} (${today}) — উপস্থিতি নিশ্চিত (${eventType === 'Exit' ? 'প্রস্থান' : 'প্রবেশ'})`;
       const msg =
         typeof req.body?.whatsappMessage === 'string' && req.body.whatsappMessage.trim()
           ? req.body.whatsappMessage.trim()
-          : `${personNameBn} (${today}) — উপস্থিতি নিশ্চিত (${eventType === 'Exit' ? 'প্রস্থান' : 'প্রবেশ'})`;
-      waStatus = await dispatchWhatsAppText(student.guardianPhone, msg);
+          : defaultMsg;
+      const msgEn =
+        typeof req.body?.messageEn === 'string' && req.body.messageEn.trim()
+          ? req.body.messageEn.trim()
+          : msg;
+      const targets =
+        holderType === 'student'
+          ? collectStudentNotificationTargets(snap, resolvedPersonId)
+          : collectTeacherNotificationTargets(snap, resolvedPersonId);
+      const wantWa = Boolean(
+        req.body?.sendWhatsapp !== false &&
+          qrWaAllowed &&
+          (holderType === 'student'
+            ? Boolean(student && student.guardianOptIn && targets.phone)
+            : Boolean(targets.phone))
+      );
+      const multiRes = await dispatchAllEnabledChannels({
+        snap,
+        phone: targets.phone,
+        messengerId: targets.messengerId,
+        pushTokens: targets.pushTokens,
+        messageBn: msg,
+        wantWhatsapp: wantWa,
+        wantMessenger: qrMessengerOn,
+        wantPush: qrPushOn,
+      });
+      waStatus = multiRes.whatsappStatus;
+      messengerStatus = multiRes.messengerStatus;
+      pushStatus = multiRes.pushStatus;
+
+      const waQueued = Boolean(qrWaAllowed && (holderType !== 'student' || !student || student.guardianOptIn !== false));
+      if (waQueued || qrMessengerOn || qrPushOn) {
+        enqueueServerQueueItem({
+          notificationsArr: notifArr,
+          pending,
+          docId: `notif_${operationId}`,
+          eventId: operationId,
+          recipientName:
+            holderType === 'student'
+              ? String(student?.guardianName || personNameBn || 'Guardian')
+              : String(personNameBn || 'Staff'),
+          recipientPhone: targets.phone,
+          studentId: holderType === 'student' ? resolvedPersonId : '',
+          templateType: eventType === 'Exit' ? 'Attendance_Exit_Evaluation' : 'Attendance_Entry',
+          messageBn: msg,
+          messageEn: msgEn,
+          whatsappEnabled: waQueued,
+          messengerEnabled: qrMessengerOn,
+          pushEnabled: qrPushOn,
+          whatsappStatus: waQueued ? (wantWa ? waStatus : targets.phone ? 'Pending' : 'Failed') : 'None',
+          messengerStatus,
+          pushStatus,
+          errorReason: waQueued && !targets.phone ? 'Missing valid phone number' : '',
+          createdBy: actor.uid,
+        });
+      }
     }
 
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, attendance: attArr, scanners: scannersArr });
+    writePortalSnapshot({ ...snap, attendance: attArr, scanners: scannersArr, notifications: notifArr });
     res.json({
       ok: true,
       event: { id: docId, ...payload },
@@ -2905,6 +4153,8 @@ async function startServer(): Promise<void> {
         studentCode: personCode,
       },
       whatsappStatus: waStatus,
+      messengerStatus,
+      pushStatus,
     });
   });
 
@@ -2986,6 +4236,7 @@ async function startServer(): Promise<void> {
     const pending = readPortalPending();
     const snap = readPortalSnapshot();
     const noticesArr = [...(snap.notices || [])];
+    const notifArr = [...(snap.notifications || [])];
     if (action === 'delete') {
       const idx = noticesArr.findIndex((n) => n.id === docId);
       if (idx >= 0) noticesArr.splice(idx, 1);
@@ -3010,9 +4261,219 @@ async function startServer(): Promise<void> {
         createdAt: new Date().toISOString(),
       });
     }
+
+    if (
+      action !== 'delete' &&
+      req.body?.payload?.status === 'Published' &&
+      isServerTemplateAllowed(snap.settings, 'noticeAlertBn')
+    ) {
+      const p = req.body.payload as Record<string, unknown>;
+      const tplRaw =
+        (snap.settings?.whatsappTemplates as Record<string, string> | undefined)?.noticeAlertBn ||
+        'নতুন নোটিশ: {title}। প্রকাশের তারিখ: {date}।';
+      const vars: Record<string, string> = {
+        title: String(p.titleBn || p.titleEn || ''),
+        date: String(p.publishDate || ''),
+        category: String(p.category || ''),
+        audience: String(p.audience || 'All'),
+        school: String(snap.settings?.nameBn || ''),
+      };
+      const noticeText = tplRaw
+        .replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, tok: string) => vars[tok] ?? '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      if (noticeText) {
+        const audience = String(p.audience || 'All');
+        const targetClass = String(p.targetClass || '').trim();
+        const pushSet = new Set<string>();
+        const psidSet = new Set<string>();
+        if (audience === 'All' || audience === 'Teachers') {
+          (snap.teachers || []).forEach((t) => {
+            const tid = String(t.id || '');
+            const psid = String(t.messengerId || snap.messengerIdsMap?.[tid] || '').trim();
+            if (psid) psidSet.add(psid);
+            ((Array.isArray(t.pushTokens) ? t.pushTokens : []) as string[]).forEach((tk) => tk && pushSet.add(tk));
+            (snap.pushTokensMap?.[tid] || []).forEach((tk) => tk && pushSet.add(tk));
+          });
+        }
+        if (audience === 'All' || audience === 'Students' || audience === 'Guardians') {
+          (snap.students || []).forEach((s) => {
+            if (s.status === 'Transferred') return;
+            if (targetClass && String(s.className || '') !== targetClass) return;
+            const sid = String(s.id || '');
+            const psid = String(s.guardianMessengerId || snap.messengerIdsMap?.[sid] || snap.messengerIdsMap?.[`parent_${sid}`] || '').trim();
+            if (psid) psidSet.add(psid);
+            ((Array.isArray(s.pushTokens) ? s.pushTokens : []) as string[]).forEach((tk) => tk && pushSet.add(tk));
+            (snap.pushTokensMap?.[sid] || []).forEach((tk) => tk && pushSet.add(tk));
+          });
+        }
+
+        const waOn = isServerWhatsappTemplateEnabled(snap.settings, 'noticeAlertBn');
+        const msOn = Boolean(snap.settings?.messengerEnabled);
+        const puOn = Boolean(snap.settings?.pushEnabled);
+        let noticePushStatus: QueueChannelStatus = puOn ? (pushSet.size > 0 ? 'Pending' : 'None') : 'None';
+        let noticeMessengerStatus: QueueChannelStatus = msOn ? (psidSet.size > 0 ? 'Pending' : 'None') : 'None';
+
+        if (puOn && pushSet.size > 0) {
+          noticePushStatus = await dispatchPushToTokens(
+            Array.from(pushSet),
+            String(p.titleBn || 'নতুন নোটিশ'),
+            noticeText
+          );
+        }
+        if (msOn && psidSet.size > 0) {
+          let anySent = false;
+          for (const psid of Array.from(psidSet).slice(0, 60)) {
+            const st = await dispatchMessengerText(psid, noticeText);
+            if (st === 'Sent') anySent = true;
+            else if (noticeMessengerStatus === 'Pending' || noticeMessengerStatus === 'None') {
+              noticeMessengerStatus = st;
+            }
+          }
+          if (anySent) noticeMessengerStatus = 'Sent';
+        }
+
+        if (waOn || msOn || puOn) {
+          enqueueServerQueueItem({
+            notificationsArr: notifArr,
+            pending,
+            docId: `notif_notice_${docId}`,
+            eventId: `notice_${docId}`,
+            recipientName: `${audience}${targetClass ? ` (${targetClass})` : ''}`,
+            recipientPhone: '',
+            templateType: 'Notice',
+            messageBn: noticeText,
+            messageEn: String(p.titleEn || p.titleBn || noticeText),
+            whatsappEnabled: waOn,
+            messengerEnabled: msOn,
+            pushEnabled: puOn,
+            whatsappStatus: waOn ? 'Pending' : 'None',
+            messengerStatus: noticeMessengerStatus,
+            pushStatus: noticePushStatus,
+            createdBy: actor.uid,
+          });
+        }
+      }
+    }
+
     writePortalPending(pending);
-    writePortalSnapshot({ ...snap, notices: noticesArr });
+    writePortalSnapshot({ ...snap, notices: noticesArr, notifications: notifArr });
+
     res.json({ ok: true, id: docId });
+  });
+
+  // Portal Notification Queue management (delete single item, clear all, or update delivery status)
+  app.post('/api/portal/notifications', async (req: Request, res: Response) => {
+    const actor = await requireActorPermission(req, ['settings_manage', 'system_settings']);
+    if (!actor || actor.kind !== 'portal') {
+      res.status(403).json({ error: 'Queue management permission required.' });
+      return;
+    }
+
+    const action = String(req.body?.action || 'update');
+    const snap = readPortalSnapshot();
+    const pending = readPortalPending();
+    let notifArr = [...(snap.notifications || [])];
+
+    if (action === 'clear') {
+      const nowIso = new Date().toISOString();
+      for (const item of notifArr) {
+        const nid = String(item.id || '').trim();
+        if (!nid) continue;
+        pending.push({
+          id: `pndel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'notification_delete',
+          docId: nid,
+          payload: {},
+          createdAt: nowIso,
+        });
+      }
+      notifArr = [];
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, notifications: notifArr });
+      res.json({ ok: true, count: 0 });
+      return;
+    }
+
+    const docId = String(req.body?.docId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+    if (!docId) {
+      res.status(400).json({ error: 'Notification docId required.' });
+      return;
+    }
+
+    if (action === 'delete') {
+      notifArr = notifArr.filter((n) => n.id !== docId);
+      pending.push({
+        id: `pndel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'notification_delete',
+        docId,
+        payload: {},
+        createdAt: new Date().toISOString(),
+      });
+      writePortalPending(pending);
+      writePortalSnapshot({ ...snap, notifications: notifArr });
+      res.json({ ok: true, id: docId });
+      return;
+    }
+
+    const existing = notifArr.find((n) => n.id === docId);
+    if (!existing) {
+      res.status(404).json({ error: 'Notification queue item not found.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const validStatus = (v: unknown, fallback: string) =>
+      v === 'Pending' || v === 'Sent' || v === 'Delivered' || v === 'Failed' ? v : fallback;
+    const validSubStatus = (v: unknown, fallback: string) =>
+      v === 'None' || v === 'Pending' || v === 'Sent' || v === 'Failed' ? v : fallback;
+
+    const nowIso = new Date().toISOString();
+    const safeStudentId = String(existing.studentId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+    const updatedPayload: Record<string, unknown> = {
+      eventId: String(existing.eventId || docId).slice(0, 128),
+      recipientName: String(existing.recipientName || 'Recipient').slice(0, 160) || 'Recipient',
+      recipientPhone: String(
+        body.recipientPhone !== undefined ? body.recipientPhone : existing.recipientPhone || ''
+      ).slice(0, 40),
+      ...(safeStudentId ? { studentId: safeStudentId } : {}),
+      channel: existing.channel || 'WhatsApp',
+      templateType: existing.templateType || 'Direct_Message',
+      messageBn:
+        String(body.messageBn !== undefined ? body.messageBn : existing.messageBn || '')
+          .trim()
+          .slice(0, 1000) || 'School alert',
+      messageEn:
+        String(body.messageEn !== undefined ? body.messageEn : existing.messageEn || '')
+          .trim()
+          .slice(0, 1000) || 'School alert',
+      status: validStatus(body.status, String(existing.status || 'Pending')),
+      messengerStatus: validSubStatus(body.messengerStatus, String(existing.messengerStatus || 'None')),
+      pushStatus: validSubStatus(body.pushStatus, String(existing.pushStatus || 'None')),
+      errorReason: String(
+        body.errorReason !== undefined ? body.errorReason : existing.errorReason || ''
+      ).slice(0, 300),
+      ...(existing.ownerUid ? { ownerUid: String(existing.ownerUid).slice(0, 128) } : {}),
+      ...(existing.parentUid ? { parentUid: String(existing.parentUid).slice(0, 128) } : {}),
+    };
+
+    const mergedSnap = {
+      ...existing,
+      ...updatedPayload,
+      id: docId,
+      updatedAt: nowIso,
+    };
+    notifArr = notifArr.map((n) => (n.id === docId ? mergedSnap : n));
+    pending.push({
+      id: `pnupd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'notification',
+      docId,
+      payload: updatedPayload,
+      createdAt: nowIso,
+    });
+    writePortalPending(pending);
+    writePortalSnapshot({ ...snap, notifications: notifArr });
+    res.json({ ok: true, id: docId, item: mergedSnap });
   });
 
   // Portal Banners Upsert/Toggle/Delete (Head Teacher, School Admin, Super Admin)

@@ -119,7 +119,7 @@ service cloud.firestore {
 
     function isValidUserAccount(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'userId', 'displayName', 'email', 'role', 'linkedStudentId', 'linkedStudentIds', 'linkedTeacherId', 'photoUrl', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'userId', 'displayName', 'email', 'role', 'linkedStudentId', 'linkedStudentIds', 'linkedTeacherId', 'photoUrl', 'messengerId', 'pushTokens', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
         isValidOptStr(data, 'userId', 80) &&
         isValidReqStr(data, 'displayName', 1, 160) &&
@@ -133,6 +133,12 @@ service cloud.firestore {
         )) &&
         isValidOptStr(data, 'linkedTeacherId', 128) &&
         (!('photoUrl' in data) || isValidUrlStr(data.photoUrl)) &&
+        isValidOptStr(data, 'messengerId', 128) &&
+        (!('pushTokens' in data) || (
+          data.pushTokens is list &&
+          data.pushTokens.size() <= 10 &&
+          (data.pushTokens.size() == 0 || (data.pushTokens[0] is string && data.pushTokens[0].size() <= 1000))
+        )) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -144,7 +150,8 @@ service cloud.firestore {
           'website', 'logoUrl', 'headTeacherNameBn', 'headTeacherNameEn', 'headTeacherPhotoUrl',
           'missionBn', 'missionEn', 'aboutBn', 'aboutEn', 'academicYear', 'lateEntryTime', 'earlyExitTime',
           'duplicateScanWindowSec', 'weeklyHolidays', 'holidayDates', 'cloudinaryCloudName', 'cloudinaryUploadPreset',
-          'whatsappEnabled', 'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates', 'whatsappTemplatesDisabled',
+          'whatsappEnabled', 'messengerEnabled', 'pushEnabled', 'messengerPageUsername', 'pushConfig',
+          'headTeacherPhone', 'staffAlertPhones', 'whatsappTemplates', 'whatsappTemplatesDisabled',
           'classSubjects', 'rolePermissions', 'userPermissionOverrides', 'updatedBy', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'nameBn', 1, 200) &&
@@ -181,6 +188,18 @@ service cloud.firestore {
         isValidOptStr(data, 'cloudinaryCloudName', 120) &&
         isValidOptStr(data, 'cloudinaryUploadPreset', 120) &&
         data.whatsappEnabled is bool &&
+        (!('messengerEnabled' in data) || data.messengerEnabled is bool) &&
+        (!('pushEnabled' in data) || data.pushEnabled is bool) &&
+        isValidOptStr(data, 'messengerPageUsername', 160) &&
+        (!('pushConfig' in data) || (
+          data.pushConfig is map &&
+          data.pushConfig.keys().hasOnly(['apiKey', 'projectId', 'vapidKey', 'messagingSenderId', 'appId']) &&
+          isValidOptStr(data.pushConfig, 'apiKey', 200) &&
+          isValidOptStr(data.pushConfig, 'projectId', 160) &&
+          isValidOptStr(data.pushConfig, 'vapidKey', 240) &&
+          isValidOptStr(data.pushConfig, 'messagingSenderId', 120) &&
+          isValidOptStr(data.pushConfig, 'appId', 200)
+        )) &&
         isValidOptStr(data, 'headTeacherPhone', 40) &&
         isValidOptStr(data, 'staffAlertPhones', 300) &&
         (!('whatsappTemplates' in data) || (
@@ -300,7 +319,7 @@ service cloud.firestore {
           'studentCode', 'admissionNo', 'nameBn', 'nameEn', 'photoUrl', 'cloudinaryPublicId',
           'dob', 'gender', 'bloodGroup', 'address', 'className', 'section', 'roll', 'academicYear',
           'admissionDate', 'previousSchool', 'guardianName', 'guardianRelation', 'guardianPhone',
-          'guardianWhatsapp', 'guardianOptIn', 'guardianEmail', 'emergencyContact', 'birthRegNo',
+          'guardianWhatsapp', 'guardianFacebookUrl', 'guardianMessengerId', 'pushTokens', 'guardianOptIn', 'guardianEmail', 'emergencyContact', 'birthRegNo',
           'portalUserId', 'parentPortalUserId', 'status', 'ownerUid', 'parentUid', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'studentCode', 1, 40) &&
@@ -323,6 +342,13 @@ service cloud.firestore {
         isValidOptStr(data, 'guardianRelation', 60) &&
         isValidReqStr(data, 'guardianPhone', 3, 40) &&
         isValidOptStr(data, 'guardianWhatsapp', 40) &&
+        (!('guardianFacebookUrl' in data) || isValidUrlStr(data.guardianFacebookUrl)) &&
+        isValidOptStr(data, 'guardianMessengerId', 128) &&
+        (!('pushTokens' in data) || (
+          data.pushTokens is list &&
+          data.pushTokens.size() <= 10 &&
+          (data.pushTokens.size() == 0 || (data.pushTokens[0] is string && data.pushTokens[0].size() <= 1000))
+        )) &&
         data.guardianOptIn is bool &&
         isValidOptStr(data, 'guardianEmail', 160) &&
         isValidOptStr(data, 'emergencyContact', 40) &&
@@ -373,7 +399,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'teacherCode', 'roleType', 'nameBn', 'nameEn', 'designationBn', 'designationEn', 'subject',
           'qualification', 'experience', 'joiningDate', 'bloodGroup', 'address', 'dob', 'nidNumber',
-          'bioBn', 'bioEn', 'portalUserId', 'linkedStudentIds', 'phone', 'email', 'salaryAmount', 'assignedClasses',
+          'bioBn', 'bioEn', 'portalUserId', 'linkedStudentIds', 'phone', 'facebookProfileUrl', 'messengerId', 'pushTokens', 'email', 'salaryAmount', 'assignedClasses',
           'photoUrl', 'cloudinaryPublicId', 'ownerUid', 'status', 'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'teacherCode', 1, 40) &&
@@ -399,6 +425,13 @@ service cloud.firestore {
           (data.linkedStudentIds.size() == 0 || isValidId(data.linkedStudentIds[0]))
         )) &&
         isValidReqStr(data, 'phone', 3, 40) &&
+        (!('facebookProfileUrl' in data) || isValidUrlStr(data.facebookProfileUrl)) &&
+        isValidOptStr(data, 'messengerId', 128) &&
+        (!('pushTokens' in data) || (
+          data.pushTokens is list &&
+          data.pushTokens.size() <= 10 &&
+          (data.pushTokens.size() == 0 || (data.pushTokens[0] is string && data.pushTokens[0].size() <= 1000))
+        )) &&
         isValidOptStr(data, 'email', 160) &&
         (!('salaryAmount' in data) || (data.salaryAmount is number && data.salaryAmount >= 0)) &&
         (!('assignedClasses' in data) || (
@@ -599,18 +632,20 @@ service cloud.firestore {
       return data.keys().hasAll(['eventId', 'recipientName', 'channel', 'templateType', 'messageBn', 'messageEn', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
           'eventId', 'recipientName', 'recipientPhone', 'studentId', 'channel', 'templateType',
-          'messageBn', 'messageEn', 'status', 'errorReason', 'ownerUid', 'parentUid',
+          'messageBn', 'messageEn', 'status', 'messengerStatus', 'pushStatus', 'errorReason', 'ownerUid', 'parentUid',
           'createdBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidReqStr(data, 'eventId', 1, 128) &&
         isValidReqStr(data, 'recipientName', 1, 160) &&
         isValidOptStr(data, 'recipientPhone', 40) &&
         isValidOptStr(data, 'studentId', 128) &&
-        data.channel in ['WhatsApp', 'Push', 'Both'] &&
-        data.templateType in ['Attendance_Entry', 'Attendance_Exit_Evaluation', 'Daily_Evaluation', 'Notice', 'Fee_Update'] &&
+        data.channel in ['WhatsApp', 'Messenger', 'Push', 'Both', 'All'] &&
+        data.templateType in ['Attendance_Entry', 'Attendance_Exit_Evaluation', 'Daily_Evaluation', 'Absent', 'Notice', 'Fee_Update', 'Direct_Message'] &&
         isValidReqStr(data, 'messageBn', 1, 1000) &&
         isValidReqStr(data, 'messageEn', 1, 1000) &&
         data.status in ['Pending', 'Sent', 'Delivered', 'Failed'] &&
+        (!('messengerStatus' in data) || data.messengerStatus in ['None', 'Pending', 'Sent', 'Failed']) &&
+        (!('pushStatus' in data) || data.pushStatus in ['None', 'Pending', 'Sent', 'Failed']) &&
         isValidOptStr(data, 'errorReason', 300) &&
         isValidOptStr(data, 'ownerUid', 128) &&
         isValidOptStr(data, 'parentUid', 128) &&
@@ -646,7 +681,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'senderUid', 'senderName', 'senderRole', 'recipientType', 'recipientId',
           'recipientUid', 'recipientName', 'recipientPhone', 'subject', 'body',
-          'sendWhatsapp', 'whatsappStatus', 'read', 'createdAt'
+          'sendWhatsapp', 'whatsappStatus', 'messengerStatus', 'pushStatus', 'read', 'createdAt'
         ]) &&
         isValidId(data.senderUid) &&
         isValidReqStr(data, 'senderName', 1, 160) &&
@@ -660,6 +695,8 @@ service cloud.firestore {
         isValidReqStr(data, 'body', 1, 1500) &&
         data.sendWhatsapp is bool &&
         data.whatsappStatus in ['None', 'Pending', 'Sent', 'Failed'] &&
+        (!('messengerStatus' in data) || data.messengerStatus in ['None', 'Pending', 'Sent', 'Failed']) &&
+        (!('pushStatus' in data) || data.pushStatus in ['None', 'Pending', 'Sent', 'Failed']) &&
         data.read is bool &&
         data.createdAt is timestamp;
     }
@@ -714,7 +751,7 @@ service cloud.firestore {
           (
             request.auth.uid == userId &&
             incoming().role == existing().role &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'pushTokens', 'messengerId', 'updatedAt'])
           )
         );
       allow delete: if isAdmin() && isValidId(userId) &&
@@ -802,18 +839,28 @@ service cloud.firestore {
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isStaff() && isValidId(studentId) && isValidStudentPrivate(incoming()) &&
+      allow update: if isValidId(studentId) && isValidStudentPrivate(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'nameBn', 'nameEn', 'photoUrl', 'cloudinaryPublicId', 'dob', 'gender', 'bloodGroup',
-            'address', 'className', 'section', 'roll', 'academicYear', 'guardianName',
-            'guardianRelation', 'guardianPhone', 'guardianWhatsapp', 'guardianOptIn',
-            'guardianEmail', 'emergencyContact', 'birthRegNo', 'portalUserId', 'parentPortalUserId', 'status', 'updatedAt'
-          ])
+          (
+            isStaff() && (
+              isAdmin() ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'nameBn', 'nameEn', 'photoUrl', 'cloudinaryPublicId', 'dob', 'gender', 'bloodGroup',
+                'address', 'className', 'section', 'roll', 'academicYear', 'guardianName',
+                'guardianRelation', 'guardianPhone', 'guardianWhatsapp', 'guardianFacebookUrl',
+                'guardianMessengerId', 'pushTokens', 'guardianOptIn',
+                'guardianEmail', 'emergencyContact', 'birthRegNo', 'portalUserId', 'parentPortalUserId', 'status', 'updatedAt'
+              ])
+            )
+          ) ||
+          (
+            isSignedIn() &&
+            (existing().ownerUid == request.auth.uid || existing().parentUid == request.auth.uid || isLinkedParentOf(studentId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['pushTokens', 'guardianMessengerId', 'updatedAt'])
+          )
         );
       allow delete: if isAdmin() && isValidId(studentId);
     }
@@ -845,13 +892,22 @@ service cloud.firestore {
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isHeadTeacherOrAdmin() && isValidId(teacherId) && isValidTeacherPrivate(incoming()) &&
+      allow update: if isValidId(teacherId) && isValidTeacherPrivate(incoming()) &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['roleType', 'nameBn', 'nameEn', 'designationBn', 'designationEn', 'subject', 'qualification', 'experience', 'joiningDate', 'bloodGroup', 'address', 'dob', 'nidNumber', 'bioBn', 'bioEn', 'portalUserId', 'linkedStudentIds', 'phone', 'email', 'assignedClasses', 'photoUrl', 'cloudinaryPublicId', 'status', 'updatedAt'])
+          (
+            isHeadTeacherOrAdmin() && (
+              isAdmin() ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['roleType', 'nameBn', 'nameEn', 'designationBn', 'designationEn', 'subject', 'qualification', 'experience', 'joiningDate', 'bloodGroup', 'address', 'dob', 'nidNumber', 'bioBn', 'bioEn', 'portalUserId', 'linkedStudentIds', 'phone', 'facebookProfileUrl', 'messengerId', 'pushTokens', 'email', 'assignedClasses', 'photoUrl', 'cloudinaryPublicId', 'status', 'updatedAt'])
+            )
+          ) ||
+          (
+            isSignedIn() &&
+            existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['pushTokens', 'messengerId', 'updatedAt'])
+          )
         );
       allow delete: if isAdmin() && isValidId(teacherId);
     }
@@ -1048,7 +1104,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'errorReason', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'messengerStatus', 'pushStatus', 'errorReason', 'updatedAt'])
         );
       allow delete: if isAdmin() && isValidId(notifId);
     }

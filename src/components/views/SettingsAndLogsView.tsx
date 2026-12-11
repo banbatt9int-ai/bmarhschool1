@@ -22,6 +22,9 @@ import {
   Edit3,
   UserPlus,
   Check,
+  Bell,
+  Copy,
+  MessageSquare,
 } from 'lucide-react';
 import { deleteDoc, doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
@@ -61,6 +64,11 @@ import {
   WHATSAPP_TEMPLATE_META,
 } from '../../lib/whatsappTemplates';
 import {
+  cleanMessengerPageUsername,
+  dispatchMultiChannelNotification,
+  type DeliveryChannelStatus,
+} from '../../lib/notifications';
+import {
   BOOTSTRAP_ADMIN_EMAIL,
   type AuditLog,
   type Language,
@@ -94,12 +102,21 @@ interface SettingsAndLogsViewProps {
   qrTokens?: QrToken[];
   notifications: NotificationQueueItem[];
   auditLogs: AuditLog[];
-  serverCapabilities: { cloudinarySignedReady: boolean; whatsappReady: boolean };
+  serverCapabilities: {
+    cloudinarySignedReady: boolean;
+    whatsappReady: boolean;
+    messengerReady?: boolean;
+    pushReady?: boolean;
+    vapidPublicKey?: string;
+  };
   portalToken?: string | null;
   onPortalSyncSuccess?: () => void | Promise<void>;
   onCapabilitiesChange?: (caps: {
     cloudinarySignedReady: boolean;
     whatsappReady: boolean;
+    messengerReady?: boolean;
+    pushReady?: boolean;
+    vapidPublicKey?: string;
   }) => void;
 }
 
@@ -131,6 +148,9 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   const [waComposeMsg, setWaComposeMsg] = useState('');
   const [waSending, setWaSending] = useState(false);
   const [waFeedback, setWaFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [queueChannelFilter, setQueueChannelFilter] = useState<'all' | 'whatsapp' | 'messenger' | 'push'>('all');
+  const [queueStatusFilter, setQueueStatusFilter] = useState<'all' | 'Sent' | 'Pending' | 'Failed'>('all');
+  const [retryingQueueId, setRetryingQueueId] = useState<string | null>(null);
   const [portalCreds, setPortalCreds] = useState<PortalCredentialSummary[]>([]);
   const [portalCredsLoading, setPortalCredsLoading] = useState(false);
   const [overrideTarget, setOverrideTarget] = useState<{
@@ -151,6 +171,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       ...(settings.whatsappTemplates || {}),
     },
     whatsappTemplatesDisabled: settings.whatsappTemplatesDisabled || {},
+    messengerEnabled: Boolean(settings.messengerEnabled),
+    pushEnabled: Boolean(settings.pushEnabled),
+    messengerPageUsername: settings.messengerPageUsername || '',
+    pushConfig: {
+      apiKey: settings.pushConfig?.apiKey || '',
+      projectId: settings.pushConfig?.projectId || '',
+      vapidKey: settings.pushConfig?.vapidKey || '',
+      messagingSenderId: settings.pushConfig?.messagingSenderId || '',
+      appId: settings.pushConfig?.appId || '',
+    },
     classSubjects: settings.classSubjects || {},
   });
   const [newHolidayDate, setNewHolidayDate] = useState<string>(() =>
@@ -176,11 +206,15 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     ok: boolean;
     text: string;
   } | null>(null);
+  const [webhookCopied, setWebhookCopied] = useState(false);
 
   // Super Admin Server Integrations State
   const [integrationsLoading, setIntegrationsLoading] = useState(false);
   const [showCloudinarySecret, setShowCloudinarySecret] = useState(false);
   const [showWhatsappToken, setShowWhatsappToken] = useState(false);
+  const [showMessengerToken, setShowMessengerToken] = useState(false);
+  const [showVapidPrivate, setShowVapidPrivate] = useState(false);
+  const [showFcmKey, setShowFcmKey] = useState(false);
   const [integForm, setIntegForm] = useState({
     cloudinaryCloudName: settings.cloudinaryCloudName || '',
     cloudinaryApiKey: '',
@@ -193,6 +227,17 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     cloudinaryApiSecretMasked: '',
     hasWhatsappCloudToken: false,
     whatsappCloudTokenMasked: '',
+    messengerPageAccessToken: '',
+    hasMessengerPageAccessToken: false,
+    messengerPageAccessTokenMasked: '',
+    messengerVerifyToken: 'provati_messenger_verify',
+    vapidPublicKey: '',
+    vapidPrivateKey: '',
+    hasVapidPrivateKey: false,
+    vapidPrivateKeyMasked: '',
+    fcmServerKey: '',
+    hasFcmServerKey: false,
+    fcmServerKeyMasked: '',
   });
 
   // Super Admin Firebase Config State
@@ -216,6 +261,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         ...(settings.whatsappTemplates || {}),
       },
       whatsappTemplatesDisabled: settings.whatsappTemplatesDisabled || {},
+      messengerEnabled: Boolean(settings.messengerEnabled),
+      pushEnabled: Boolean(settings.pushEnabled),
+      messengerPageUsername: settings.messengerPageUsername || '',
+      pushConfig: {
+        apiKey: settings.pushConfig?.apiKey || '',
+        projectId: settings.pushConfig?.projectId || '',
+        vapidKey: settings.pushConfig?.vapidKey || '',
+        messagingSenderId: settings.pushConfig?.messagingSenderId || '',
+        appId: settings.pushConfig?.appId || '',
+      },
       classSubjects: settings.classSubjects || {},
       rolePermissions: settings.rolePermissions || {},
       userPermissionOverrides: settings.userPermissionOverrides || {},
@@ -250,6 +305,14 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           hasWhatsappCloudToken: boolean;
           whatsappCloudTokenMasked: string;
           whatsappPhoneNumberId: string;
+          hasMessengerPageAccessToken?: boolean;
+          messengerPageAccessTokenMasked?: string;
+          messengerVerifyToken?: string;
+          vapidPublicKey?: string;
+          hasVapidPrivateKey?: boolean;
+          vapidPrivateKeyMasked?: string;
+          hasFcmServerKey?: boolean;
+          fcmServerKeyMasked?: string;
         };
         if (cancelled) return;
         setIntegForm((prev) => ({
@@ -265,6 +328,17 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           cloudinaryApiSecretMasked: data.cloudinaryApiSecretMasked,
           hasWhatsappCloudToken: data.hasWhatsappCloudToken,
           whatsappCloudTokenMasked: data.whatsappCloudTokenMasked,
+          messengerPageAccessToken: '',
+          hasMessengerPageAccessToken: Boolean(data.hasMessengerPageAccessToken),
+          messengerPageAccessTokenMasked: data.messengerPageAccessTokenMasked || '',
+          messengerVerifyToken: data.messengerVerifyToken || 'provati_messenger_verify',
+          vapidPublicKey: data.vapidPublicKey || '',
+          vapidPrivateKey: '',
+          hasVapidPrivateKey: Boolean(data.hasVapidPrivateKey),
+          vapidPrivateKeyMasked: data.vapidPrivateKeyMasked || '',
+          fcmServerKey: '',
+          hasFcmServerKey: Boolean(data.hasFcmServerKey),
+          fcmServerKeyMasked: data.fcmServerKeyMasked || '',
         }));
       } catch {
         // ignore network error
@@ -347,6 +421,16 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
       cloudinaryCloudName: (form.cloudinaryCloudName || '').trim(),
       cloudinaryUploadPreset: (form.cloudinaryUploadPreset || '').trim(),
       whatsappEnabled: Boolean(form.whatsappEnabled),
+      messengerEnabled: Boolean(form.messengerEnabled),
+      pushEnabled: Boolean(form.pushEnabled),
+      messengerPageUsername: (form.messengerPageUsername || '').trim().slice(0, 160),
+      pushConfig: {
+        apiKey: (form.pushConfig?.apiKey || '').trim().slice(0, 200),
+        projectId: (form.pushConfig?.projectId || '').trim().slice(0, 160),
+        vapidKey: (form.pushConfig?.vapidKey || '').trim().slice(0, 240),
+        messagingSenderId: (form.pushConfig?.messagingSenderId || '').trim().slice(0, 120),
+        appId: (form.pushConfig?.appId || '').trim().slice(0, 200),
+      },
       headTeacherPhone: (form.headTeacherPhone || '').trim().slice(0, 40),
       staffAlertPhones: (form.staffAlertPhones || '').trim().slice(0, 300),
       whatsappTemplates: {
@@ -560,6 +644,11 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
           cloudinaryUploadPreset: integForm.cloudinaryUploadPreset,
           whatsappCloudToken: integForm.whatsappCloudToken,
           whatsappPhoneNumberId: integForm.whatsappPhoneNumberId,
+          messengerPageAccessToken: integForm.messengerPageAccessToken,
+          messengerVerifyToken: integForm.messengerVerifyToken,
+          vapidPublicKey: integForm.vapidPublicKey,
+          vapidPrivateKey: integForm.vapidPrivateKey,
+          fcmServerKey: integForm.fcmServerKey,
         }),
       });
 
@@ -568,10 +657,20 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         error?: string;
         cloudinarySignedReady?: boolean;
         whatsappReady?: boolean;
+        messengerReady?: boolean;
+        pushReady?: boolean;
+        vapidPublicKey?: string;
         hasCloudinaryApiSecret?: boolean;
         cloudinaryApiSecretMasked?: string;
         hasWhatsappCloudToken?: boolean;
         whatsappCloudTokenMasked?: string;
+        hasMessengerPageAccessToken?: boolean;
+        messengerPageAccessTokenMasked?: string;
+        messengerVerifyToken?: string;
+        hasVapidPrivateKey?: boolean;
+        vapidPrivateKeyMasked?: string;
+        hasFcmServerKey?: boolean;
+        fcmServerKeyMasked?: string;
       };
 
       if (!resp.ok || !result.ok) {
@@ -612,8 +711,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         batch.set(doc(db, 'audit_logs', `log_${Date.now()}`), {
           action: 'UPDATE_INTEGRATION_SECRETS',
           module: 'integrations',
-          targetId: 'cloudinary_whatsapp',
-          summary: `Updated Cloudinary (${publicCloudName || 'unset'}) and WhatsApp Cloud configuration`,
+          targetId: 'cloudinary_whatsapp_messenger_push',
+          summary: `Updated Cloudinary (${publicCloudName || 'unset'}), WhatsApp, Messenger and Push configuration`,
           actorUid: user.uid,
           actorEmail: user.email,
           actorRole: user.role,
@@ -626,23 +725,37 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         ...prev,
         cloudinaryApiSecret: '',
         whatsappCloudToken: '',
+        messengerPageAccessToken: '',
+        vapidPrivateKey: '',
+        fcmServerKey: '',
         hasCloudinaryApiSecret: Boolean(result.hasCloudinaryApiSecret),
         cloudinaryApiSecretMasked: result.cloudinaryApiSecretMasked || '',
         hasWhatsappCloudToken: Boolean(result.hasWhatsappCloudToken),
         whatsappCloudTokenMasked: result.whatsappCloudTokenMasked || '',
+        hasMessengerPageAccessToken: Boolean(result.hasMessengerPageAccessToken),
+        messengerPageAccessTokenMasked: result.messengerPageAccessTokenMasked || '',
+        messengerVerifyToken: result.messengerVerifyToken || prev.messengerVerifyToken,
+        vapidPublicKey: result.vapidPublicKey || prev.vapidPublicKey,
+        hasVapidPrivateKey: Boolean(result.hasVapidPrivateKey),
+        vapidPrivateKeyMasked: result.vapidPrivateKeyMasked || '',
+        hasFcmServerKey: Boolean(result.hasFcmServerKey),
+        fcmServerKeyMasked: result.fcmServerKeyMasked || '',
       }));
 
       onCapabilitiesChange?.({
         cloudinarySignedReady: Boolean(result.cloudinarySignedReady),
         whatsappReady: Boolean(result.whatsappReady),
+        messengerReady: Boolean(result.messengerReady),
+        pushReady: Boolean(result.pushReady),
+        vapidPublicKey: result.vapidPublicKey,
       });
 
       setStatusMessage({
         ok: true,
         text:
           lang === 'bn'
-            ? 'Cloudinary ও WhatsApp কনফিগারেশন নিরাপদভাবে সার্ভারে সংরক্ষিত হয়েছে।'
-            : 'Cloudinary & WhatsApp configuration securely saved on server.',
+            ? 'Cloudinary, WhatsApp, Messenger ও Push কনফিগারেশন নিরাপদভাবে সার্ভারে সংরক্ষিত হয়েছে।'
+            : 'Cloudinary, WhatsApp, Messenger & Push credentials securely saved on server.',
       });
     } catch (err) {
       setStatusMessage({
@@ -1154,8 +1267,57 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     }
   };
 
+  const getQueueChannels = (n: NotificationQueueItem) => {
+    const msActive =
+      n.channel === 'Messenger' ||
+      Boolean(n.messengerStatus && n.messengerStatus !== 'None') ||
+      (n.channel === 'All' && !n.messengerStatus);
+    const puActive =
+      n.channel === 'Push' ||
+      Boolean(n.pushStatus && n.pushStatus !== 'None') ||
+      (n.channel === 'All' && !n.pushStatus);
+    const waActive =
+      n.channel === 'WhatsApp' ||
+      n.channel === 'All' ||
+      (n.channel === 'Both' &&
+        !(n.messengerStatus && n.messengerStatus !== 'None' && n.pushStatus && n.pushStatus !== 'None'));
+    return { waActive, msActive, puActive };
+  };
+
+  const getQueueTimestampMs = (val: unknown): number => {
+    if (!val) return 0;
+    if (typeof val === 'string') return new Date(val).getTime() || 0;
+    if (typeof val === 'object' && val !== null) {
+      if ('toMillis' in val && typeof (val as { toMillis: () => number }).toMillis === 'function') {
+        return (val as { toMillis: () => number }).toMillis();
+      }
+      if ('seconds' in val) {
+        return Number((val as { seconds: number }).seconds) * 1000;
+      }
+    }
+    return 0;
+  };
+
   const handleDeleteNotification = async (item: NotificationQueueItem) => {
     if (!isAdmin) return;
+    if (portalToken) {
+      try {
+        const resp = await fetch('/api/portal/notifications', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({ action: 'delete', docId: item.id }),
+        });
+        if (resp.ok) {
+          await onPortalSyncSuccess?.();
+        }
+      } catch {
+        // Ignore transient error
+      }
+      return;
+    }
     try {
       await deleteDoc(doc(db, 'notification_queue', item.id));
     } catch (err) {
@@ -1167,20 +1329,40 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
     if (!isAdmin || notifications.length === 0) return;
     setSaving(true);
     try {
-      for (let i = 0; i < notifications.length; i += 400) {
-        const batch = writeBatch(db);
-        notifications.slice(i, i + 400).forEach((n) => {
-          batch.delete(doc(db, 'notification_queue', n.id));
+      if (portalToken) {
+        const resp = await fetch('/api/portal/notifications', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({ action: 'clear' }),
         });
-        await batch.commit();
+        if (!resp.ok) throw new Error('Failed to clear queue');
+        await onPortalSyncSuccess?.();
+      } else {
+        for (let i = 0; i < notifications.length; i += 400) {
+          const batch = writeBatch(db);
+          notifications.slice(i, i + 400).forEach((n) => {
+            batch.delete(doc(db, 'notification_queue', n.id));
+          });
+          await batch.commit();
+        }
       }
       setConfirmClearWhatsapp(false);
       setStatusMessage({
         ok: true,
-        text: lang === 'bn' ? 'WhatsApp Queue খালি করা হয়েছে।' : 'WhatsApp Queue cleared.',
+        text: lang === 'bn' ? 'MASSEGE QUEUE খালি করা হয়েছে।' : 'MASSEGE QUEUE cleared.',
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'notification_queue');
+      if (portalToken) {
+        setStatusMessage({
+          ok: false,
+          text: err instanceof Error ? err.message : 'Failed to clear MASSEGE QUEUE.',
+        });
+      } else {
+        handleFirestoreError(err, OperationType.DELETE, 'notification_queue');
+      }
     } finally {
       setSaving(false);
     }
@@ -1270,7 +1452,24 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         errorReason = result.errorReason || '';
       }
 
-      if (!portalToken && auth.currentUser) {
+      if (portalToken) {
+        await fetch('/api/portal/notifications', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            action: 'update',
+            docId: waComposeItem.id,
+            recipientPhone: formattedPhone.slice(0, 40),
+            status: nextStatus,
+            errorReason: errorReason.slice(0, 300),
+            ...(lang === 'bn' ? { messageBn: cleanMsg } : { messageEn: cleanMsg }),
+          }),
+        });
+        await onPortalSyncSuccess?.();
+      } else if (auth.currentUser) {
         const batch = writeBatch(db);
         const patch: Record<string, unknown> = {
           recipientPhone: formattedPhone.slice(0, 40),
@@ -1310,41 +1509,123 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
   };
 
   const handleRetryNotification = async (item: NotificationQueueItem) => {
-    if (!isValidWhatsappPhone(item.recipientPhone)) {
+    const { waActive, msActive, puActive } = getQueueChannels(item);
+    const tryWa = waActive && Boolean(form.whatsappEnabled);
+    const tryMs = (msActive || Boolean(form.messengerEnabled)) && Boolean(form.messengerEnabled);
+    const tryPu = (puActive || Boolean(form.pushEnabled)) && Boolean(form.pushEnabled);
+
+    if (tryWa && !isValidWhatsappPhone(item.recipientPhone) && !tryMs && !tryPu) {
       openWaCompose(item);
       return;
     }
+
+    setRetryingQueueId(item.id);
     try {
-      const formattedPhone = formatWhatsappNumber(item.recipientPhone);
       const idToken = portalToken || (await auth.currentUser?.getIdToken().catch(() => null));
       if (!idToken) return;
-      const resp = await fetch('/api/whatsapp/dispatch', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          to: formattedPhone,
-          message: lang === 'bn' ? item.messageBn : item.messageEn,
-        }),
-      });
-      const result = (await resp.json()) as {
-        status: NotificationQueueItem['status'];
-        errorReason?: string;
-      };
-      if (!portalToken && auth.currentUser) {
+
+      let nextStatus: NotificationQueueItem['status'] = item.status;
+      let nextError = item.errorReason || '';
+      let formattedPhone = formatWhatsappNumber(item.recipientPhone) || item.recipientPhone || '';
+      let nextMessengerStatus: DeliveryChannelStatus = (item.messengerStatus as DeliveryChannelStatus) || 'None';
+      let nextPushStatus: DeliveryChannelStatus = (item.pushStatus as DeliveryChannelStatus) || 'None';
+
+      if (tryWa && isValidWhatsappPhone(item.recipientPhone)) {
+        formattedPhone = formatWhatsappNumber(item.recipientPhone);
+        const resp = await fetch('/api/whatsapp/dispatch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            to: formattedPhone,
+            message: lang === 'bn' ? item.messageBn : item.messageEn,
+          }),
+        });
+        const result = (await resp.json()) as {
+          status: NotificationQueueItem['status'];
+          errorReason?: string;
+        };
+        nextStatus = result.status || 'Pending';
+        nextError = result.errorReason || '';
+      }
+
+      if (tryMs || tryPu) {
+        const dispatchSettings: SchoolSettings = {
+          ...settings,
+          whatsappEnabled: Boolean(form.whatsappEnabled),
+          messengerEnabled: tryMs,
+          pushEnabled: tryPu,
+        };
+        const targetType =
+          item.templateType === 'Notice'
+            ? 'broadcast'
+            : item.studentId
+              ? 'student'
+              : item.recipientName.toLowerCase().includes('head')
+                ? 'head_teacher'
+                : 'teacher';
+        const multiRes = await dispatchMultiChannelNotification({
+          settings: dispatchSettings,
+          portalToken,
+          targetType,
+          studentId: item.studentId || undefined,
+          recipientName: item.recipientName,
+          recipientPhone: formattedPhone || undefined,
+          titleBn: item.templateType === 'Notice' ? 'নতুন নোটিশ' : form.nameBn || 'স্কুল অ্যালার্ট',
+          messageBn: item.messageBn,
+          skipWhatsapp: true,
+        });
+        if (tryMs && multiRes.messengerStatus) {
+          nextMessengerStatus = multiRes.messengerStatus;
+        }
+        if (tryPu && multiRes.pushStatus) {
+          nextPushStatus = multiRes.pushStatus;
+        }
+        if (!tryWa) {
+          if (nextMessengerStatus === 'Sent' || nextPushStatus === 'Sent') nextStatus = 'Sent';
+          else if (nextMessengerStatus === 'Pending' || nextPushStatus === 'Pending') nextStatus = 'Pending';
+          else if (nextMessengerStatus === 'Failed' || nextPushStatus === 'Failed') nextStatus = 'Failed';
+        }
+      }
+
+      if (portalToken) {
+        await fetch('/api/portal/notifications', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${portalToken}`,
+          },
+          body: JSON.stringify({
+            action: 'update',
+            docId: item.id,
+            recipientPhone: formattedPhone.slice(0, 40),
+            status: nextStatus,
+            messengerStatus: nextMessengerStatus,
+            pushStatus: nextPushStatus,
+            errorReason: nextError.slice(0, 300),
+          }),
+        });
+        await onPortalSyncSuccess?.();
+      } else if (auth.currentUser) {
         const batch = writeBatch(db);
         batch.update(doc(db, 'notification_queue', item.id), {
           recipientPhone: formattedPhone.slice(0, 40),
-          status: result.status || 'Pending',
-          errorReason: (result.errorReason || '').slice(0, 300),
+          status: nextStatus,
+          messengerStatus: nextMessengerStatus,
+          pushStatus: nextPushStatus,
+          errorReason: nextError.slice(0, 300),
           updatedAt: serverTimestamp(),
         });
         await batch.commit();
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notification_queue/${item.id}`);
+      if (!portalToken) {
+        handleFirestoreError(err, OperationType.UPDATE, `notification_queue/${item.id}`);
+      }
+    } finally {
+      setRetryingQueueId(null);
     }
   };
 
@@ -1375,7 +1656,7 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               lang === 'bn' ? 'Firebase ব্যবস্থা' : 'Firebase Config',
               canManageSystem,
             ],
-            ['whatsapp', 'WhatsApp Queue', canManageSettings],
+            ['whatsapp', 'MASSEGE QUEUE', canManageSettings],
             ['roles', lang === 'bn' ? 'ব্যবহারকারী ও অনুমতি' : 'User Roles & Permissions', canManageSettings || canManageSystem],
             ['audit', 'Audit Logs', canManageSettings],
           ] as const
@@ -2084,21 +2365,265 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             );
           })()}
 
-          {/* সকল প্রকার WhatsApp মেসেজ নমুনা (Editable WhatsApp Message Templates + On/Off Controls) */}
-          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-4">
+          {/* Notification Settings (WhatsApp + Facebook Messenger + Push Notification + Shared Message Templates) */}
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <MessageCircle className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                <Bell className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                     {lang === 'bn'
-                      ? 'সকল প্রকার WhatsApp মেসেজের নমুনা (Templates)'
-                      : 'WhatsApp Message Templates (All Alerts)'}
+                      ? 'Notification Settings ও সকল মেসেজের নমুনা (WhatsApp, Messenger ও Push)'
+                      : 'Notification Settings & Message Templates (WhatsApp, Messenger & Push)'}
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {lang === 'bn'
-                      ? 'প্রতিটি WhatsApp মেসেজের নমুনা সংশোধন করুন এবং চাইলে যেকোনো বা সকল মেসেজ ব্যবস্থা চালু (ON) বা বন্ধ (OFF) করে রাখুন।'
-                      : 'Customize each WhatsApp template and turn individual alerts or all messaging ON or OFF below.'}
+                      ? 'যে সকল চ্যানেল চালু (ON) থাকবে, নিচের তৈরি করা একই ফরম্যাটের মেসেজ একসাথে সবগুলোতে যাবে।'
+                      : 'Whichever channels are ON below will simultaneously receive the exact same formatted template alert.'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* 3 Channel ON/OFF Toggles */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-bold text-slate-900 dark:text-white">WhatsApp</p>
+                  <p className="text-[11px] text-slate-500">
+                    {lang === 'bn' ? 'অভিভাবক ও শিক্ষক WhatsApp বার্তা' : 'Meta WhatsApp alerts'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setForm((prev) => ({ ...prev, whatsappEnabled: !prev.whatsappEnabled }))}
+                  className={`px-3 py-1 rounded-md text-xs font-bold border transition-colors ${
+                    form.whatsappEnabled
+                      ? 'bg-emerald-900 text-white border-emerald-900'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  {form.whatsappEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-bold text-slate-900 dark:text-white">Facebook Messenger</p>
+                  <p className="text-[11px] text-slate-500">
+                    {lang === 'bn' ? 'কানেক্টেড Messenger-এ অটো মেসেজ' : 'Auto-send via Messenger Page'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setForm((prev) => ({ ...prev, messengerEnabled: !prev.messengerEnabled }))
+                  }
+                  className={`px-3 py-1 rounded-md text-xs font-bold border transition-colors ${
+                    form.messengerEnabled
+                      ? 'bg-blue-700 text-white border-blue-700'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  {form.messengerEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-bold text-slate-900 dark:text-white">Push Notification</p>
+                  <p className="text-[11px] text-slate-500">
+                    {lang === 'bn' ? 'ব্রাউজার বন্ধ থাকলেও অ্যালার্ট' : 'Browser & background push'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setForm((prev) => ({ ...prev, pushEnabled: !prev.pushEnabled }))}
+                  className={`px-3 py-1 rounded-md text-xs font-bold border transition-colors ${
+                    form.pushEnabled
+                      ? 'bg-violet-700 text-white border-violet-700'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  {form.pushEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
+            {/* Channel Inputs: Messenger Page Username + Firebase Push Settings */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-bold text-slate-900 dark:text-white">
+                    {lang === 'bn'
+                      ? 'Facebook Messenger Page কনফিগারেশন'
+                      : 'Facebook Messenger Page Setup'}
+                  </p>
+                  {canManageSystem && (
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('integrations')}
+                      className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                    >
+                      {lang === 'bn' ? 'Page Token সেট করুন →' : 'Set Page Token →'}
+                    </button>
+                  )}
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                    {lang === 'bn'
+                      ? 'Facebook Page Username / m.me Link'
+                      : 'Facebook Page Username / m.me Link'}
+                  </label>
+                  <input
+                    value={form.messengerPageUsername || ''}
+                    onChange={(e) =>
+                      setForm((prev) => ({ ...prev, messengerPageUsername: e.target.value }))
+                    }
+                    placeholder="e.g. ProvatiSchoolOfficial (or https://m.me/ProvatiSchoolOfficial)"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-xs"
+                  />
+                  {cleanMessengerPageUsername(form.messengerPageUsername) && (
+                    <p className="mt-1 text-[11px] text-blue-700 dark:text-blue-400 font-mono">
+                      m.me/{cleanMessengerPageUsername(form.messengerPageUsername)}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500">
+                  <span className="truncate font-mono">
+                    Webhook: {typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/messenger` : '/api/webhooks/messenger'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && navigator.clipboard) {
+                        void navigator.clipboard.writeText(`${window.location.origin}/api/webhooks/messenger`);
+                        setWebhookCopied(true);
+                        setTimeout(() => setWebhookCopied(false), 2000);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{webhookCopied ? 'Copied' : 'Copy Webhook'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-bold text-slate-900 dark:text-white">
+                    {lang === 'bn'
+                      ? 'Push Notification (Firebase / VAPID সেটিংস)'
+                      : 'Push Notification (Firebase / VAPID Config)'}
+                  </p>
+                  {serverCapabilities.vapidPublicKey && (
+                    <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                      Server Web Push Ready
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block mb-1 text-[11px] font-medium">Firebase apiKey</label>
+                    <input
+                      value={form.pushConfig?.apiKey || ''}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          pushConfig: { ...(prev.pushConfig || {}), apiKey: e.target.value },
+                        }))
+                      }
+                      placeholder="AIzaSy..."
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-[11px] font-medium">Firebase projectId</label>
+                    <input
+                      value={form.pushConfig?.projectId || ''}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          pushConfig: { ...(prev.pushConfig || {}), projectId: e.target.value },
+                        }))
+                      }
+                      placeholder="my-school-project"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block mb-1 text-[11px] font-medium">
+                      VAPID Public Key (vapidKey)
+                    </label>
+                    <input
+                      value={form.pushConfig?.vapidKey || ''}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          pushConfig: { ...(prev.pushConfig || {}), vapidKey: e.target.value },
+                        }))
+                      }
+                      placeholder={
+                        serverCapabilities.vapidPublicKey
+                          ? `Optional (Server Key Ready: ${serverCapabilities.vapidPublicKey.slice(0, 18)}...)`
+                          : 'BEl62i...'
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-[11px] font-medium">
+                      messagingSenderId <span className="text-slate-400">(Optional)</span>
+                    </label>
+                    <input
+                      value={form.pushConfig?.messagingSenderId || ''}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          pushConfig: {
+                            ...(prev.pushConfig || {}),
+                            messagingSenderId: e.target.value,
+                          },
+                        }))
+                      }
+                      placeholder="1234567890"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-[11px] font-medium">
+                      appId <span className="text-slate-400">(Optional)</span>
+                    </label>
+                    <input
+                      value={form.pushConfig?.appId || ''}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          pushConfig: { ...(prev.pushConfig || {}), appId: e.target.value },
+                        }))
+                      }
+                      placeholder="1:123:web:abc..."
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <MessageCircle className="w-4 h-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                <div>
+                  <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                    {lang === 'bn'
+                      ? 'সকল প্রকার মেসেজের নমুনা (WhatsApp / Messenger / Push)'
+                      : 'Shared Message Templates (All Channels)'}
+                  </h4>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {lang === 'bn'
+                      ? 'নমুনা সংশোধন করুন এবং চাইলে যেকোনো বা সকল মেসেজ ব্যবস্থা চালু (ON) বা বন্ধ (OFF) করে রাখুন।'
+                      : 'Customize each template and turn individual alerts ON or OFF across all active channels.'}
                   </p>
                 </div>
               </div>
@@ -2278,8 +2803,8 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
               />
               <span>
                 {lang === 'bn'
-                  ? 'উপস্থিতি ও মূল্যায়নের জন্য WhatsApp Queue সক্রিয় রাখুন'
-                  : 'Enable WhatsApp Queue Notifications'}
+                  ? 'উপস্থিতি ও মূল্যায়নের জন্য MASSEGE QUEUE সক্রিয় রাখুন'
+                  : 'Enable MASSEGE QUEUE Notifications'}
               </span>
             </label>
 
@@ -2484,6 +3009,152 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
             </div>
           </div>
 
+          {/* Messenger & Push Server Secrets */}
+          <div className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                Facebook Messenger &amp; Push Notification Server Keys
+              </h3>
+              <span className="font-mono text-[11px] text-emerald-800 dark:text-emerald-400">
+                Messenger: {serverCapabilities.messengerReady ? 'Token Saved' : 'Pending'} | Push:{' '}
+                {serverCapabilities.pushReady ? 'Ready' : 'Auto-Generating'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block mb-1 font-medium font-mono">
+                  MESSENGER_PAGE_ACCESS_TOKEN{' '}
+                  {integForm.hasMessengerPageAccessToken && (
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      (Saved: {integForm.messengerPageAccessTokenMasked})
+                    </span>
+                  )}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showMessengerToken ? 'text' : 'password'}
+                    value={integForm.messengerPageAccessToken}
+                    onChange={(e) =>
+                      setIntegForm({ ...integForm, messengerPageAccessToken: e.target.value })
+                    }
+                    placeholder={
+                      integForm.hasMessengerPageAccessToken
+                        ? 'Leave blank to keep existing Page Token'
+                        : 'EAA...'
+                    }
+                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowMessengerToken((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showMessengerToken ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block mb-1 font-medium font-mono">MESSENGER_VERIFY_TOKEN</label>
+                <input
+                  value={integForm.messengerVerifyToken}
+                  onChange={(e) =>
+                    setIntegForm({ ...integForm, messengerVerifyToken: e.target.value })
+                  }
+                  placeholder="provati_messenger_verify"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block mb-1 font-medium font-mono">
+                  VAPID_PUBLIC_KEY (Web Push)
+                </label>
+                <input
+                  value={integForm.vapidPublicKey}
+                  onChange={(e) => setIntegForm({ ...integForm, vapidPublicKey: e.target.value })}
+                  placeholder="Auto-generated by server if blank"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block mb-1 font-medium font-mono">
+                  VAPID_PRIVATE_KEY{' '}
+                  {integForm.hasVapidPrivateKey && (
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      (Saved: {integForm.vapidPrivateKeyMasked})
+                    </span>
+                  )}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showVapidPrivate ? 'text' : 'password'}
+                    value={integForm.vapidPrivateKey}
+                    onChange={(e) =>
+                      setIntegForm({ ...integForm, vapidPrivateKey: e.target.value })
+                    }
+                    placeholder={
+                      integForm.hasVapidPrivateKey
+                        ? 'Leave blank to keep existing key'
+                        : 'Optional custom VAPID private key'
+                    }
+                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowVapidPrivate((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showVapidPrivate ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block mb-1 font-medium font-mono">
+                  FCM_SERVER_KEY (Optional Firebase Legacy Push Key){' '}
+                  {integForm.hasFcmServerKey && (
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      (Saved: {integForm.fcmServerKeyMasked})
+                    </span>
+                  )}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showFcmKey ? 'text' : 'password'}
+                    value={integForm.fcmServerKey}
+                    onChange={(e) =>
+                      setIntegForm({ ...integForm, fcmServerKey: e.target.value })
+                    }
+                    placeholder={
+                      integForm.hasFcmServerKey
+                        ? 'Leave blank to keep existing FCM server key'
+                        : 'Optional (Standard Web Push works automatically without this)'
+                    }
+                    className="w-full pl-3 pr-9 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowFcmKey((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showFcmKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <button
             type="submit"
             disabled={saving}
@@ -2676,162 +3347,345 @@ export const SettingsAndLogsView: React.FC<SettingsAndLogsViewProps> = ({
         </form>
       )}
 
-      {subTab === 'whatsapp' && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-3">
-              <span>
-                Meta WhatsApp Cloud API:{' '}
-                <strong>
-                  {serverCapabilities.whatsappReady ? 'Connected' : 'Pending Configuration'}
-                </strong>
-              </span>
-              <button
-                type="button"
-                onClick={() => setSubTab('general')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
-              >
-                <MessageCircle className="w-3.5 h-3.5" />
-                {lang === 'bn' ? 'মেসেজ নমুনা সম্পাদনা করুন' : 'Edit Message Templates'}
-              </button>
-            </div>
-            {isAdmin && notifications.length > 0 && (
-              <div className="flex items-center gap-2">
-                {!confirmClearWhatsapp ? (
+      {subTab === 'whatsapp' && (() => {
+        const sortedQueue = [...notifications].sort(
+          (a, b) => getQueueTimestampMs(b.createdAt) - getQueueTimestampMs(a.createdAt)
+        );
+        const waCount = sortedQueue.filter((n) => getQueueChannels(n).waActive).length;
+        const msCount = sortedQueue.filter((n) => getQueueChannels(n).msActive).length;
+        const puCount = sortedQueue.filter((n) => getQueueChannels(n).puActive).length;
+
+        const filteredQueue = sortedQueue.filter((n) => {
+          const ch = getQueueChannels(n);
+          if (queueChannelFilter === 'whatsapp' && !ch.waActive) return false;
+          if (queueChannelFilter === 'messenger' && !ch.msActive) return false;
+          if (queueChannelFilter === 'push' && !ch.puActive) return false;
+
+          if (queueStatusFilter !== 'all') {
+            if (queueStatusFilter === 'Sent') {
+              const anySent =
+                n.status === 'Sent' ||
+                n.status === 'Delivered' ||
+                n.messengerStatus === 'Sent' ||
+                n.pushStatus === 'Sent';
+              if (!anySent) return false;
+            } else if (queueStatusFilter === 'Pending') {
+              const anyPending =
+                n.status === 'Pending' ||
+                n.messengerStatus === 'Pending' ||
+                n.pushStatus === 'Pending';
+              if (!anyPending) return false;
+            } else if (queueStatusFilter === 'Failed') {
+              const anyFailed =
+                n.status === 'Failed' ||
+                n.messengerStatus === 'Failed' ||
+                n.pushStatus === 'Failed';
+              if (!anyFailed) return false;
+            }
+          }
+          return true;
+        });
+
+        const badgeColor = (st: string) =>
+          st === 'Sent' || st === 'Delivered'
+            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+            : st === 'Failed'
+              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800';
+
+        return (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto text-xs">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-950 dark:text-white tracking-wide">
+                    MASSEGE QUEUE
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {lang === 'bn'
+                      ? 'সক্রিয় (ON) WhatsApp, Facebook Messenger এবং Push Notification-এর সকল মেসেজ এখানে Queue হিসেবে সংরক্ষিত থাকে।'
+                      : 'All messages dispatched across enabled (ON) WhatsApp, Facebook Messenger, and Push Notification channels.'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setConfirmClearWhatsapp(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-medium"
+                    onClick={() => setSubTab('general')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 font-medium"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    {lang === 'bn' ? 'সকল Queue মুছুন' : 'Clear All Queue'}
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    {lang === 'bn' ? 'মেসেজ নমুনা সম্পাদনা করুন' : 'Edit Message Templates'}
                   </button>
-                ) : (
-                  <div className="flex items-center gap-2">
-                    <span className="text-rose-600 font-medium">
-                      {lang === 'bn' ? 'নিশ্চিত করুন?' : 'Confirm clear?'}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void handleClearAllNotifications()}
-                      className="px-2.5 py-1 rounded-md bg-rose-700 text-white font-medium"
-                    >
-                      {lang === 'bn' ? 'হ্যাঁ, মুছুন' : 'Confirm'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmClearWhatsapp(false)}
-                      className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700"
-                    >
-                      {t('cancel')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-          <table className="w-full min-w-[740px] text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="py-3 px-4 font-medium">Recipient</th>
-                <th className="py-3 px-4 font-medium">Template</th>
-                <th className="py-3 px-4 font-medium">Message</th>
-                <th className="py-3 px-4 font-medium">Status &amp; WhatsApp</th>
-                <th className="py-3 px-4 font-medium text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {notifications.map((n) => {
-                const phoneValid = isValidWhatsappPhone(n.recipientPhone);
-                return (
-                  <tr key={n.id}>
-                    <td className="py-3 px-4">
-                      <p className="font-semibold">{n.recipientName}</p>
-                      <p
-                        className={`font-mono ${
-                          phoneValid
-                            ? 'text-slate-500'
-                            : 'text-rose-600 dark:text-rose-400 font-semibold'
-                        }`}
-                      >
-                        {n.recipientPhone || '-'}
-                        {!phoneValid && (
-                          <span className="ml-1.5 text-[10px]">
-                            ({lang === 'bn' ? 'অসম্পূর্ণ নম্বর' : 'Incomplete'})
-                          </span>
-                        )}
-                      </p>
-                    </td>
-                    <td className="py-3 px-4 font-mono">{n.templateType}</td>
-                    <td className="py-3 px-4 max-w-md">
-                      {lang === 'bn' ? n.messageBn : n.messageEn}
-                      {n.errorReason && (
-                        <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-                          {n.errorReason}
-                        </p>
-                      )}
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="inline-flex flex-wrap items-center gap-2">
-                        <span
-                          className={`font-semibold ${
-                            n.status === 'Sent' || n.status === 'Delivered'
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : n.status === 'Failed'
-                                ? 'text-rose-700 dark:text-rose-400'
-                                : 'text-amber-700 dark:text-amber-400'
-                          }`}
-                        >
-                          {n.status}
-                        </span>
+
+                  {isAdmin && notifications.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      {!confirmClearWhatsapp ? (
                         <button
                           type="button"
-                          onClick={() => openWaCompose(n)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-700 text-white hover:bg-emerald-600 text-[11px] font-medium whitespace-nowrap"
+                          onClick={() => setConfirmClearWhatsapp(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-medium"
                         >
-                          <MessageCircle className="w-3 h-3" />
-                          <span>WhatsApp</span>
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {lang === 'bn' ? 'সকল Queue মুছুন' : 'Clear All Queue'}
                         </button>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        {n.status !== 'Delivered' && (
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <span className="text-rose-600 font-medium">
+                            {lang === 'bn' ? 'নিশ্চিত করুন?' : 'Confirm clear?'}
+                          </span>
                           <button
                             type="button"
+                            disabled={saving}
+                            onClick={() => void handleClearAllNotifications()}
+                            className="px-2.5 py-1 rounded-md bg-rose-700 text-white font-medium"
+                          >
+                            {lang === 'bn' ? 'হ্যাঁ, মুছুন' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearWhatsapp(false)}
+                            className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700"
+                          >
+                            {t('cancel')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ['all', lang === 'bn' ? `সকল (${sortedQueue.length})` : `All (${sortedQueue.length})`],
+                      [
+                        'whatsapp',
+                        `WhatsApp: ${form.whatsappEnabled ? 'ON' : 'OFF'} (${waCount})`,
+                      ],
+                      [
+                        'messenger',
+                        `Facebook Messenger: ${form.messengerEnabled ? 'ON' : 'OFF'} (${msCount})`,
+                      ],
+                      [
+                        'push',
+                        `Push Notification: ${form.pushEnabled ? 'ON' : 'OFF'} (${puCount})`,
+                      ],
+                    ] as const
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => setQueueChannelFilter(k)}
+                      className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition ${
+                        queueChannelFilter === k
+                          ? 'bg-emerald-900 text-white border-emerald-900'
+                          : 'bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-slate-500">
+                    WA API: <strong>{serverCapabilities.whatsappReady ? 'Connected' : 'Pending'}</strong>
+                    {' · '}Messenger: <strong>{serverCapabilities.messengerReady ? 'Connected' : 'Pending'}</strong>
+                    {' · '}Push: <strong>{serverCapabilities.pushReady ? 'Ready' : 'Active'}</strong>
+                  </span>
+                  <select
+                    value={queueStatusFilter}
+                    onChange={(e) =>
+                      setQueueStatusFilter(e.target.value as 'all' | 'Sent' | 'Pending' | 'Failed')
+                    }
+                    className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                  >
+                    <option value="all">{lang === 'bn' ? 'সব স্ট্যাটাস' : 'All Status'}</option>
+                    <option value="Sent">Sent / Delivered</option>
+                    <option value="Pending">Pending</option>
+                    <option value="Failed">Failed</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <table className="w-full min-w-[820px] text-left">
+              <thead className="bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                <tr>
+                  <th className="py-3 px-4 font-medium">Recipient</th>
+                  <th className="py-3 px-4 font-medium">Channels</th>
+                  <th className="py-3 px-4 font-medium">Template &amp; Message</th>
+                  <th className="py-3 px-4 font-medium">Channel Delivery Status</th>
+                  <th className="py-3 px-4 font-medium text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filteredQueue.map((n) => {
+                  const phoneValid = isValidWhatsappPhone(n.recipientPhone);
+                  const { waActive, msActive, puActive } = getQueueChannels(n);
+                  const msStat = n.messengerStatus && n.messengerStatus !== 'None' ? n.messengerStatus : msActive ? 'Pending' : 'None';
+                  const puStat = n.pushStatus && n.pushStatus !== 'None' ? n.pushStatus : puActive ? 'Pending' : 'None';
+                  const createdMs = getQueueTimestampMs(n.createdAt);
+                  const timeStr = createdMs
+                    ? new Date(createdMs).toLocaleString(lang === 'bn' ? 'bn-BD' : 'en-GB', {
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : '';
+
+                  return (
+                    <tr key={n.id}>
+                      <td className="py-3 px-4 align-top">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100">{n.recipientName}</p>
+                        {n.recipientPhone || waActive ? (
+                          <p
+                            className={`font-mono ${
+                              phoneValid
+                                ? 'text-slate-500'
+                                : waActive
+                                  ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {n.recipientPhone || '-'}
+                            {!phoneValid && waActive && (
+                              <span className="ml-1.5 text-[10px]">
+                                ({lang === 'bn' ? 'অসম্পূর্ণ নম্বর' : 'Incomplete'})
+                              </span>
+                            )}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-slate-400">
+                            {msActive && puActive
+                              ? 'Messenger + Push'
+                              : msActive
+                                ? 'Facebook Messenger'
+                                : 'Push Notification'}
+                          </p>
+                        )}
+                        {timeStr && <p className="text-[10px] text-slate-400 mt-0.5">{timeStr}</p>}
+                      </td>
+
+                      <td className="py-3 px-4 align-top">
+                        <div className="flex flex-col gap-1 items-start">
+                          {waActive && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-semibold">
+                              <MessageCircle className="w-3 h-3" />
+                              WhatsApp
+                            </span>
+                          )}
+                          {msActive && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-semibold">
+                              <MessageSquare className="w-3 h-3" />
+                              Messenger
+                            </span>
+                          )}
+                          {puActive && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 border border-violet-200 dark:border-violet-800 text-[10px] font-semibold">
+                              <Bell className="w-3 h-3" />
+                              Push
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-4 max-w-md align-top">
+                        <span className="inline-block mb-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                          {n.templateType}
+                        </span>
+                        <p className="text-slate-800 dark:text-slate-200">
+                          {lang === 'bn' ? n.messageBn : n.messageEn}
+                        </p>
+                        {n.errorReason && (
+                          <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+                            {n.errorReason}
+                          </p>
+                        )}
+                      </td>
+
+                      <td className="py-3 px-4 align-top">
+                        <div className="flex flex-col gap-1.5 items-start">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {waActive && (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(n.status)}`}
+                              >
+                                WA: {n.status}
+                              </span>
+                            )}
+                            {msActive && (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(msStat)}`}
+                              >
+                                Messenger: {msStat}
+                              </span>
+                            )}
+                            {puActive && (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeColor(puStat)}`}
+                              >
+                                Push: {puStat}
+                              </span>
+                            )}
+                          </div>
+                          {(waActive || phoneValid) && (
+                            <button
+                              type="button"
+                              onClick={() => openWaCompose(n)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-700 text-white hover:bg-emerald-600 text-[11px] font-medium whitespace-nowrap"
+                            >
+                              <MessageCircle className="w-3 h-3" />
+                              <span>WhatsApp</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-4 text-right align-top">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={retryingQueueId === n.id}
                             onClick={() => void handleRetryNotification(n)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
                           >
-                            <RefreshCw className="w-3 h-3" /> Retry
+                            <RefreshCw className={`w-3 h-3 ${retryingQueueId === n.id ? 'animate-spin' : ''}`} />
+                            Retry
                           </button>
-                        )}
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteNotification(n)}
-                            title={t('delete')}
-                            className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteNotification(n)}
+                              title={t('delete')}
+                              className="p-1.5 rounded-md hover:bg-rose-50 text-rose-600"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredQueue.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-slate-500">
+                      {lang === 'bn'
+                        ? 'MASSEGE QUEUE-তে কোনো মেসেজ নেই।'
+                        : 'No messages in MASSEGE QUEUE yet.'}
                     </td>
                   </tr>
-                );
-              })}
-              {notifications.length === 0 && (
-                <tr>
-                  <td colSpan={5} className="py-10 text-center text-slate-500">
-                    No notifications queued yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      )}
+                )}
+              </tbody>
+            </table>
+          </div>
+        );
+      })()}
 
       {subTab === 'roles' && (
         <div className="space-y-6">

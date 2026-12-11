@@ -25,8 +25,14 @@ import { hasPermission } from '../../lib/permissions';
 import {
   formatWhatsappTemplate,
   getSchoolClassOptions,
+  isAnyChannelTemplateEnabled,
   isWhatsappTemplateEnabled,
 } from '../../lib/whatsappTemplates';
+import {
+  buildInitialQueueState,
+  dispatchMultiChannelNotification,
+  resolveQueueChannelFromFlags,
+} from '../../lib/notifications';
 import { useT } from '../../i18n/translations';
 import type {
   AttendanceEvent,
@@ -680,6 +686,7 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
           : 'studentExitBn'
         : 'staffScanBn';
     const waTemplateAllowed = isWhatsappTemplateEnabled(waTemplateKey, settings);
+    const anyTemplateAllowed = isAnyChannelTemplateEnabled(waTemplateKey, settings);
 
     try {
       if (portalToken) {
@@ -696,8 +703,12 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
             deviceName: activeDevice?.name || 'Web Kiosk Scanner',
             isLate,
             isEarlyExit,
-            sendWhatsapp: Boolean(holderType === 'student' && waTemplateAllowed && student?.guardianOptIn),
+            sendWhatsapp: Boolean(
+              waTemplateAllowed && (holderType === 'student' ? student?.guardianOptIn : staffAlertTargets.length > 0)
+            ),
+            sendAlerts: anyTemplateAllowed,
             whatsappMessage: msgBn,
+            messageEn: msgEn,
           }),
         });
         const resJson = (await resp.json().catch(() => ({}))) as {
@@ -757,52 +768,108 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
       });
 
       const queuedNotifs: { id: string; phone: string; message: string }[] = [];
+      let primaryMultiNotifId: string | null = null;
+      const safeMsgBn = (msgBn || `${tokenRecord.nameBn} — ${scanMode}`).slice(0, 1000);
+      const safeMsgEn = (msgEn || `${tokenRecord.nameEn} — ${scanMode}`).slice(0, 1000);
+      const tplType = scanMode === 'Entry' ? 'Attendance_Entry' : 'Attendance_Exit_Evaluation';
 
-      if (holderType === 'student' && waTemplateAllowed && student?.guardianOptIn) {
+      if (holderType === 'student' && anyTemplateAllowed && student?.guardianOptIn) {
         const notifId = `notif_${operationId}`;
+        const qState = buildInitialQueueState(settings, {
+          allowWhatsapp: waTemplateAllowed,
+          hasPhone: Boolean(studentGuardianPhone),
+        });
         batch.set(doc(db, 'notification_queue', notifId), {
           eventId: operationId,
-          recipientName: student.guardianName,
+          recipientName: (student.guardianName || student.nameBn || 'Guardian').slice(0, 160),
           recipientPhone: studentGuardianPhone,
           studentId: student.id,
-          channel: 'WhatsApp',
-          templateType:
-            scanMode === 'Entry' ? 'Attendance_Entry' : 'Attendance_Exit_Evaluation',
-          messageBn: msgBn,
-          messageEn: msgEn,
-          status: studentGuardianPhone ? 'Pending' : 'Failed',
-          errorReason: studentGuardianPhone ? '' : 'Missing valid guardian phone number',
+          channel: qState.channel,
+          templateType: tplType,
+          messageBn: safeMsgBn,
+          messageEn: safeMsgEn,
+          status: qState.status,
+          messengerStatus: qState.messengerStatus,
+          pushStatus: qState.pushStatus,
+          errorReason: qState.errorReason,
           ownerUid,
           parentUid,
           createdBy: user.uid,
           createdAt: now,
           updatedAt: now,
         });
-        if (studentGuardianPhone) {
-          queuedNotifs.push({ id: notifId, phone: studentGuardianPhone, message: msgBn });
+        if (waTemplateAllowed && studentGuardianPhone) {
+          queuedNotifs.push({ id: notifId, phone: studentGuardianPhone, message: safeMsgBn });
         }
-      } else if (holderType !== 'student' && waTemplateAllowed && staffAlertTargets.length > 0) {
-        staffAlertTargets.forEach((target, idx) => {
-          const notifId = `notif_${operationId}_${idx}`;
+        primaryMultiNotifId = notifId;
+      } else if (holderType !== 'student' && anyTemplateAllowed) {
+        if (waTemplateAllowed && staffAlertTargets.length > 0) {
+          staffAlertTargets.forEach((target, idx) => {
+            const notifId = `notif_${operationId}_${idx}`;
+            const qState =
+              idx === 0
+                ? buildInitialQueueState(settings, { allowWhatsapp: true, hasPhone: true })
+                : {
+                    channel: 'WhatsApp' as const,
+                    status: 'Pending' as const,
+                    messengerStatus: 'None' as const,
+                    pushStatus: 'None' as const,
+                    errorReason: '',
+                  };
+            batch.set(doc(db, 'notification_queue', notifId), {
+              eventId: `${operationId}_${idx}`,
+              recipientName: target.name.slice(0, 160),
+              recipientPhone: target.phone.slice(0, 40),
+              studentId: tokenRecord.studentId,
+              channel: qState.channel,
+              templateType: tplType,
+              messageBn: safeMsgBn,
+              messageEn: safeMsgEn,
+              status: qState.status,
+              messengerStatus: qState.messengerStatus,
+              pushStatus: qState.pushStatus,
+              errorReason: '',
+              ownerUid,
+              parentUid: '',
+              createdBy: user.uid,
+              createdAt: now,
+              updatedAt: now,
+            });
+            queuedNotifs.push({ id: notifId, phone: target.phone, message: safeMsgBn });
+            if (idx === 0) primaryMultiNotifId = notifId;
+          });
+        } else if (settings.messengerEnabled || settings.pushEnabled) {
+          const notifId = `notif_${operationId}_ht`;
+          const headChannel = resolveQueueChannelFromFlags({
+            whatsapp: false,
+            messenger: settings.messengerEnabled,
+            push: settings.pushEnabled,
+          });
           batch.set(doc(db, 'notification_queue', notifId), {
-            eventId: `${operationId}_${idx}`,
-            recipientName: target.name.slice(0, 160),
-            recipientPhone: target.phone.slice(0, 40),
+            eventId: `${operationId}_ht`,
+            recipientName: (
+              settings.headTeacherNameBn ||
+              settings.headTeacherNameEn ||
+              'Head Teacher'
+            ).slice(0, 160),
+            recipientPhone: '',
             studentId: tokenRecord.studentId,
-            channel: 'WhatsApp',
-            templateType:
-              scanMode === 'Entry' ? 'Attendance_Entry' : 'Attendance_Exit_Evaluation',
-            messageBn: msgBn,
-            messageEn: msgEn,
+            channel: headChannel,
+            templateType: tplType,
+            messageBn: safeMsgBn,
+            messageEn: safeMsgEn,
             status: 'Pending',
+            messengerStatus: settings.messengerEnabled ? 'Pending' : 'None',
+            pushStatus: settings.pushEnabled ? 'Pending' : 'None',
+            errorReason: '',
             ownerUid,
             parentUid: '',
             createdBy: user.uid,
             createdAt: now,
             updatedAt: now,
           });
-          queuedNotifs.push({ id: notifId, phone: target.phone, message: msgBn });
-        });
+          primaryMultiNotifId = notifId;
+        }
       }
 
       await batch.commit();
@@ -840,6 +907,62 @@ export const QrScannerView: React.FC<QrScannerViewProps> = ({
               }
             })
           );
+        }
+      }
+
+      if (anyTemplateAllowed && (settings.messengerEnabled || settings.pushEnabled)) {
+        if (holderType === 'student' && student && student.guardianOptIn) {
+          void dispatchMultiChannelNotification({
+            settings,
+            targetType: 'student',
+            studentId: student.id,
+            recipientName: student.guardianName || student.nameBn,
+            recipientPhone: studentGuardianPhone,
+            titleBn: scanMode === 'Entry' ? 'স্কুলে প্রবেশ' : 'স্কুল ত্যাগ',
+            messageBn: safeMsgBn,
+            skipWhatsapp: true,
+          }).then((mcRes) => {
+            if (!primaryMultiNotifId) return;
+            const patch: Record<string, unknown> = {
+              messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+              pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+              updatedAt: serverTimestamp(),
+            };
+            if (!waTemplateAllowed || !studentGuardianPhone) {
+              patch.status =
+                mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                  ? 'Sent'
+                  : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                    ? 'Failed'
+                    : 'Pending';
+            }
+            void updateDoc(doc(db, 'notification_queue', primaryMultiNotifId), patch).catch(() => {});
+          });
+        } else if (holderType !== 'student') {
+          void dispatchMultiChannelNotification({
+            settings,
+            targetType: 'head_teacher',
+            recipientName: 'Head Teacher',
+            titleBn: 'শিক্ষক ও কর্মচারী উপস্থিতি',
+            messageBn: safeMsgBn,
+            skipWhatsapp: true,
+          }).then((mcRes) => {
+            if (!primaryMultiNotifId) return;
+            const patch: Record<string, unknown> = {
+              messengerStatus: mcRes.messengerStatus || (settings.messengerEnabled ? 'Failed' : 'None'),
+              pushStatus: mcRes.pushStatus || (settings.pushEnabled ? 'Failed' : 'None'),
+              updatedAt: serverTimestamp(),
+            };
+            if (!waTemplateAllowed || staffAlertTargets.length === 0) {
+              patch.status =
+                mcRes.messengerStatus === 'Sent' || mcRes.pushStatus === 'Sent'
+                  ? 'Sent'
+                  : mcRes.messengerStatus === 'Failed' || mcRes.pushStatus === 'Failed'
+                    ? 'Failed'
+                    : 'Pending';
+            }
+            void updateDoc(doc(db, 'notification_queue', primaryMultiNotifId), patch).catch(() => {});
+          });
         }
       }
 

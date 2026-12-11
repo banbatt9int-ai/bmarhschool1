@@ -128,6 +128,16 @@ export function isWhatsappTemplateEnabled(
   return !settings.whatsappTemplatesDisabled?.[key];
 }
 
+export function isAnyChannelTemplateEnabled(
+  key: keyof WhatsAppTemplates,
+  settings: SchoolSettings | undefined
+): boolean {
+  if (!settings?.whatsappEnabled && !settings?.messengerEnabled && !settings?.pushEnabled) {
+    return false;
+  }
+  return !settings?.whatsappTemplatesDisabled?.[key];
+}
+
 export function getSchoolClassOptions(
   settings?: SchoolSettings,
   students?: { className?: string }[],

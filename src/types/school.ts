@@ -46,6 +46,8 @@ export interface UserAccount {
   linkedStudentIds?: string[];
   linkedTeacherId?: string;
   photoUrl?: string;
+  messengerId?: string;
+  pushTokens?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -82,6 +84,16 @@ export interface SchoolSettings {
   cloudinaryCloudName?: string;
   cloudinaryUploadPreset?: string;
   whatsappEnabled: boolean;
+  messengerEnabled?: boolean;
+  pushEnabled?: boolean;
+  messengerPageUsername?: string;
+  pushConfig?: {
+    apiKey?: string;
+    projectId?: string;
+    vapidKey?: string;
+    messagingSenderId?: string;
+    appId?: string;
+  };
   headTeacherPhone?: string;
   staffAlertPhones?: string;
   whatsappTemplates?: WhatsAppTemplates;
@@ -182,6 +194,9 @@ export interface StudentPrivateRecord {
   guardianRelation?: string;
   guardianPhone: string;
   guardianWhatsapp?: string;
+  guardianFacebookUrl?: string;
+  guardianMessengerId?: string;
+  pushTokens?: string[];
   guardianOptIn: boolean;
   guardianEmail?: string;
   emergencyContact?: string;
@@ -239,6 +254,9 @@ export interface TeacherPrivateRecord {
   portalUserId?: string;
   linkedStudentIds?: string[];
   phone: string;
+  facebookProfileUrl?: string;
+  messengerId?: string;
+  pushTokens?: string[];
   email?: string;
   salaryAmount?: number;
   assignedClasses?: string[];
@@ -408,11 +426,13 @@ export interface NotificationQueueItem {
   recipientName: string;
   recipientPhone?: string;
   studentId?: string;
-  channel: 'WhatsApp' | 'Push' | 'Both';
-  templateType: 'Attendance_Entry' | 'Attendance_Exit_Evaluation' | 'Daily_Evaluation' | 'Notice' | 'Fee_Update';
+  channel: 'WhatsApp' | 'Messenger' | 'Push' | 'Both' | 'All';
+  templateType: 'Attendance_Entry' | 'Attendance_Exit_Evaluation' | 'Daily_Evaluation' | 'Absent' | 'Notice' | 'Fee_Update' | 'Direct_Message';
   messageBn: string;
   messageEn: string;
   status: 'Pending' | 'Sent' | 'Delivered' | 'Failed';
+  messengerStatus?: 'None' | 'Pending' | 'Sent' | 'Failed';
+  pushStatus?: 'None' | 'Pending' | 'Sent' | 'Failed';
   errorReason?: string;
   ownerUid?: string;
   parentUid?: string;
@@ -447,6 +467,8 @@ export interface SchoolMessage {
   body: string;
   sendWhatsapp: boolean;
   whatsappStatus: 'None' | 'Pending' | 'Sent' | 'Failed';
+  messengerStatus?: 'None' | 'Pending' | 'Sent' | 'Failed';
+  pushStatus?: 'None' | 'Pending' | 'Sent' | 'Failed';
   read: boolean;
   createdAt?: unknown;
 }

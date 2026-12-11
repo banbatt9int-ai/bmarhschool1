@@ -100,6 +100,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     guardianRelation: 'Father',
     guardianPhone: '',
     guardianWhatsapp: '',
+    guardianFacebookUrl: '',
     guardianOptIn: true,
     birthRegNo: '',
     portalUserId: '',
@@ -294,6 +295,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       guardianRelation: 'Father',
       guardianPhone: '',
       guardianWhatsapp: '',
+      guardianFacebookUrl: '',
       guardianOptIn: true,
       birthRegNo: '',
       portalUserId: code,
@@ -331,6 +333,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       guardianRelation: stu.guardianRelation || 'Father',
       guardianPhone: cleanPhone,
       guardianWhatsapp: cleanWhatsapp,
+      guardianFacebookUrl: stu.guardianFacebookUrl || '',
       guardianOptIn: stu.guardianOptIn,
       birthRegNo: stu.birthRegNo || '',
       portalUserId: stu.portalUserId || stu.studentCode,
@@ -408,6 +411,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         guardianRelation: form.guardianRelation.trim().slice(0, 60),
         guardianPhone: (pickValidPhone(form.guardianPhone) || form.guardianPhone.trim()).slice(0, 40),
         guardianWhatsapp: pickValidPhone(form.guardianWhatsapp, form.guardianPhone).slice(0, 40),
+        guardianFacebookUrl: form.guardianFacebookUrl.trim().slice(0, 300),
         guardianOptIn: form.guardianOptIn,
         birthRegNo: form.birthRegNo.trim().slice(0, 80),
         portalUserId: trimmedPortalUserId,
@@ -1074,6 +1078,30 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   value={form.guardianWhatsapp}
                   onChange={(e) => setForm({ ...form, guardianWhatsapp: e.target.value })}
                   placeholder={form.guardianPhone || '+88017XXXXXXXX'}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'অভিভাবকের Facebook প্রোফাইল লিংক (ঐচ্ছিক)' : 'Guardian Facebook Profile Link (Optional)'}
+                </label>
+                <input
+                  type="url"
+                  value={form.guardianFacebookUrl}
+                  onChange={(e) => setForm({ ...form, guardianFacebookUrl: e.target.value })}
+                  placeholder="https://facebook.com/..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-medium">
+                  {lang === 'bn' ? 'শিক্ষার্থীর ছবির লিংক / URL (ঐচ্ছিক)' : 'Student Profile Pic Link / URL (Optional)'}
+                </label>
+                <input
+                  type="url"
+                  value={form.photoUrl}
+                  onChange={(e) => setForm({ ...form, photoUrl: e.target.value })}
+                  placeholder="https://example.com/student-photo.jpg"
                   className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                 />
               </div>
